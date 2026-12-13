@@ -1,6 +1,6 @@
 //! Agent state is owned by a Group, alongside editor versions and callbacks.
 //! Temporary disk opens only exist while at least one query uses them.
-use super::{Group, Id, OpenDocument, notification, response};
+use super::{Group, Id, OpenDocument, Peer, notification, response};
 use crate::{
     Result, error,
     lsp::{MAX_SOURCE_BYTES, PositionEncoding, file_path, simplified, uri_key},
@@ -23,6 +23,13 @@ struct Read {
     version: i64,
     deadline: Instant,
     push: bool,
+    single_file: bool,
+}
+
+struct Waiter {
+    src: Source,
+    reply: Response<Source>,
+    deadline: Instant,
 }
 
 pub(super) struct Edit {
@@ -33,18 +40,75 @@ pub(super) struct Edit {
     deadline: Instant,
 }
 
-#[derive(Default)]
 pub(in crate::mux) struct Agent {
     pub name: Option<String>,
     pub role: Option<crate::registry::Role>,
     pub keep_warm: bool,
+    pub last_used: Instant,
     pub revision: u64,
+    pub global_revision: u64,
+    pub doc_revisions: HashMap<String, u64>,
     pub(super) edits: HashMap<String, Edit>,
-    waiting: Vec<(Source, Response<Source>)>,
+    waiting: Vec<Waiter>,
     pending: HashMap<Id, Read>,
     temporary: HashMap<String, Arc<String>>,
     warmup: Option<Instant>,
     indexing: bool,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            name: None,
+            role: None,
+            keep_warm: false,
+            last_used: Instant::now(),
+            revision: 0,
+            global_revision: 0,
+            doc_revisions: HashMap::new(),
+            edits: HashMap::new(),
+            waiting: Vec::new(),
+            pending: HashMap::new(),
+            temporary: HashMap::new(),
+            warmup: None,
+            indexing: false,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Agent {
+    pub(super) fn expire_waiters_for_test(&mut self) {
+        let past = Instant::now() - Duration::from_secs(1);
+        for waiter in &mut self.waiting {
+            waiter.deadline = past;
+        }
+    }
+}
+
+const DEFAULT_LSP_IDLE_SECS: u64 = 600;
+
+fn idle_limit() -> Duration {
+    Duration::from_secs(
+        std::env::var("STRUCTURED_TOOLS_LSP_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_LSP_IDLE_SECS),
+    )
+}
+
+pub(in crate::mux) fn is_single_file_read(method: &str) -> bool {
+    matches!(
+        method,
+        "textDocument/documentSymbol"
+            | "textDocument/hover"
+            | "textDocument/signatureHelp"
+            | "textDocument/documentHighlight"
+            | "textDocument/diagnostic"
+            | "textDocument/definition"
+            | "textDocument/typeDefinition"
+    )
 }
 
 fn request_limit() -> Duration {
@@ -63,8 +127,8 @@ fn local_path(uri: &Value) -> Option<std::path::PathBuf> {
 
 impl Group {
     pub fn stopped(&mut self, reason: &str) {
-        for (_, reply) in self.agent.waiting.drain(..) {
-            let _ = reply.send(Err(reason.to_owned().into()));
+        for waiter in self.agent.waiting.drain(..) {
+            let _ = waiter.reply.send(Err(reason.to_owned().into()));
         }
         for (_, read) in self.agent.pending.drain() {
             let _ = read.reply.send(Err(reason.to_owned().into()));
@@ -76,6 +140,59 @@ impl Group {
         }
     }
 
+    pub fn touch(&mut self) {
+        self.agent.last_used = Instant::now();
+    }
+
+    pub fn is_idle_warm_headless(&self) -> bool {
+        self.headless()
+            && self.agent.keep_warm
+            && !self.private
+            && self.agent.waiting.is_empty()
+            && self.agent.pending.is_empty()
+            && self.agent.edits.is_empty()
+    }
+
+    pub fn bump_global_revision(&mut self) {
+        self.agent.revision += 1;
+        self.agent.global_revision = self.agent.revision;
+        self.agent.doc_revisions.clear();
+    }
+
+    pub fn bump_doc_revision(&mut self, key: &str) {
+        self.agent.revision += 1;
+        self.agent
+            .doc_revisions
+            .insert(key.to_owned(), self.agent.revision);
+    }
+
+    pub fn doc_revision_valid(&self, uri: &str, since_revision: u64) -> bool {
+        let doc_rev = self.agent.doc_revisions.get(uri).copied().unwrap_or(0);
+        self.agent.global_revision <= since_revision && doc_rev <= since_revision
+    }
+
+    pub fn temporary_text(&self, key: &str) -> Option<&Arc<String>> {
+        self.agent.temporary.get(key)
+    }
+
+    pub fn notify_watched_files(&mut self, uris: &[String]) {
+        if uris.is_empty() {
+            return;
+        }
+        self.touch();
+        let mut changes = Vec::with_capacity(uris.len());
+        for uri in uris {
+            let key = uri_key(uri);
+            self.release_agent_document(&key);
+            self.bump_doc_revision(&key);
+            changes.push(json!({"uri": uri, "type": 2}));
+        }
+        self.upstream(notification(
+            "workspace/didChangeWatchedFiles",
+            json!({"changes": changes}),
+        ));
+    }
+
     pub fn headless(&self) -> bool {
         self.peers.is_empty()
     }
@@ -84,14 +201,18 @@ impl Group {
         if self.private {
             return false;
         }
-        if self.params == *params {
+        if self.upstream_params == *params {
+            return true;
+        }
+        if self.peers.values().any(|p| p.init_params == *params) {
             return true;
         }
         // Reuse a headless initialization for a plain client with no
         // server-specific negotiation. Rich editors get their own handshake.
         if !self.headless()
-            || self.params["capabilities"]["experimental"]["serverStatusNotification"] != true
-            || self.params["initializationOptions"] != params["initializationOptions"]
+            || self.upstream_params["capabilities"]["experimental"]["serverStatusNotification"]
+                != true
+            || self.upstream_params["initializationOptions"] != params["initializationOptions"]
         {
             return false;
         }
@@ -118,12 +239,12 @@ impl Group {
     }
 
     pub fn covers(&self, target_root: &Path) -> bool {
-        if let Some(folders) = self.params["workspaceFolders"].as_array() {
+        if let Some(folders) = self.upstream_params["workspaceFolders"].as_array() {
             return folders
                 .iter()
                 .any(|f| local_path(&f["uri"]).is_some_and(|p| target_root.starts_with(&p)));
         }
-        local_path(&self.params["rootUri"]).is_none_or(|p| target_root.starts_with(&p))
+        local_path(&self.upstream_params["rootUri"]).is_none_or(|p| target_root.starts_with(&p))
     }
 
     pub fn server_name(&self) -> Option<&str> {
@@ -182,11 +303,16 @@ impl Group {
     }
 
     pub fn prepare(&mut self, src: Source, reply: Response<Source>) {
+        self.touch();
         self.agent.name = Some(src.server_name.clone());
         if !self.private {
             self.agent.keep_warm = true;
         }
-        self.agent.waiting.push((src, reply));
+        self.agent.waiting.push(Waiter {
+            src,
+            reply,
+            deadline: Instant::now() + request_limit(),
+        });
         self.flush();
     }
 
@@ -210,7 +336,16 @@ impl Group {
                     "editor state changed during lookup, retry"
                 );
             }
-            None => {}
+            None => {
+                if !src.uri.is_empty()
+                    && let Some(temp) = self.agent.temporary.get(&src.uri)
+                {
+                    ensure!(
+                        *temp == src.text,
+                        "file changed during another query, retry"
+                    );
+                }
+            }
         }
         src.group = self.gid;
         src.revision = self.agent.revision;
@@ -229,13 +364,16 @@ impl Group {
         {
             return;
         }
-        for (src, reply) in std::mem::take(&mut self.agent.waiting) {
+        for waiter in std::mem::take(&mut self.agent.waiting) {
+            if waiter.reply.is_closed() {
+                continue;
+            }
             let result = if self.agent.indexing {
                 Err("workspace still indexing, retry shortly".into())
             } else {
-                self.snapshot(src)
+                self.snapshot(waiter.src)
             };
-            let _ = reply.send(result);
+            let _ = waiter.reply.send(result);
         }
     }
 
@@ -265,7 +403,7 @@ impl Group {
                 Value::Null;
                 params["items"].as_array().map_or(0, Vec::len)
             ]),
-            "workspace/workspaceFolders" => self.params["workspaceFolders"].clone(),
+            "workspace/workspaceFolders" => self.upstream_params["workspaceFolders"].clone(),
             "window/workDoneProgress/create"
             | "window/showMessageRequest"
             | "client/registerCapability"
@@ -278,6 +416,7 @@ impl Group {
     }
 
     pub fn query(&mut self, mut q: Query, reply: Response<(Value, i64)>) {
+        self.touch();
         let uri = q.source.uri;
         self.next += 1;
         let id = self.next;
@@ -327,6 +466,7 @@ impl Group {
         let push =
             q.method == "textDocument/diagnostic" && !provider.is_object() && provider != true;
         let limit = q.timeout.unwrap_or_else(request_limit);
+        let single_file = is_single_file_read(q.method) && !uri.is_empty();
         self.agent.pending.insert(
             id,
             Read {
@@ -336,6 +476,7 @@ impl Group {
                 version,
                 deadline: Instant::now() + limit,
                 push,
+                single_file,
             },
         );
         if push {
@@ -377,7 +518,13 @@ impl Group {
         let Some(read) = self.agent.pending.remove(&id) else {
             return;
         };
-        let result = if read.revision != self.agent.revision {
+        self.touch();
+        let stale = if read.single_file {
+            self.transitioning() || !self.doc_revision_valid(&read.uri, read.revision)
+        } else {
+            read.revision != self.agent.revision
+        };
+        let result = if stale {
             Err("editor state changed during lookup, retry".into())
         } else {
             result.map(|value| (value, read.version))
@@ -391,7 +538,7 @@ impl Group {
         }
     }
 
-    pub(super) fn release_agent_document(&mut self, uri: &str) {
+    pub(in crate::mux) fn release_agent_document(&mut self, uri: &str) {
         if !self.agent.temporary.contains_key(uri) {
             return;
         }
@@ -420,6 +567,25 @@ impl Group {
     pub(super) fn tick(&mut self) {
         self.flush();
         let now = Instant::now();
+        if !self.agent.waiting.is_empty() {
+            let mut remaining = Vec::with_capacity(self.agent.waiting.len());
+            for waiter in std::mem::take(&mut self.agent.waiting) {
+                if waiter.reply.is_closed() {
+                    continue;
+                }
+                if now >= waiter.deadline {
+                    let msg = if self.agent.indexing {
+                        "workspace still indexing, retry shortly"
+                    } else {
+                        "language server initialization timed out"
+                    };
+                    let _ = waiter.reply.send(Err(msg.into()));
+                    continue;
+                }
+                remaining.push(waiter);
+            }
+            self.agent.waiting = remaining;
+        }
         let expired: Vec<_> = self
             .agent
             .pending
@@ -443,21 +609,28 @@ impl Group {
                 "workspace/applyEdit timed out, outcome unknown. Check before retrying".into(),
             ));
         }
+        if self.is_idle_warm_headless() && self.agent.last_used.elapsed() >= idle_limit() {
+            self.agent.keep_warm = false;
+        }
     }
 
     pub fn edit_target(&self, owner: Option<Id>) -> Result<Option<Id>> {
-        let capable = self.params["capabilities"]["workspace"]["applyEdit"] == true;
+        let peer_capable = |p: &Peer| {
+            p.ready
+                && !p.shutdown
+                && p.init_params["capabilities"]["workspace"]["applyEdit"] == true
+        };
         if let Some(id) = owner {
             ensure!(
-                capable && self.peers[&id].ready && !self.peers[&id].shutdown,
+                self.peers.get(&id).is_some_and(peer_capable),
                 "editor cannot accept workspace/applyEdit"
             );
             return Ok(Some(id));
         }
-        Ok(if capable && self.peers.len() == 1 {
+        Ok(if self.peers.len() == 1 {
             self.peers
                 .iter()
-                .find(|(_, p)| p.ready && !p.shutdown)
+                .find(|(_, p)| peer_capable(p))
                 .map(|(&id, _)| id)
         } else {
             None
@@ -472,6 +645,7 @@ impl Group {
         guard: Option<OwnedMutexGuard<()>>,
         reply: Response<Value>,
     ) {
+        self.touch();
         self.next += 1;
         let key = format!("mcp-edit/{}/{}", self.gid, self.next);
         let peer = self.peers.get_mut(&client).unwrap();
@@ -488,7 +662,8 @@ impl Group {
                 change["edits"].clone(),
             );
         }
-        if self.params["capabilities"]["workspace"]["workspaceEdit"]["documentChanges"] != true {
+        if peer.init_params["capabilities"]["workspace"]["workspaceEdit"]["documentChanges"] != true
+        {
             payload = json!({"changes":changes});
         }
         peer.send(

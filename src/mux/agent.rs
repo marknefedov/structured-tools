@@ -1,13 +1,14 @@
 //! MCP calls enter the same event loop as editor frames. A tool binds its
 //! authoritative snapshot and group revisions once per invocation.
 use super::{
-    Event, Group, Handle, Id, Router, command_starts_with, group::OpenDocument, same_command,
-    same_executable,
+    Event, Group, Handle, Id, Router, command_starts_with,
+    group::{OpenDocument, is_single_file_read},
+    same_command, same_executable,
 };
 use crate::{
     Result,
     lsp::{self, MAX_SOURCE_BYTES, PositionEncoding, file_uri, simplified, uri_key},
-    registry::{ResolvedServer, Role},
+    registry::{Registry, ResolvedServer, Role},
     tools::{Query, Source},
 };
 use serde_json::{Value, json};
@@ -75,12 +76,30 @@ impl Pool {
 
     pub async fn workspace_sources(&self, server: Option<&str>) -> Result<Vec<Source>> {
         let requested = server.map(str::to_owned);
-        let waiters = self
+        let prepared = self
             .call(move |router, reply| {
                 let res = router.prepare_workspace(requested.as_deref());
                 let _ = reply.send(res);
             })
             .await?;
+        let waiters = match prepared {
+            WorkspacePrepared::Waiters(w) => w,
+            WorkspacePrepared::NoRunning(registry) => {
+                let available = tokio::task::spawn_blocking(move || registry.available())
+                    .await
+                    .unwrap_or_default();
+                let names: Vec<String> = available
+                    .into_iter()
+                    .filter_map(|v| v["name"].as_str().map(str::to_owned))
+                    .collect();
+                let hint = if names.is_empty() {
+                    "pass a file `path`".to_owned()
+                } else {
+                    format!("pass `path` or `server` (available: {})", names.join(", "))
+                };
+                return Err(format!("no language server is running yet; {hint}").into());
+            }
+        };
         let mut out = vec![];
         let mut first_err = None;
         for rx in waiters {
@@ -149,41 +168,49 @@ impl Pool {
     }
 
     pub async fn request(&self, q: Query) -> Result<(Value, i64)> {
-        self.call(move |router, reply| match router.bound(&q.source) {
-            Ok(group) => group.query(q, reply),
-            Err(e) => {
-                let _ = reply.send(Err(e));
-            }
-        })
+        self.call(
+            move |router, reply| match router.bound_for_query(&q.source, q.method) {
+                Ok(group) => group.query(q, reply),
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            },
+        )
         .await
     }
 
     pub async fn status(&self, include_available: bool) -> Result<Value> {
-        self.call(move |router, reply| {
-            let mut servers = BTreeMap::new();
-            let mut sessions = vec![];
-            for group in router.groups.values() {
-                if let Some(key) = group.server_name() {
-                    servers.entry(key.to_owned()).or_insert(group.pid);
+        let (mut status, registry) = self
+            .call(move |router, reply| {
+                let mut servers = BTreeMap::new();
+                let mut sessions = vec![];
+                for group in router.groups.values() {
+                    if let Some(key) = group.server_name() {
+                        servers.entry(key.to_owned()).or_insert(group.pid);
+                    }
+                    sessions.push(group.status());
                 }
-                sessions.push(group.status());
-            }
-            let warnings = router.executable_mismatch_warnings();
-            let mut status = json!({
-                "root": simplified(&router.root),
-                "broker_pid": std::process::id(),
-                "servers": servers,
-                "sessions": sessions,
-            });
-            if !warnings.is_empty() {
-                status["warnings"] = json!(warnings);
-            }
-            if include_available {
-                status["available"] = json!(router.registry.available());
-            }
-            let _ = reply.send(Ok(status));
-        })
-        .await
+                let warnings = router.executable_mismatch_warnings();
+                let mut status = json!({
+                    "root": simplified(&router.root),
+                    "broker_pid": std::process::id(),
+                    "servers": servers,
+                    "sessions": sessions,
+                });
+                if !warnings.is_empty() {
+                    status["warnings"] = json!(warnings);
+                }
+                let reg = include_available.then(|| Arc::clone(&router.registry));
+                let _ = reply.send(Ok((status, reg)));
+            })
+            .await?;
+        if let Some(registry) = registry {
+            let available = tokio::task::spawn_blocking(move || registry.available())
+                .await
+                .map_err(|e| format!("failed to query available servers: {e}"))?;
+            status["available"] = json!(available);
+        }
+        Ok(status)
     }
 
     pub async fn restart(&self, path: Option<&Path>, server: Option<&str>) -> Result<Value> {
@@ -196,10 +223,52 @@ impl Pool {
     }
 
     pub async fn apply(&self, plan: crate::edits::Plan) -> Result<Value> {
-        self.call(move |router, reply| router.apply(plan, reply))
-            .await
+        let prepared = self
+            .call(move |router, reply| {
+                let res = router.prepare_apply(plan);
+                let _ = reply.send(res);
+            })
+            .await?;
+        match prepared {
+            PreparedApply::Preview(payload) => Ok(payload),
+            PreparedApply::Editor(rx) => rx
+                .await
+                .map_err(|_| "language server session stopped before replying")?,
+            PreparedApply::Disk(plan) => {
+                let files: Vec<String> = plan.changes.iter().map(|c| c.uri.clone()).collect();
+                let (plan, published) = tokio::task::spawn_blocking(move || {
+                    let res = plan.publish();
+                    (plan, res)
+                })
+                .await
+                .map_err(|e| format!("failed to publish edits: {e}"))?;
+                published?;
+                let notify_files = files.clone();
+                let _ = self
+                    .call(move |router, reply| {
+                        router.notify_disk_published(&notify_files);
+                        let _ = reply.send(Ok(()));
+                    })
+                    .await;
+                drop(plan);
+                Ok(json!({"applied":true,"via":"disk","files":files}))
+            }
+        }
     }
 }
+
+enum WorkspacePrepared {
+    Waiters(Vec<oneshot::Receiver<Result<Source>>>),
+    NoRunning(Arc<Registry>),
+}
+
+enum PreparedApply {
+    Preview(Value),
+    Editor(oneshot::Receiver<Result<Value>>),
+    Disk(crate::edits::Plan),
+}
+
+const MAX_WARM_HEADLESS_GROUPS: usize = 16;
 
 struct OpenGroup {
     gid: Id,
@@ -298,15 +367,41 @@ impl Router {
 
     fn group_matches_server(g: &Group, server: &ResolvedServer) -> bool {
         if g.headless() {
-            same_command(&g.command, &server.command)
-                && g.workspace_root == server.workspace_root
-                && g.params["initializationOptions"]
+            !g.private
+                && same_command(&g.command, &server.command)
+                && g.covers(&server.workspace_root)
+                && g.upstream_params["initializationOptions"]
                     == *server
                         .initialization_options
                         .as_ref()
                         .unwrap_or(&Value::Null)
         } else {
             command_starts_with(&g.command, &server.command) && g.covers(&server.workspace_root)
+        }
+    }
+
+    pub(super) fn evict_warm_headless(&mut self) {
+        loop {
+            let warm_count = self
+                .groups
+                .values()
+                .filter(|g| g.headless() && g.agent.keep_warm && !g.private)
+                .count();
+            if warm_count <= MAX_WARM_HEADLESS_GROUPS {
+                break;
+            }
+            let Some(victim) = self
+                .groups
+                .values()
+                .filter(|g| g.is_idle_warm_headless())
+                .min_by_key(|g| g.agent.last_used)
+                .map(|g| g.gid)
+            else {
+                break;
+            };
+            if let Some(group) = self.groups.get_mut(&victim) {
+                group.agent.keep_warm = false;
+            }
         }
     }
 
@@ -362,10 +457,7 @@ impl Router {
         Ok(rx)
     }
 
-    fn prepare_workspace(
-        &mut self,
-        requested: Option<&str>,
-    ) -> Result<Vec<oneshot::Receiver<Result<Source>>>> {
+    fn prepare_workspace(&mut self, requested: Option<&str>) -> Result<WorkspacePrepared> {
         let mut gids: Vec<(Id, String, Option<Role>)> = vec![];
         if let Some(req) = requested {
             match self.registry.resolve_by_name(req, None) {
@@ -407,18 +499,7 @@ impl Router {
                 }
             }
             if gids.is_empty() {
-                let names: Vec<String> = self
-                    .registry
-                    .available()
-                    .into_iter()
-                    .filter_map(|v| v["name"].as_str().map(str::to_owned))
-                    .collect();
-                let hint = if names.is_empty() {
-                    "pass a file `path`".to_owned()
-                } else {
-                    format!("pass `path` or `server` (available: {})", names.join(", "))
-                };
-                return Err(format!("no language server is running yet; {hint}").into());
+                return Ok(WorkspacePrepared::NoRunning(Arc::clone(&self.registry)));
             }
         }
         let mut receivers = Vec::with_capacity(gids.len());
@@ -440,7 +521,7 @@ impl Router {
             g.prepare(src, tx);
             receivers.push(rx);
         }
-        Ok(receivers)
+        Ok(WorkspacePrepared::Waiters(receivers))
     }
 
     fn prepare_for_file(
@@ -745,7 +826,10 @@ impl Router {
                     "conflicting editor sessions for {uri}"
                 );
             }
-            if Self::group_matches_server(g, server) && g.covers(&server.workspace_root) {
+            if !g.private
+                && Self::group_matches_server(g, server)
+                && g.covers(&server.workspace_root)
+            {
                 candidates.push(g);
             }
         }
@@ -770,6 +854,7 @@ impl Router {
                     !g.headless(),
                     same_command(&g.command, &server.command),
                     g.workspace_root == server.workspace_root,
+                    g.workspace_root.components().count(),
                 )
             };
             let best = candidates.iter().copied().max_by_key(rank).unwrap();
@@ -798,6 +883,21 @@ impl Router {
             "editor state changed during lookup, retry"
         );
         Ok(group)
+    }
+
+    fn bound_for_query(&mut self, src: &Source, method: &str) -> Result<&mut Group> {
+        if is_single_file_read(method) && !src.uri.is_empty() {
+            let group = self
+                .groups
+                .get_mut(&src.group)
+                .ok_or("session changed, retry")?;
+            ensure!(
+                !group.transitioning() && group.doc_revision_valid(&src.uri, src.revision),
+                "editor state changed during lookup, retry"
+            );
+            return Ok(group);
+        }
+        self.bound(src)
     }
 
     fn restart(&mut self, path: Option<&Path>, requested: Option<&str>) -> Result<Value> {
@@ -852,26 +952,46 @@ impl Router {
         Ok(json!({"server": name, "pid": group.pid}))
     }
 
-    fn apply(&mut self, mut plan: crate::edits::Plan, reply: Response<Value>) {
-        match self.prepare_apply(&mut plan) {
-            Ok((Some(id), payload)) => {
-                let files = plan.changes.iter().map(|c| c.uri.clone()).collect();
-                let guard = plan.guard.take();
-                self.groups
-                    .get_mut(&plan.source.group)
-                    .unwrap()
-                    .apply_edit(id, payload, files, guard, reply);
+    fn check_temporary_snapshot(
+        &self,
+        uri: &str,
+        key: &str,
+        expected_source: Option<&str>,
+    ) -> Result<()> {
+        let canon = lsp::file_path(uri).and_then(|p| p.canonicalize().ok());
+        let mut disk_text: Option<String> = None;
+        for group in self.groups.values() {
+            let covers = canon.as_ref().is_none_or(|p| group.covers(p));
+            if !covers {
+                continue;
             }
-            Ok((None, result)) => {
-                let _ = reply.send(Ok(result));
-            }
-            Err(e) => {
-                let _ = reply.send(Err(e));
+            if let Some(temp_text) = group.temporary_text(key) {
+                if let Some(expected) = expected_source {
+                    ensure!(
+                        temp_text.as_str() == expected,
+                        "stale temporary snapshot for {uri}: file changed during active query, retry"
+                    );
+                }
+                let current = match &disk_text {
+                    Some(text) => text.as_str(),
+                    None => {
+                        let path = canon
+                            .as_ref()
+                            .ok_or_else(|| format!("invalid file URI {uri}"))?;
+                        disk_text = Some(std::fs::read_to_string(path)?);
+                        disk_text.as_deref().unwrap()
+                    }
+                };
+                ensure!(
+                    current == temp_text.as_str(),
+                    "stale temporary snapshot for {uri}: file on disk changed during active query, retry"
+                );
             }
         }
+        Ok(())
     }
 
-    fn prepare_apply(&mut self, plan: &mut crate::edits::Plan) -> Result<(Option<Id>, Value)> {
+    fn prepare_apply(&mut self, mut plan: crate::edits::Plan) -> Result<PreparedApply> {
         ensure!(
             !self.groups.values().any(Group::transitioning),
             "editor buffers are moving between sessions, retry"
@@ -879,6 +999,17 @@ impl Router {
         let mut owner: Option<Id> = None;
         let mut open = vec![];
         self.bound(&plan.source)?;
+        if !plan.source.uri.is_empty()
+            && self.groups[&plan.source.group]
+                .document(&plan.source.uri)
+                .is_none()
+        {
+            self.check_temporary_snapshot(
+                &plan.source.uri,
+                &plan.source.uri,
+                Some(plan.source.text.as_str()),
+            )?;
+        }
         for change in &plan.changes {
             let key = uri_key(&change.uri);
             for group in self.groups.values() {
@@ -903,22 +1034,59 @@ impl Router {
                     .into());
                 }
                 Some(OpenDocument::Synced(doc)) => open.push(Some(doc.clone())),
-                None => open.push(None),
+                None => {
+                    let expected = (key == plan.source.uri).then_some(plan.source.text.as_str());
+                    self.check_temporary_snapshot(&change.uri, &key, expected)?;
+                    open.push(None);
+                }
             }
         }
         let group = self.bound(&plan.source)?;
+        group.touch();
         let payload = plan.validate(&open, |uri| group.version(uri))?;
         if plan.preview {
-            return Ok((None, payload));
+            return Ok(PreparedApply::Preview(payload));
         }
         if let Some(id) = group.edit_target(owner)? {
-            return Ok((Some(id), payload));
+            let files = plan.changes.iter().map(|c| c.uri.clone()).collect();
+            let guard = plan.guard.take();
+            let (tx, rx) = oneshot::channel();
+            group.apply_edit(id, payload, files, guard, tx);
+            return Ok(PreparedApply::Editor(rx));
         }
         ensure!(owner.is_none(), "cannot write an open file directly");
-        plan.publish()?;
-        Ok((
-            None,
-            json!({"applied":true,"via":"disk","files":plan.changes.iter().map(|c|&c.uri).collect::<Vec<_>>()}),
-        ))
+        Ok(PreparedApply::Disk(plan))
+    }
+
+    fn notify_disk_published(&mut self, files: &[String]) {
+        let resolved: Vec<(&String, Option<PathBuf>, String)> = files
+            .iter()
+            .map(|uri| {
+                let canon = lsp::file_path(uri).and_then(|p| p.canonicalize().ok());
+                let key = uri_key(uri);
+                (uri, canon, key)
+            })
+            .collect();
+        for group in self.groups.values_mut() {
+            let covered: Vec<(&String, &String)> = resolved
+                .iter()
+                .filter(|(_, canon, _)| canon.as_ref().is_some_and(|p| group.covers(p)))
+                .map(|(uri, _, key)| (*uri, key))
+                .collect();
+            if covered.is_empty() {
+                continue;
+            }
+            if group.headless() && group.is_initialized() {
+                let uris: Vec<String> = covered.iter().map(|(u, _)| (*u).clone()).collect();
+                group.notify_watched_files(&uris);
+            } else {
+                for (_, key) in covered {
+                    if group.temporary_text(key).is_some() {
+                        group.release_agent_document(key);
+                        group.bump_doc_revision(key);
+                    }
+                }
+            }
+        }
     }
 }
