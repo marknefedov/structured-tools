@@ -23,3 +23,7 @@ harness = false
 [[test]]
 name = "features"
 harness = false
+
+[[test]]
+name = "shims"
+harness = false

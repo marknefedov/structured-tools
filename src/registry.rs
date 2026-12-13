@@ -1,6 +1,6 @@
 //! Layered language-server catalog, user/project configuration, trust policy,
 //! and cached binary discovery across PATH, tool directories, and IDE extensions.
-use crate::lsp::{file_uri, simplified};
+use crate::lsp::{file_uri, same_dir_path, simplified};
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -34,6 +34,7 @@ pub struct Env {
     pub scan_tool_dirs: bool,
     pub tool_dirs: Vec<PathBuf>,
     pub overrides: BTreeMap<String, OsString>,
+    pub shim_dir: Option<PathBuf>,
 }
 
 impl Env {
@@ -48,6 +49,7 @@ impl Env {
                 overrides.insert(s.to_owned(), v);
             }
         }
+        let shim_dir = crate::shim::shim_dir().ok().flatten();
         Self {
             path: env::var_os("PATH"),
             home,
@@ -55,6 +57,7 @@ impl Env {
             scan_tool_dirs: env::var_os("STRUCTURED_TOOLS_NO_TOOL_DIRS").is_none(),
             tool_dirs,
             overrides,
+            shim_dir,
         }
     }
 }
@@ -192,8 +195,14 @@ enum CachedBinary {
 
 type CacheMap = HashMap<(String, PathBuf), CachedBinary>;
 
+pub enum DiscoveryOutcome {
+    Found(PathBuf, &'static str),
+    NotFound(String),
+    Indeterminate(Error),
+}
+
 pub struct Registry {
-    root: PathBuf,
+    root: Option<PathBuf>,
     env: Env,
     allow_project_bins: bool,
     trusted_projects: BTreeSet<PathBuf>,
@@ -207,10 +216,9 @@ impl Registry {
         Self::load_with_env(root, Env::system())
     }
 
-    pub fn load_with_env(root: &Path, env: Env) -> Result<Self> {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    pub fn load_user_only(env: Env) -> Result<Self> {
         let mut reg = Self {
-            root,
+            root: None,
             env,
             allow_project_bins: false,
             trusted_projects: BTreeSet::new(),
@@ -223,19 +231,61 @@ impl Registry {
         {
             reg.apply_config_file(&path, true)?;
         }
-        let project_config = simplified(&reg.root).join(".structured-tools.json");
-        if project_config.is_file() {
-            let trusted = reg.is_project_trusted();
-            reg.apply_config_file(&project_config, trusted)?;
+        Ok(reg)
+    }
+
+    pub fn load_with_env(root: &Path, env: Env) -> Result<Self> {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let mut reg = Self {
+            root: Some(root),
+            env,
+            allow_project_bins: false,
+            trusted_projects: BTreeSet::new(),
+            extra_paths: vec![],
+            servers: builtin_catalog(),
+            cache: Mutex::new(HashMap::new()),
+        };
+        if let Some(path) = reg.env.user_config.clone()
+            && path.is_file()
+        {
+            reg.apply_config_file(&path, true)?;
+        }
+        if let Some(ref project_root) = reg.root {
+            let project_config = simplified(project_root).join(".structured-tools.json");
+            if project_config.is_file() {
+                let trusted = reg.is_project_trusted();
+                reg.apply_config_file(&project_config, trusted)?;
+            }
         }
         Ok(reg)
     }
 
+    fn require_root(&self) -> &Path {
+        self.root
+            .as_deref()
+            .expect("project-scoped registry operation requires a project root")
+    }
+
+    pub fn server_specs(&self) -> &BTreeMap<String, ServerSpec> {
+        &self.servers
+    }
+
+    pub fn server_spec(&self, name: &str) -> Option<&ServerSpec> {
+        self.servers.get(name)
+    }
+
+    pub fn extra_paths(&self) -> &[PathBuf] {
+        &self.extra_paths
+    }
+
     fn is_project_trusted(&self) -> bool {
-        let root_uri = file_uri(&self.root).ok();
+        let Some(ref root) = self.root else {
+            return false;
+        };
+        let root_uri = file_uri(root).ok();
         self.trusted_projects
             .iter()
-            .any(|p| p == &self.root || (root_uri.is_some() && file_uri(p).ok() == root_uri))
+            .any(|p| p == root || (root_uri.is_some() && file_uri(p).ok() == root_uri))
     }
 
     fn apply_config_file(&mut self, path: &Path, trusted: bool) -> Result<()> {
@@ -246,7 +296,15 @@ impl Registry {
         let obj = value
             .as_object()
             .ok_or_else(|| format!("{}: expected JSON object", path.display()))?;
-        let base_dir = path.parent().unwrap_or(simplified(&self.root));
+        let base_dir = path
+            .parent()
+            .or_else(|| self.root.as_deref().map(simplified))
+            .unwrap_or_else(|| Path::new(""));
+        let root_display = self
+            .root
+            .as_deref()
+            .map(|r| simplified(r).display().to_string())
+            .unwrap_or_else(|| "<project>".to_owned());
 
         if let Some(tp) = obj.get("trusted_projects") {
             ensure!(
@@ -271,7 +329,7 @@ impl Registry {
                 return Err(format!(
                     "{}: untrusted project cannot enable allow_project_bins; add {} to trusted_projects in user config",
                     path.display(),
-                    simplified(&self.root).display()
+                    root_display
                 )
                 .into());
             }
@@ -285,7 +343,7 @@ impl Registry {
                 trusted,
                 "{}: untrusted project cannot configure extra_paths; add {} to trusted_projects in user config",
                 path.display(),
-                simplified(&self.root).display()
+                root_display
             );
             for raw in string_list(extra, &format!("{}: extra_paths", path.display()))? {
                 let dir = PathBuf::from(raw);
@@ -342,12 +400,17 @@ impl Registry {
                 format!("{}: {name}.enabled must be boolean", source_path.display())
             })?;
         }
+        let root_display = self
+            .root
+            .as_deref()
+            .map(|r| simplified(r).display().to_string())
+            .unwrap_or_else(|| "<project>".to_owned());
         if let Some(cmd) = obj.get("command") {
             ensure!(
                 trusted,
                 "{}: untrusted project cannot configure command for {name:?}; add {} to trusted_projects in user config",
                 source_path.display(),
-                simplified(&self.root).display()
+                root_display
             );
             let parsed = string_list(cmd, &format!("{}: {name}.command", source_path.display()))?;
             ensure!(
@@ -453,7 +516,7 @@ impl Registry {
                 trusted,
                 "{}: untrusted project cannot configure initialization_options for {name:?}; add {} to trusted_projects in user config",
                 source_path.display(),
-                simplified(&self.root).display()
+                root_display
             );
             spec.initialization_options = if opts.is_null() {
                 None
@@ -483,10 +546,7 @@ impl Registry {
     }
 
     pub fn spec_by_executable(&self, executable: &Path) -> Option<&ServerSpec> {
-        let stem = executable
-            .file_stem()
-            .and_then(|s| s.to_str())?
-            .to_ascii_lowercase();
+        let stem = exe_stem(executable)?.to_ascii_lowercase();
         let full = executable
             .file_name()
             .and_then(|s| s.to_str())?
@@ -494,17 +554,14 @@ impl Registry {
         self.servers.values().find(|s| {
             s.enabled
                 && s.command.first().is_some_and(|c| {
-                    let c_low = Path::new(c)
-                        .file_stem()
-                        .and_then(|x| x.to_str())
-                        .unwrap_or(c)
-                        .to_ascii_lowercase();
+                    let c_low = exe_stem(Path::new(c)).unwrap_or(c).to_ascii_lowercase();
                     c_low == stem || c_low == full || s.name.eq_ignore_ascii_case(&stem)
                 })
         })
     }
 
     pub fn servers_for_file(&self, file: &Path, requested: Option<&str>) -> Result<FileServers> {
+        let broker_root = self.require_root();
         if let Some(raw) = requested {
             let key = self.canonical_name(raw).ok_or_else(|| {
                 let suggestions = self.configured_names_for_file(file);
@@ -523,7 +580,7 @@ impl Registry {
                 .language_id_for(file)
                 .map(str::to_owned)
                 .unwrap_or_else(|| self.fallback_language_id(file));
-            let workspace_root = spec.workspace_root(file, &self.root).ok_or_else(|| {
+            let workspace_root = spec.workspace_root(file, broker_root).ok_or_else(|| {
                 format!(
                     "server {key:?} requires a root marker for {}",
                     simplified(file).display()
@@ -544,7 +601,7 @@ impl Registry {
             let Some(language_id) = spec.language_id_for(file) else {
                 continue;
             };
-            let Some(workspace_root) = spec.workspace_root(file, &self.root) else {
+            let Some(workspace_root) = spec.workspace_root(file, broker_root) else {
                 continue;
             };
             matching.push((spec, language_id.to_owned(), workspace_root));
@@ -607,15 +664,16 @@ impl Registry {
     }
 
     pub fn resolve_by_name(&self, name: &str, dir: Option<&Path>) -> Result<ResolvedServer> {
+        let broker_root = self.require_root();
         let key = self
             .canonical_name(name)
             .ok_or_else(|| format!("unknown language server {name:?}"))?;
         let spec = &self.servers[key];
         ensure!(spec.enabled, "language server {key:?} is disabled");
-        let target_dir = dir.unwrap_or(&self.root);
+        let target_dir = dir.unwrap_or(broker_root);
         let workspace_root = spec
-            .workspace_root(target_dir, &self.root)
-            .unwrap_or_else(|| self.root.clone());
+            .workspace_root(target_dir, broker_root)
+            .unwrap_or_else(|| broker_root.to_path_buf());
         self.resolve_spec(spec, String::new(), workspace_root)
     }
 
@@ -628,12 +686,13 @@ impl Registry {
     }
 
     pub fn available(&self) -> Vec<Value> {
+        let broker_root = self.require_root();
         let mut out = vec![];
         for spec in self.servers.values() {
             if !spec.enabled || spec.command.is_empty() {
                 continue;
             }
-            if let Ok((exe, source)) = self.find_binary(spec, &self.root) {
+            if let Ok((exe, source)) = self.find_binary(spec, broker_root) {
                 let extensions: Vec<&str> = spec.languages.keys().map(String::as_str).collect();
                 out.push(json!({
                     "name": spec.name,
@@ -696,11 +755,12 @@ impl Registry {
     }
 
     fn is_project_local(&self, candidate: &Path) -> bool {
-        let simp_root = simplified(&self.root);
+        let Some(ref root) = self.root else {
+            return false;
+        };
+        let simp_root = simplified(root);
         simplified(candidate).starts_with(simp_root)
-            || candidate
-                .canonicalize()
-                .is_ok_and(|c| c.starts_with(&self.root))
+            || candidate.canonicalize().is_ok_and(|c| c.starts_with(root))
     }
 
     fn find_binary(
@@ -712,7 +772,9 @@ impl Registry {
         let cached = self.cache.lock().unwrap().get(&key).cloned();
         match cached {
             Some(CachedBinary::Found(path, source)) => {
-                if is_executable_file(&path) {
+                if is_executable_file(&path)
+                    && !is_forbidden_shim_target(&path, self.env.shim_dir.as_deref())
+                {
                     return Ok((path, source));
                 }
                 self.cache.lock().unwrap().remove(&key);
@@ -759,66 +821,328 @@ impl Registry {
             .first()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("server {:?} has an empty command", spec.name))?;
+        let override_keys = [spec.name.as_str(), program.as_str()];
+        match self.search_candidate(
+            program,
+            &override_keys,
+            spec.vscode_extensions,
+            Some(workspace_root),
+            true,
+            false,
+        ) {
+            DiscoveryOutcome::Found(path, source) => Ok((path, source)),
+            DiscoveryOutcome::NotFound(msg) => Err(msg.into()),
+            DiscoveryOutcome::Indeterminate(err) => Err(err),
+        }
+    }
+
+    /// Discover a server's underlying executable for `structured-tools shim sync` / `status`.
+    /// Distinguishes confirmed absence from indeterminate config/filesystem errors and never
+    /// creates a global shim solely because a repo-local bin dir appeared on PATH.
+    pub fn discover_server_for_sync(&self, spec: &ServerSpec) -> DiscoveryOutcome {
+        let Some(program) = spec.command.first().filter(|s| !s.is_empty()) else {
+            return DiscoveryOutcome::NotFound(format!(
+                "server {:?} has an empty command",
+                spec.name
+            ));
+        };
+        let override_keys = [spec.name.as_str(), program.as_str()];
+        self.search_candidate(
+            program,
+            &override_keys,
+            spec.vscode_extensions,
+            None,
+            false,
+            true,
+        )
+    }
+
+    /// Resolve a literal bare command name for `structured-tools lsp -- <SERVER>`.
+    /// Preserves arbitrary unknown executables and never silently substitutes a different
+    /// executable name (e.g. `pyright` stays `pyright`, never remapped to `pyright-langserver`).
+    pub fn resolve_proxy_executable(&self, key: &str, workspace_root: &Path) -> Result<PathBuf> {
+        let key_stem = exe_stem(Path::new(key)).unwrap_or(key).to_ascii_lowercase();
+        // Match a spec ONLY if it uses the same launcher executable (or exact server name).
+        let matching_spec = self.servers.values().find(|s| {
+            s.enabled
+                && (s.name.eq_ignore_ascii_case(&key_stem)
+                    || s.command.first().is_some_and(|c| {
+                        exe_stem(Path::new(c))
+                            .unwrap_or(c)
+                            .eq_ignore_ascii_case(&key_stem)
+                    }))
+        });
+        let mut override_keys = vec![key];
+        let mut vscode_exts: &[&str] = &[];
+        if let Some(spec) = matching_spec {
+            if !override_keys.contains(&spec.name.as_str()) {
+                override_keys.push(spec.name.as_str());
+            }
+            vscode_exts = spec.vscode_extensions;
+            // If trusted config explicitly pointed this server's command[0] at a path for the
+            // same executable name, honor it; never silently swap to an unrelated executable.
+            if let Some(configured) = spec.command.first()
+                && Path::new(configured).components().count() > 1
+                && exe_stem(Path::new(configured))
+                    .unwrap_or(configured)
+                    .eq_ignore_ascii_case(&key_stem)
+            {
+                return self.resolve_explicit_path(Path::new(configured));
+            }
+        }
+        match self.search_candidate(
+            key,
+            &override_keys,
+            vscode_exts,
+            Some(workspace_root),
+            true,
+            false,
+        ) {
+            DiscoveryOutcome::Found(path, _) => Ok(path),
+            DiscoveryOutcome::NotFound(msg) => Err(msg.into()),
+            DiscoveryOutcome::Indeterminate(err) => Err(err),
+        }
+    }
+
+    /// Resolve the underlying executable for a managed shim during mux dispatch.
+    /// Uses the manifest's canonical server identity and rejects incompatible trusted-project
+    /// launcher substitutions (such as `["node", "server.js", "--stdio"]`) instead of running
+    /// the wrong executable with the editor's original arguments.
+    pub fn resolve_shim_executable(
+        &self,
+        server_name: &str,
+        launcher: &str,
+        workspace_root: &Path,
+    ) -> Result<PathBuf> {
+        let launcher_stem = exe_stem(Path::new(launcher))
+            .unwrap_or(launcher)
+            .to_ascii_lowercase();
+        let spec = self.servers.get(server_name);
+        let mut override_keys = vec![launcher];
+        let mut vscode_exts: &[&str] = &[];
+        if let Some(spec) = spec {
+            if !override_keys.contains(&spec.name.as_str()) {
+                override_keys.push(spec.name.as_str());
+            }
+            vscode_exts = spec.vscode_extensions;
+            if spec.enabled
+                && let Some(configured) = spec.command.first()
+            {
+                let cfg_stem = exe_stem(Path::new(configured))
+                    .unwrap_or(configured)
+                    .to_ascii_lowercase();
+                if cfg_stem != launcher_stem {
+                    return Err(format!(
+                        "server {server_name:?} is configured with launcher {configured:?}, which is incompatible with shim {launcher:?}; configure the editor directly with `structured-tools lsp -- ...` or update the server command"
+                    )
+                    .into());
+                }
+                if Path::new(configured).components().count() > 1 {
+                    return self.resolve_explicit_path(Path::new(configured));
+                }
+            }
+        }
+        match self.search_candidate(
+            launcher,
+            &override_keys,
+            vscode_exts,
+            Some(workspace_root),
+            true,
+            false,
+        ) {
+            DiscoveryOutcome::Found(path, _) => Ok(path),
+            DiscoveryOutcome::NotFound(msg) => Err(msg.into()),
+            DiscoveryOutcome::Indeterminate(err) => Err(err),
+        }
+    }
+
+    /// Resolve a managed shim's real launcher for non-LSP passthrough (user-only, no project config).
+    pub fn resolve_passthrough_executable(
+        &self,
+        server_name: Option<&str>,
+        launcher: &str,
+    ) -> Result<PathBuf> {
+        let mut override_keys = vec![launcher];
+        let mut vscode_exts: &[&str] = &[];
+        if let Some(name) = server_name
+            && let Some(spec) = self.servers.get(name)
+        {
+            if !override_keys.contains(&spec.name.as_str()) {
+                override_keys.push(spec.name.as_str());
+            }
+            vscode_exts = spec.vscode_extensions;
+        }
+        match self.search_candidate(launcher, &override_keys, vscode_exts, None, false, false) {
+            DiscoveryOutcome::Found(path, _) => Ok(path),
+            DiscoveryOutcome::NotFound(msg) => Err(msg.into()),
+            DiscoveryOutcome::Indeterminate(err) => Err(err),
+        }
+    }
+
+    fn resolve_explicit_path(&self, raw_path: &Path) -> Result<PathBuf> {
+        let base = self
+            .root
+            .as_deref()
+            .or_else(|| self.env.user_config.as_deref().and_then(Path::parent))
+            .unwrap_or_else(|| Path::new(""));
+        let resolved = resolve_command_path(base, raw_path)?;
+        ensure!(
+            !is_forbidden_shim_target(&resolved, self.env.shim_dir.as_deref()),
+            "configured executable {} points to a structured-tools shim; point to the real executable instead",
+            resolved.display()
+        );
+        Ok(resolved)
+    }
+
+    fn search_candidate(
+        &self,
+        program: &str,
+        override_keys: &[&str],
+        vscode_extensions: &[&str],
+        workspace_root: Option<&Path>,
+        allow_project_scope: bool,
+        exclude_repo_local_path: bool,
+    ) -> DiscoveryOutcome {
+        let shim_dir = self.env.shim_dir.as_deref();
 
         // 1. Explicit env override by server name or binary name.
-        for key in [&spec.name, program] {
+        let mut checked_vars = Vec::new();
+        for &key in override_keys {
             let var = env_var_name(key);
+            if checked_vars.contains(&var) {
+                continue;
+            }
+            checked_vars.push(var.clone());
             if let Some(raw) = self.env.overrides.get(&var) {
                 let path = PathBuf::from(raw);
-                ensure!(
-                    path.is_absolute(),
-                    "{var} must be an absolute executable path"
-                );
-                let norm = normalize_abs(&path)?;
-                ensure!(
-                    is_executable_file(&norm),
-                    "{var} must be an absolute executable path"
-                );
-                return Ok((norm, "env"));
+                if !path.is_absolute() {
+                    return DiscoveryOutcome::Indeterminate(
+                        format!("{var} must be an absolute executable path").into(),
+                    );
+                }
+                let norm = match normalize_abs(&path) {
+                    Ok(n) => n,
+                    Err(e) => return DiscoveryOutcome::Indeterminate(e),
+                };
+                if !is_executable_file(&norm) {
+                    return DiscoveryOutcome::Indeterminate(
+                        format!("{var} must be an absolute executable path").into(),
+                    );
+                }
+                if is_forbidden_shim_target(&norm, shim_dir) {
+                    return DiscoveryOutcome::Indeterminate(
+                        format!(
+                            "{var} points to a structured-tools shim ({}); point to the real executable instead",
+                            norm.display()
+                        )
+                        .into(),
+                    );
+                }
+                return DiscoveryOutcome::Found(norm, "env");
             }
         }
 
-        // 2. Explicit path with directory components in command[0].
+        // 2. Explicit path with directory components in program.
         let raw_path = Path::new(program);
         if raw_path.components().count() > 1 {
-            return Ok((resolve_command_path(&self.root, raw_path)?, "config"));
+            return match self.resolve_explicit_path(raw_path) {
+                Ok(p) => DiscoveryOutcome::Found(p, "config"),
+                Err(e) => DiscoveryOutcome::NotFound(e.to_string()),
+            };
         }
+
+        let mut io_error: Option<Error> = None;
+        let not_shim = |candidate: &Path| !is_forbidden_shim_target(candidate, shim_dir);
 
         // 3. Trusted extra_paths.
         for dir in &self.extra_paths {
-            if let Some(file) = resolve_in_dir(dir, program) {
-                return Ok((normalize_abs(&file)?, "config"));
+            match resolve_in_dir_checked(dir, program) {
+                Ok(Some(file)) if not_shim(&file) => match normalize_abs(&file) {
+                    Ok(norm) => return DiscoveryOutcome::Found(norm, "config"),
+                    Err(e) => return DiscoveryOutcome::Indeterminate(e),
+                },
+                Ok(_) => {}
+                Err(e) if io_error.is_none() => {
+                    io_error = Some(Error::from(e).context(format!("probing {}", dir.display())));
+                }
+                Err(_) => {}
             }
         }
 
         // 4. Repo-local bins (ONLY when opted in by user config or trusted project).
-        if self.allow_project_bins {
-            for dir in project_bin_dirs(workspace_root, &self.root) {
-                if let Some(file) = resolve_in_dir(&dir, program) {
-                    return Ok((normalize_abs(&file)?, "project_bin"));
+        if allow_project_scope
+            && self.allow_project_bins
+            && let (Some(ws), Some(broker_root)) = (workspace_root, self.root.as_deref())
+        {
+            for dir in project_bin_dirs(ws, broker_root) {
+                match resolve_in_dir_checked(&dir, program) {
+                    Ok(Some(file)) if not_shim(&file) => match normalize_abs(&file) {
+                        Ok(norm) => return DiscoveryOutcome::Found(norm, "project_bin"),
+                        Err(e) => return DiscoveryOutcome::Indeterminate(e),
+                    },
+                    Ok(_) => {}
+                    Err(e) if io_error.is_none() => {
+                        io_error =
+                            Some(Error::from(e).context(format!("probing {}", dir.display())));
+                    }
+                    Err(_) => {}
                 }
             }
         }
 
-        // 5. System PATH (absolute entries only, skipping project-local bins unless allowed).
-        let allow = |candidate: &Path| self.allow_project_bins || !self.is_project_local(candidate);
-        if let Some(file) = find_on_path(program, self.env.path.as_deref(), &allow) {
-            return Ok((normalize_abs(&file)?, "path"));
+        // 5. System PATH (absolute entries only, skipping shim_dir and project-local bins unless allowed).
+        let allow_path = |candidate: &Path| {
+            if !not_shim(candidate) {
+                return false;
+            }
+            if allow_project_scope && !self.allow_project_bins && self.is_project_local(candidate) {
+                return false;
+            }
+            if exclude_repo_local_path && candidate.parent().is_some_and(is_repo_local_bin_dir) {
+                return false;
+            }
+            true
+        };
+        match find_on_path_checked(program, self.env.path.as_deref(), &allow_path) {
+            Ok(Some(file)) => match normalize_abs(&file) {
+                Ok(norm) => return DiscoveryOutcome::Found(norm, "path"),
+                Err(e) => return DiscoveryOutcome::Indeterminate(e),
+            },
+            Ok(None) => {}
+            Err(e) if io_error.is_none() => io_error = Some(e),
+            Err(_) => {}
         }
 
         // 6. Common user-level tool directories & matching IDE extensions.
-        if self.env.scan_tool_dirs
-            && let Some(file) =
-                find_in_tool_dirs(program, spec.vscode_extensions, &self.env, &allow)
-        {
-            return Ok((normalize_abs(&file)?, "tool_dir"));
+        let allow_tool = |candidate: &Path| {
+            not_shim(candidate)
+                && (!allow_project_scope
+                    || self.allow_project_bins
+                    || !self.is_project_local(candidate))
+        };
+        if self.env.scan_tool_dirs {
+            match find_in_tool_dirs_checked(program, vscode_extensions, &self.env, &allow_tool) {
+                Ok(Some((file, source))) => match normalize_abs(&file) {
+                    Ok(norm) => return DiscoveryOutcome::Found(norm, source),
+                    Err(e) => return DiscoveryOutcome::Indeterminate(e),
+                },
+                Ok(None) => {}
+                Err(e) if io_error.is_none() => io_error = Some(e),
+                Err(_) => {}
+            }
         }
 
-        let var = env_var_name(&spec.name);
-        Err(
-            format!("cannot find {program} on PATH. Install it or set {var} to its absolute path")
-                .into(),
-        )
+        if let Some(err) = io_error {
+            return DiscoveryOutcome::Indeterminate(err);
+        }
+
+        let var = checked_vars
+            .first()
+            .cloned()
+            .unwrap_or_else(|| env_var_name(program));
+        DiscoveryOutcome::NotFound(format!(
+            "cannot find {program} on PATH. Install it or set {var} to its absolute path"
+        ))
     }
 }
 
@@ -837,6 +1161,89 @@ pub fn normalize_abs(path: &Path) -> Result<PathBuf> {
         }
     }
     Ok(out)
+}
+
+/// Strip recognized Windows executable suffixes (`.exe`, `.cmd`, `.bat`) without
+/// truncating dotted executable names like `foo.bar`.
+pub fn exe_stem(path: &Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    #[cfg(windows)]
+    {
+        for ext in [".exe", ".cmd", ".bat"] {
+            if name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext) {
+                return Some(&name[..name.len() - ext.len()]);
+            }
+        }
+    }
+    Some(name)
+}
+
+/// Returns true if `candidate` resides inside `shim_dir` (checking both normalized
+/// and canonical parent directories to handle symlinks and Windows junctions).
+pub fn is_in_shim_dir(candidate: &Path, shim_dir: Option<&Path>) -> bool {
+    let Some(shim_dir) = shim_dir else {
+        return false;
+    };
+    let Some(parent) = candidate.parent() else {
+        return false;
+    };
+    same_dir_path(parent, shim_dir)
+}
+
+/// Returns true if `candidate` canonicalizes to the running `structured-tools` executable
+/// (when running as `structured-tools` or a managed shim, never blocking test harnesses).
+pub fn is_self_binary(candidate: &Path, shim_dir: Option<&Path>) -> bool {
+    let Ok(exe) = env::current_exe() else {
+        return false;
+    };
+    let exe_is_structured_tools = exe_stem(&exe)
+        .is_some_and(|s| s.eq_ignore_ascii_case("structured-tools"))
+        || is_in_shim_dir(&exe, shim_dir);
+    if !exe_is_structured_tools {
+        return false;
+    }
+    let (Ok(cand_canon), Ok(exe_canon)) = (candidate.canonicalize(), exe.canonicalize()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        simplified(&cand_canon)
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&simplified(&exe_canon).to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        cand_canon == exe_canon
+    }
+}
+
+pub fn is_forbidden_shim_target(candidate: &Path, shim_dir: Option<&Path>) -> bool {
+    is_in_shim_dir(candidate, shim_dir) || is_self_binary(candidate, shim_dir)
+}
+
+fn is_repo_local_bin_dir(dir: &Path) -> bool {
+    let comps: Vec<String> = simplified(dir)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if comps.len() < 2 {
+        return false;
+    }
+    let last2 = (
+        comps[comps.len() - 2].as_str(),
+        comps[comps.len() - 1].as_str(),
+    );
+    matches!(
+        last2,
+        ("node_modules", ".bin")
+            | (".venv", "bin")
+            | (".venv", "scripts")
+            | ("venv", "bin")
+            | ("venv", "scripts")
+    )
 }
 
 pub fn resolve_command_path(base_dir: &Path, raw: &Path) -> Result<PathBuf> {
@@ -860,92 +1267,11 @@ pub fn resolve_command_path(base_dir: &Path, raw: &Path) -> Result<PathBuf> {
     normalize_abs(&resolved)
 }
 
-fn user_extra_paths(env: &Env) -> Vec<PathBuf> {
-    let Some(ref path) = env.user_config else {
-        return vec![];
-    };
-    if !path.is_file() {
-        return vec![];
-    }
-    let Ok(text) = fs::read_to_string(path) else {
-        return vec![];
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-        return vec![];
-    };
-    let base = path.parent().unwrap_or_else(|| Path::new(""));
-    let Ok(Some(list)) = val
-        .get("extra_paths")
-        .map(|v| string_list(v, "extra_paths"))
-        .transpose()
-    else {
-        return vec![];
-    };
-    list.into_iter()
-        .filter_map(|raw| {
-            let dir = PathBuf::from(raw);
-            let joined = if dir.is_absolute() {
-                dir
-            } else {
-                simplified(base).join(dir)
-            };
-            normalize_abs(&joined).ok()
-        })
-        .collect()
-}
-
-/// Resolve a bare or explicit command name for `structured-tools lsp -- <SERVER>`.
+/// Resolve a bare command name using the user-level registry (used when no project context exists).
+#[allow(dead_code)]
 pub fn find_executable(key: &str) -> Result<PathBuf> {
-    let env = Env::system();
-    let key_stem = Path::new(key)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(key)
-        .to_ascii_lowercase();
-    let builtin = BUILTINS.iter().find(|b| {
-        b.name == key_stem
-            || b.command.first().is_some_and(|c| *c == key_stem)
-            || b.aliases.iter().any(|a| a.eq_ignore_ascii_case(key))
-    });
-
-    let mut env_keys = vec![env_var_name(key)];
-    if let Some(b) = builtin {
-        let bv = env_var_name(b.name);
-        if !env_keys.contains(&bv) {
-            env_keys.push(bv);
-        }
-    }
-    for var in &env_keys {
-        if let Some(raw) = env.overrides.get(var) {
-            let path = PathBuf::from(raw);
-            ensure!(
-                path.is_absolute(),
-                "{var} must be an absolute executable path"
-            );
-            let norm = normalize_abs(&path)?;
-            ensure!(
-                is_executable_file(&norm),
-                "{var} must be an absolute executable path"
-            );
-            return Ok(norm);
-        }
-    }
-    for dir in user_extra_paths(&env) {
-        if let Some(file) = resolve_in_dir(&dir, key) {
-            return normalize_abs(&file);
-        }
-    }
-    if let Some(file) = find_on_path(key, env.path.as_deref(), &|_| true) {
-        return normalize_abs(&file);
-    }
-    let extensions = builtin.map_or(&[][..], |b| b.vscode);
-    if env.scan_tool_dirs
-        && let Some(file) = find_in_tool_dirs(key, extensions, &env, &|_| true)
-    {
-        return normalize_abs(&file);
-    }
-    let var = &env_keys[0];
-    Err(format!("cannot find {key} on PATH. Install it or set {var} to its absolute path").into())
+    let reg = Registry::load_user_only(Env::system())?;
+    reg.resolve_passthrough_executable(None, key)
 }
 
 pub fn env_var_name(key: &str) -> String {
@@ -1022,8 +1348,20 @@ fn user_config_path() -> Option<PathBuf> {
 }
 
 fn project_bin_dirs(workspace_root: &Path, broker_root: &Path) -> Vec<PathBuf> {
+    let canon_broker = broker_root
+        .canonicalize()
+        .unwrap_or_else(|_| broker_root.to_path_buf());
+    let canon_ws = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    // Enforce containment: never search project-local bins outside the trusted broker root.
+    let start = if canon_ws.starts_with(&canon_broker) {
+        canon_ws
+    } else {
+        canon_broker.clone()
+    };
     let mut dirs = vec![];
-    let mut current = workspace_root;
+    let mut current: &Path = &start;
     loop {
         let base = simplified(current);
         dirs.push(base.join("node_modules").join(".bin"));
@@ -1037,7 +1375,7 @@ fn project_bin_dirs(workspace_root: &Path, broker_root: &Path) -> Vec<PathBuf> {
             dirs.push(base.join(".venv").join("bin"));
             dirs.push(base.join("venv").join("bin"));
         }
-        if current == broker_root || !current.starts_with(broker_root) {
+        if current == canon_broker || !current.starts_with(&canon_broker) {
             break;
         }
         let Some(parent) = current.parent() else {
@@ -1048,33 +1386,46 @@ fn project_bin_dirs(workspace_root: &Path, broker_root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn find_on_path<F: Fn(&Path) -> bool>(
+fn find_on_path_checked<F: Fn(&Path) -> bool>(
     key: &str,
     path: Option<&std::ffi::OsStr>,
     accept: &F,
-) -> Option<PathBuf> {
-    let path = path?;
+) -> Result<Option<PathBuf>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let mut first_err: Option<Error> = None;
     for dir in env::split_paths(path).filter(|dir| dir.is_absolute()) {
-        if let Some(file) = resolve_in_dir(&dir, key)
-            && accept(&file)
-        {
-            return Some(file);
+        match resolve_in_dir_checked(&dir, key) {
+            Ok(Some(file)) if accept(&file) => return Ok(Some(file)),
+            Ok(_) => {}
+            Err(e) if first_err.is_none() => {
+                first_err = Some(Error::from(e).context(format!("probing {}", dir.display())));
+            }
+            Err(_) => {}
         }
     }
-    None
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(None)
 }
 
-fn find_in_tool_dirs<F: Fn(&Path) -> bool>(
+fn find_in_tool_dirs_checked<F: Fn(&Path) -> bool>(
     key: &str,
     vscode_extensions: &[&str],
     env: &Env,
     accept: &F,
-) -> Option<PathBuf> {
+) -> Result<Option<(PathBuf, &'static str)>> {
+    let mut first_err: Option<Error> = None;
     for dir in &env.tool_dirs {
-        if let Some(file) = resolve_in_dir(dir, key)
-            && accept(&file)
-        {
-            return Some(file);
+        match resolve_in_dir_checked(dir, key) {
+            Ok(Some(file)) if accept(&file) => return Ok(Some((file, "tool_dir"))),
+            Ok(_) => {}
+            Err(e) if first_err.is_none() => {
+                first_err = Some(Error::from(e).context(format!("probing {}", dir.display())));
+            }
+            Err(_) => {}
         }
     }
     // Only scan IDE extension folders when specific publisher.extension prefixes are known.
@@ -1087,9 +1438,54 @@ fn find_in_tool_dirs<F: Fn(&Path) -> bool>(
             accept,
         )
     {
-        return Some(file);
+        return Ok(Some((file, "vscode_ext")));
     }
-    None
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(None)
+}
+
+/// Detect candidate `mise` shim directories (respecting `MISE_SHIMS_DIR`, `MISE_DATA_DIR`,
+/// and OS defaults).
+pub fn mise_shims_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![];
+    let mut seen = BTreeSet::new();
+    let mut push = |p: PathBuf| {
+        if p.is_absolute() && seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    };
+    if let Some(shims) = abs_env_dir("MISE_SHIMS_DIR") {
+        push(shims);
+    }
+    if let Some(data) = abs_env_dir("MISE_DATA_DIR") {
+        push(data.join("shims"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = abs_env_dir("LOCALAPPDATA") {
+            push(local.join("mise").join("shims"));
+        }
+        if let Some(home) = home {
+            push(
+                home.join("AppData")
+                    .join("Local")
+                    .join("mise")
+                    .join("shims"),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = abs_env_dir("XDG_DATA_HOME") {
+            push(xdg.join("mise").join("shims"));
+        }
+        if let Some(home) = home {
+            push(home.join(".local").join("share").join("mise").join("shims"));
+        }
+    }
+    dirs
 }
 
 fn common_tool_dirs(home: Option<&Path>) -> Vec<PathBuf> {
@@ -1100,6 +1496,10 @@ fn common_tool_dirs(home: Option<&Path>) -> Vec<PathBuf> {
             dirs.push(p);
         }
     };
+
+    for dir in mise_shims_dirs(home) {
+        push(dir);
+    }
 
     #[cfg(windows)]
     if let Some(local) = env::var_os("LOCALAPPDATA") {
@@ -1318,9 +1718,19 @@ fn find_in_extension_roots<F: Fn(&Path) -> bool>(
     None
 }
 
-fn resolve_in_dir(dir: &Path, key: &str) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
+fn resolve_in_dir_checked(dir: &Path, key: &str) -> std::io::Result<Option<PathBuf>> {
+    match fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(None),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
     }
     #[cfg(windows)]
     let suffixes: &[&str] = {
@@ -1336,11 +1746,22 @@ fn resolve_in_dir(dir: &Path, key: &str) -> Option<PathBuf> {
 
     for suffix in suffixes {
         let file = dir.join(format!("{key}{suffix}"));
-        if is_executable_file(&file) {
-            return Some(file);
+        match fs::metadata(&file) {
+            Ok(_) if is_executable_file(&file) => return Ok(Some(file)),
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(e) => return Err(e),
         }
     }
-    None
+    Ok(None)
+}
+
+pub(crate) fn resolve_in_dir(dir: &Path, key: &str) -> Option<PathBuf> {
+    resolve_in_dir_checked(dir, key).ok().flatten()
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1838,8 +2259,11 @@ mod tests {
             scan_tool_dirs: true,
             ..Env::default()
         };
-        let found = find_in_tool_dirs("demo-lsp", &["acme.demo"], &env, &|_| true).unwrap();
+        let (found, src) = find_in_tool_dirs_checked("demo-lsp", &["acme.demo"], &env, &|_| true)
+            .unwrap()
+            .unwrap();
         assert_eq!(found, newer);
+        assert_eq!(src, "vscode_ext");
 
         // Check extension sorting edge cases: hyphen in extension id, bare numeric subdirs,
         // numeric prerelease segments (`rc.10` > `rc.9`), and incompatible platform exclusion.
@@ -1867,7 +2291,10 @@ mod tests {
             "tool2",
         );
         assert_eq!(
-            find_in_tool_dirs("tool2", &["acme.tool-2"], &env, &|_| true).unwrap(),
+            find_in_tool_dirs_checked("tool2", &["acme.tool-2"], &env, &|_| true)
+                .unwrap()
+                .unwrap()
+                .0,
             good_tool2
         );
         make_exe(&ext_base.join("acme.pre-1.0.0-rc.9").join("bin"), "pre-lsp");
@@ -1876,7 +2303,10 @@ mod tests {
             "pre-lsp",
         );
         assert_eq!(
-            find_in_tool_dirs("pre-lsp", &["acme.pre"], &env, &|_| true).unwrap(),
+            find_in_tool_dirs_checked("pre-lsp", &["acme.pre"], &env, &|_| true)
+                .unwrap()
+                .unwrap()
+                .0,
             rc10
         );
 
@@ -2136,5 +2566,110 @@ mod tests {
         fs::write(&ts_file, "export const x = 1;\n").unwrap();
         let vtsls = &catalog["vtsls"];
         assert_eq!(vtsls.workspace_root(&ts_file, &repo), Some(repo.clone()));
+    }
+
+    #[test]
+    fn shim_exclusion_containment_and_literal_proxy_rules() {
+        let tmp = TempDir::new("shim-reg");
+        let root = tmp.0.join("repo");
+        let outside = tmp.0.join("outside");
+        let shims = tmp.0.join("shims");
+        let real_bin = tmp.0.join("real-bin");
+        let repo_node_bin = root.join("node_modules").join(".bin");
+        let outside_node_bin = outside.join("node_modules").join(".bin");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let shim_ra = make_exe(&shims, "rust-analyzer");
+        let real_ra = make_exe(&real_bin, "rust-analyzer");
+        let real_pyright = make_exe(&real_bin, "pyright");
+        let _real_pyright_ls = make_exe(&real_bin, "pyright-langserver");
+        let _repo_local_zls = make_exe(&repo_node_bin, "zls");
+        let _outside_ts = make_exe(&outside_node_bin, "vtsls");
+
+        // exe_stem preserves dotted names while stripping Windows exe suffixes only.
+        assert_eq!(exe_stem(Path::new("foo.bar")), Some("foo.bar"));
+        #[cfg(windows)]
+        assert_eq!(exe_stem(Path::new("foo.bar.exe")), Some("foo.bar"));
+
+        // project_bin_dirs enforces containment inside broker_root.
+        let dirs = project_bin_dirs(&outside, &root);
+        assert!(dirs.iter().all(|d| d.starts_with(simplified(&root))));
+
+        // PATH with shims before real_bin skips shims and lands on real_bin.
+        let path = env::join_paths([&shims, &repo_node_bin, &real_bin]).unwrap();
+        let env_cfg = Env {
+            path: Some(path.clone()),
+            shim_dir: Some(shims.clone()),
+            ..Env::default()
+        };
+        let reg = Registry::load_with_env(&root, env_cfg.clone()).unwrap();
+        assert_eq!(
+            reg.resolve_proxy_executable("rust-analyzer", &root)
+                .unwrap(),
+            simplified(&real_ra)
+        );
+        // Literal explicit proxy preserves `pyright` rather than silently remapping to `pyright-langserver`.
+        assert_eq!(
+            reg.resolve_proxy_executable("pyright", &root).unwrap(),
+            simplified(&real_pyright)
+        );
+
+        // User-only sync discovery skips repo-local `node_modules/.bin` on PATH.
+        let user_reg = Registry::load_user_only(env_cfg).unwrap();
+        assert!(matches!(
+            user_reg.discover_server_for_sync(user_reg.server_spec("zls").unwrap()),
+            DiscoveryOutcome::NotFound(_)
+        ));
+        assert!(matches!(
+            user_reg.discover_server_for_sync(user_reg.server_spec("rust-analyzer").unwrap()),
+            DiscoveryOutcome::Found(p, "path") if p == simplified(&real_ra)
+        ));
+
+        // Explicit env override pointing into shim_dir returns Indeterminate error.
+        let mut bad_env = Env {
+            path: Some(path),
+            shim_dir: Some(shims.clone()),
+            ..Env::default()
+        };
+        bad_env.overrides.insert(
+            "STRUCTURED_TOOLS_RUST_ANALYZER".into(),
+            shim_ra.into_os_string(),
+        );
+        let bad_reg = Registry::load_user_only(bad_env).unwrap();
+        assert!(matches!(
+            bad_reg.discover_server_for_sync(bad_reg.server_spec("rust-analyzer").unwrap()),
+            DiscoveryOutcome::Indeterminate(_)
+        ));
+
+        // Incompatible trusted-project launcher substitution is rejected for shim dispatch.
+        let user_cfg = tmp.0.join("user.json");
+        fs::write(
+            &user_cfg,
+            json!({
+                "trusted_projects": [simplified(&root)],
+                "servers": {
+                    "rust-analyzer": {
+                        "command": ["node", "/opt/server.js", "--stdio"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sub_reg = Registry::load_with_env(
+            &root,
+            Env {
+                user_config: Some(user_cfg),
+                shim_dir: Some(shims),
+                ..Env::default()
+            },
+        )
+        .unwrap();
+        let err = sub_reg
+            .resolve_shim_executable("rust-analyzer", "rust-analyzer", &root)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incompatible with shim"), "{err}");
     }
 }

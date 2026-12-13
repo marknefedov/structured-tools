@@ -252,7 +252,7 @@ impl Group {
             .name
             .as_deref()
             .or_else(|| self.result.as_ref()?["serverInfo"]["name"].as_str())
-            .or_else(|| Path::new(&self.command[0]).file_stem()?.to_str())
+            .or_else(|| crate::registry::exe_stem(Path::new(&self.command[0])))
     }
 
     pub fn transitioning(&self) -> bool {

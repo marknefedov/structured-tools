@@ -62,7 +62,7 @@ jobs:
           fi
       - name: Verify the release binary with the integration suites
         timeout-minutes: 5
-        run: mbx test --release --locked --test multiplex --test features
+        run: mbx test --release --locked --test multiplex --test features --test shims
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh

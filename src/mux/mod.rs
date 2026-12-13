@@ -5,7 +5,7 @@ mod group;
 use crate::{
     Result, broker,
     lsp::{self, MAX_FRAME_BYTES, discover_project_root, file_path, read_frame_bytes_sync},
-    registry::{Registry, find_executable, resolve_command_path, user_home},
+    registry::{Registry, is_forbidden_shim_target, resolve_command_path, user_home},
 };
 pub use agent::Pool;
 use group::{Group, GroupSpec, Peer};
@@ -46,33 +46,128 @@ fn read_exact_or_eof(input: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> 
     Ok(true)
 }
 
-pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
-    let program = Path::new(&command[0]);
-    command[0] = if program.components().count() > 1 {
-        resolve_command_path(&std::env::current_dir()?, program)?
-    } else {
-        find_executable(program.to_str().ok_or("invalid command name")?)?
+/// Shared workspace-root selection used by both `mux::proxy` and `Router::connect`:
+/// first valid local directory in `workspaceFolders`, then `rootUri`, then `fallback`.
+pub(crate) fn select_workspace_root(params: &Value, fallback: &Path) -> PathBuf {
+    let valid_dir = |uri: &Value| {
+        uri.as_str()
+            .and_then(file_path)
+            .and_then(|p| p.canonicalize().ok())
+            .filter(|p| p.is_dir())
+    };
+    if let Some(folders) = params["workspaceFolders"].as_array() {
+        for folder in folders {
+            if let Some(dir) = valid_dir(&folder["uri"]) {
+                return dir;
+            }
+        }
     }
-    .into_os_string();
-    let body = read_frame_bytes_sync(&mut io::stdin().lock())?;
-    let init: Value = serde_json::from_slice(&body)?;
-    ensure!(init["method"] == "initialize", "expected initialize");
-    let params = &init["params"];
-    let folder = |uri: &Value| uri.as_str().and_then(file_path).filter(|p| p.is_dir());
-    let root = match root {
+    valid_dir(&params["rootUri"]).unwrap_or_else(|| fallback.to_path_buf())
+}
+
+pub enum ProxyTarget {
+    Explicit(OsString),
+    ManagedShim { server: String, launcher: String },
+}
+
+pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
+    let program = command.remove(0);
+    proxy_with_target(root, ProxyTarget::Explicit(program), command)
+}
+
+pub fn proxy_shim(server: String, launcher: String, args: Vec<OsString>) -> Result<()> {
+    proxy_with_target(None, ProxyTarget::ManagedShim { server, launcher }, args)
+}
+
+fn write_framed_init_error(id: &Value, message: &str) {
+    let reply = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32603,
+            "message": message,
+            "data": { "retry": false },
+        }
+    });
+    if let Ok(data) = serde_json::to_vec(&reply) {
+        let mut output = io::stdout().lock();
+        let _ = write!(output, "Content-Length: {}\r\n\r\n", data.len())
+            .and_then(|()| output.write_all(&data))
+            .and_then(|()| output.flush());
+    }
+}
+
+fn prepare_proxy_connection(
+    root: Option<PathBuf>,
+    target: ProxyTarget,
+    args: Vec<OsString>,
+    params: &Value,
+) -> Result<std::net::TcpStream> {
+    let cwd = std::env::current_dir()?;
+    let selected_ws = select_workspace_root(params, &cwd);
+    let broker_root = match root {
         Some(dir) => {
             let canon = dir.canonicalize()?;
             ensure!(canon.is_dir(), "invalid workspace directory");
             canon
         }
-        None => {
-            let start = folder(&params["workspaceFolders"][0]["uri"])
-                .or_else(|| folder(&params["rootUri"]))
-                .unwrap_or(std::env::current_dir()?);
-            discover_project_root(&start, &[], user_home().as_deref())?
+        None => discover_project_root(&selected_ws, &[], user_home().as_deref())?,
+    };
+    let effective_ws = if selected_ws.starts_with(&broker_root) {
+        selected_ws
+    } else {
+        broker_root.clone()
+    };
+
+    let resolved_exe = match target {
+        ProxyTarget::Explicit(raw_program) => {
+            let program = Path::new(&raw_program);
+            if program.components().count() > 1 {
+                let resolved = resolve_command_path(&cwd, program)?;
+                let shim_dir = crate::shim::shim_dir().ok().flatten();
+                ensure!(
+                    !is_forbidden_shim_target(&resolved, shim_dir.as_deref()),
+                    "cannot proxy structured-tools shim {}; pass the real language server executable instead",
+                    resolved.display()
+                );
+                resolved
+            } else {
+                let key = program.to_str().ok_or("invalid command name")?;
+                let registry = Registry::load(&broker_root)?;
+                registry.resolve_proxy_executable(key, &effective_ws)?
+            }
+        }
+        ProxyTarget::ManagedShim { server, launcher } => {
+            let registry = Registry::load(&broker_root)?;
+            registry.resolve_shim_executable(&server, &launcher, &effective_ws)?
         }
     };
-    let mut conn = broker::socket(&root, &command)?;
+
+    let mut command = Vec::with_capacity(args.len() + 1);
+    command.push(resolved_exe.into_os_string());
+    command.extend(args);
+    broker::socket(&broker_root, &command)
+}
+
+fn proxy_with_target(
+    root: Option<PathBuf>,
+    target: ProxyTarget,
+    args: Vec<OsString>,
+) -> Result<()> {
+    let body = read_frame_bytes_sync(&mut io::stdin().lock())?;
+    let init: Value = serde_json::from_slice(&body)?;
+    ensure!(init["method"] == "initialize", "expected initialize");
+    let init_id = init.get("id").filter(|v| !v.is_null()).cloned();
+    let params = &init["params"];
+    let mut conn = match prepare_proxy_connection(root, target, args, params) {
+        Ok(conn) => conn,
+        Err(err) => {
+            if let Some(id) = init_id.as_ref() {
+                write_framed_init_error(id, &err.to_string());
+            }
+            return Err(err);
+        }
+    };
     conn.set_read_timeout(None)?;
     conn.set_write_timeout(None)?;
     write!(conn, "Content-Length: {}\r\n\r\n", body.len())?;
@@ -386,15 +481,7 @@ impl Router {
             }
             return;
         }
-        let workspace_root = params["workspaceFolders"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|f| f["uri"].as_str())
-            .or_else(|| params["rootUri"].as_str())
-            .and_then(file_path)
-            .and_then(|p| p.canonicalize().ok())
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| self.root.clone());
+        let workspace_root = select_workspace_root(params, &self.root);
 
         // An IDE may require different initialize options. Retire the matching
         // headless index for the same workspace root and re-negotiate once.
