@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -96,22 +97,70 @@ impl ServerSpec {
         } else {
             file.parent().unwrap_or(broker_root)
         };
+        let simp_broker = simplified(broker_root);
+        let mut ancestors = Vec::new();
         let mut dir = start;
         loop {
-            if self
-                .root_markers
-                .iter()
-                .any(|m| simplified(dir).join(m).exists())
-            {
-                return Some(dir.to_path_buf());
-            }
-            if dir == broker_root || !dir.starts_with(broker_root) {
+            ancestors.push(dir);
+            let simp_dir = simplified(dir);
+            if simp_dir == simp_broker || !simp_dir.starts_with(simp_broker) {
                 break;
             }
-            dir = dir.parent()?;
+            let Some(parent) = dir.parent() else {
+                break;
+            };
+            dir = parent;
         }
+
+        let has_workspace_markers = self
+            .root_markers
+            .iter()
+            .any(|m| m == "Cargo.toml" || is_workspace_marker(m));
+        if has_workspace_markers {
+            for &ancestor in &ancestors {
+                let base = simplified(ancestor);
+                if self.root_markers.iter().any(|m| {
+                    if m == "Cargo.toml" {
+                        is_cargo_workspace(&base.join(m))
+                    } else {
+                        is_workspace_marker(m) && base.join(m).exists()
+                    }
+                }) {
+                    return Some(ancestor.to_path_buf());
+                }
+            }
+        }
+
+        for &ancestor in &ancestors {
+            let base = simplified(ancestor);
+            if self.root_markers.iter().any(|m| base.join(m).exists()) {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+
         (!self.require_marker).then(|| broker_root.to_path_buf())
     }
+}
+
+fn is_workspace_marker(marker: &str) -> bool {
+    matches!(
+        marker,
+        "go.work"
+            | "pnpm-workspace.yaml"
+            | "settings.gradle.kts"
+            | "settings.gradle"
+            | "global.json"
+    )
+}
+
+fn is_cargo_workspace(cargo_toml: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(cargo_toml) else {
+        return false;
+    };
+    contents.trim_start_matches('\u{feff}').lines().any(|line| {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        trimmed == "[workspace]" || (trimmed.starts_with("[workspace.") && trimmed.ends_with(']'))
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -130,7 +179,18 @@ pub struct FileServers {
     pub auxiliaries: Vec<ResolvedServer>,
 }
 
-type CacheMap = HashMap<(String, PathBuf), (PathBuf, &'static str)>;
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+enum CachedBinary {
+    Found(PathBuf, &'static str),
+    Missing {
+        message: String,
+        expires_at: Instant,
+    },
+}
+
+type CacheMap = HashMap<(String, PathBuf), CachedBinary>;
 
 pub struct Registry {
     root: PathBuf,
@@ -630,6 +690,7 @@ impl Registry {
         })
     }
 
+    #[allow(dead_code)]
     pub fn clear_cache(&self) {
         self.cache.lock().unwrap().clear();
     }
@@ -648,15 +709,44 @@ impl Registry {
         workspace_root: &Path,
     ) -> Result<(PathBuf, &'static str)> {
         let key = (spec.name.clone(), workspace_root.to_path_buf());
-        if let Some(cached) = self.cache.lock().unwrap().get(&key).cloned() {
-            if is_executable_file(&cached.0) {
-                return Ok(cached);
+        let cached = self.cache.lock().unwrap().get(&key).cloned();
+        match cached {
+            Some(CachedBinary::Found(path, source)) => {
+                if is_executable_file(&path) {
+                    return Ok((path, source));
+                }
+                self.cache.lock().unwrap().remove(&key);
             }
-            self.cache.lock().unwrap().remove(&key);
+            Some(CachedBinary::Missing {
+                message,
+                expires_at,
+            }) => {
+                if Instant::now() < expires_at {
+                    return Err(message.into());
+                }
+                self.cache.lock().unwrap().remove(&key);
+            }
+            None => {}
         }
-        let res = self.find_binary_uncached(spec, workspace_root)?;
-        self.cache.lock().unwrap().insert(key, res.clone());
-        Ok(res)
+        match self.find_binary_uncached(spec, workspace_root) {
+            Ok(res) => {
+                self.cache
+                    .lock()
+                    .unwrap()
+                    .insert(key, CachedBinary::Found(res.0.clone(), res.1));
+                Ok(res)
+            }
+            Err(err) => {
+                self.cache.lock().unwrap().insert(
+                    key,
+                    CachedBinary::Missing {
+                        message: err.to_string(),
+                        expires_at: Instant::now() + NEGATIVE_CACHE_TTL,
+                    },
+                );
+                Err(err)
+            }
+        }
     }
 
     fn find_binary_uncached(
@@ -1371,8 +1461,8 @@ const BUILTINS: &[Builtin] = &[
     b("pylsp", &["pylsp"], PYTHON, &["pyproject.toml", "setup.py"], false, Role::Primary, 70, &[], &[]),
     b("jedi-language-server", &["jedi-language-server"], PYTHON, &["pyproject.toml", "setup.py"], false, Role::Primary, 60, &[], &[]),
     b("ruff", &["ruff", "server"], PYTHON, &["ruff.toml", ".ruff.toml", "pyproject.toml"], false, Role::Auxiliary, 50, &["charliermarsh.ruff"], &[]),
-    b("vtsls", &["vtsls", "--stdio"], JS_TS, &["tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 100, &[], &[]),
-    b("typescript-language-server", &["typescript-language-server", "--stdio"], JS_TS, &["tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 90, &[], &["tsserver"]),
+    b("vtsls", &["vtsls", "--stdio"], JS_TS, &["pnpm-workspace.yaml", "tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 100, &[], &[]),
+    b("typescript-language-server", &["typescript-language-server", "--stdio"], JS_TS, &["pnpm-workspace.yaml", "tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 90, &[], &["tsserver"]),
     b("biome", &["biome", "lsp-proxy"], BIOME_LANGS, &["biome.json", "biome.jsonc"], true, Role::Auxiliary, 50, &["biomejs.biome"], &[]),
     b("vscode-eslint-language-server", &["vscode-eslint-language-server", "--stdio"], JS_TS, &["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml"], true, Role::Auxiliary, 40, &["dbaeumer.vscode-eslint"], &["eslint"]),
     b("clangd", &["clangd"], C_CPP, &["compile_commands.json", "CMakeLists.txt", ".clangd"], false, Role::Primary, 100, &["llvm-vs-code-extensions.vscode-clangd"], &[]),
@@ -1383,7 +1473,7 @@ const BUILTINS: &[Builtin] = &[
     b("lua-language-server", &["lua-language-server"], &[("lua", "lua")], &[".luarc.json", ".luarc.jsonc"], false, Role::Primary, 100, &["sumneko.lua"], &["lua"]),
     b("csharp-ls", &["csharp-ls"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 90, &[], &[]),
     b("omnisharp", &["omnisharp", "--languageserver"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 80, &["ms-dotnettools.csharp"], &[]),
-    b("jdtls", &["jdtls"], &[("java", "java")], &["pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 100, &["redhat.java"], &[]),
+    b("jdtls", &["jdtls"], &[("java", "java")], &["settings.gradle.kts", "settings.gradle", "pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 100, &["redhat.java"], &[]),
     b("kotlin-language-server", &["kotlin-language-server"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "build.gradle.kts"], false, Role::Primary, 100, &[], &[]),
     b("sourcekit-lsp", &["sourcekit-lsp"], &[("swift", "swift")], &["Package.swift"], false, Role::Primary, 100, &[], &[]),
     b("ruby-lsp", &["ruby-lsp"], &[("rb", "ruby")], &["Gemfile"], false, Role::Primary, 100, &["shopify.ruby-lsp"], &[]),
@@ -1626,7 +1716,7 @@ mod tests {
                 .is_err()
         );
 
-        // Missing binary isn't cached negatively: creating it on PATH succeeds immediately.
+        // Missing binary is cached negatively until `clear_cache()` (or TTL expiry).
         make_exe(&sys_bin, "basedpyright-langserver");
         let dyn_path = env::join_paths([&sys_bin]).unwrap();
         let dyn_reg = Registry::load_with_env(
@@ -1637,11 +1727,13 @@ mod tests {
             },
         )
         .unwrap();
-        // Temporarily query a missing server (`sqls`), verify Err, then materialize it.
+        // Temporarily query a missing server (`sqls`), verify Err, materialize it, then invalidate cache.
         let sql_file = root.join("q.sql");
         fs::write(&sql_file, "").unwrap();
         assert!(dyn_reg.servers_for_file(&sql_file, Some("sqls")).is_err());
         make_exe(&sys_bin, "sqls");
+        assert!(dyn_reg.servers_for_file(&sql_file, Some("sqls")).is_err());
+        dyn_reg.clear_cache();
         assert_eq!(
             dyn_reg
                 .servers_for_file(&sql_file, Some("sqls"))
@@ -1863,5 +1955,186 @@ mod tests {
             reg.canonical_name("tsserver"),
             Some("typescript-language-server")
         );
+    }
+
+    #[test]
+    fn find_binary_evicts_deleted_executable_without_deadlock() {
+        let tmp = TempDir::new("evict");
+        let root = tmp.0.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("q.sql");
+        fs::write(&file, "SELECT 1;\n").unwrap();
+
+        let bin1 = tmp.0.join("bin1");
+        let bin2 = tmp.0.join("bin2");
+        let exe1 = make_exe(&bin1, "sqls");
+        let exe2 = make_exe(&bin2, "sqls");
+
+        let path = env::join_paths([&bin1, &bin2]).unwrap();
+        let reg = Registry::load_with_env(
+            &root,
+            Env {
+                path: Some(path),
+                ..Env::default()
+            },
+        )
+        .unwrap();
+
+        // First lookup populates the positive cache with bin1/sqls.
+        let first = reg.servers_for_file(&file, Some("sqls")).unwrap().primary;
+        assert_eq!(first.command[0], normalize_abs(&exe1).unwrap());
+
+        // Deleting bin1/sqls must evict the stale cache entry without deadlocking and re-discover bin2/sqls.
+        fs::remove_file(&exe1).unwrap();
+        let second = reg.servers_for_file(&file, Some("sqls")).unwrap().primary;
+        assert_eq!(second.command[0], normalize_abs(&exe2).unwrap());
+
+        // Deleting bin2/sqls as well must evict without deadlocking and return an error cleanly.
+        fs::remove_file(&exe2).unwrap();
+        assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
+    }
+
+    #[test]
+    fn negative_lookup_is_cached_with_ttl_and_cleared_by_clear_cache() {
+        let tmp = TempDir::new("negcache");
+        let root = tmp.0.join("repo");
+        let bin = tmp.0.join("bin");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let file = root.join("q.sql");
+        fs::write(&file, "SELECT 1;\n").unwrap();
+
+        let path = env::join_paths([&bin]).unwrap();
+        let reg = Registry::load_with_env(
+            &root,
+            Env {
+                path: Some(path),
+                ..Env::default()
+            },
+        )
+        .unwrap();
+
+        // Initial lookup misses and populates the negative cache.
+        assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
+
+        // Creating the executable on PATH does not bypass the active negative cache.
+        let exe = make_exe(&bin, "sqls");
+        assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
+
+        // Explicit invalidation via clear_cache() allows immediate re-discovery.
+        reg.clear_cache();
+        let resolved = reg.servers_for_file(&file, Some("sqls")).unwrap().primary;
+        assert_eq!(resolved.command[0], normalize_abs(&exe).unwrap());
+
+        // Verify TTL expiration also invalidates a negative cache entry automatically.
+        fs::remove_file(&exe).unwrap();
+        assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
+        let exe_recreated = make_exe(&bin, "sqls");
+        assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
+        if let Some(CachedBinary::Missing { expires_at, .. }) = reg
+            .cache
+            .lock()
+            .unwrap()
+            .get_mut(&("sqls".to_owned(), root.clone()))
+        {
+            *expires_at = Instant::now();
+        }
+        let after_ttl = reg.servers_for_file(&file, Some("sqls")).unwrap().primary;
+        assert_eq!(after_ttl.command[0], normalize_abs(&exe_recreated).unwrap());
+    }
+
+    #[test]
+    fn workspace_root_resolves_cargo_workspace_and_standalone_crates() {
+        let tmp = TempDir::new("cargo-ws");
+        let repo = tmp.0.join("repo");
+        let crate_a_src = repo.join("crates").join("a").join("src");
+        let crate_b_src = repo.join("crates").join("b").join("src");
+        fs::create_dir_all(&crate_a_src).unwrap();
+        fs::create_dir_all(&crate_b_src).unwrap();
+
+        fs::write(
+            repo.join("Cargo.toml"),
+            "# root workspace\n[workspace] # inline comment\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("crates").join("a").join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n# [workspace]\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("crates").join("b").join("Cargo.toml"),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let file_a = crate_a_src.join("lib.rs");
+        let file_b = crate_b_src.join("lib.rs");
+        fs::write(&file_a, "pub fn a() {}\n").unwrap();
+        fs::write(&file_b, "pub fn b() {}\n").unwrap();
+
+        let catalog = builtin_catalog();
+        let ra = &catalog["rust-analyzer"];
+        assert_eq!(ra.workspace_root(&file_a, &repo), Some(repo.clone()));
+        assert_eq!(ra.workspace_root(&file_b, &repo), Some(repo.clone()));
+
+        // `[workspace.package]` without bare `[workspace]` also marks a workspace root.
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace.package]\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        assert_eq!(ra.workspace_root(&file_a, &repo), Some(repo.clone()));
+
+        // Standalone nested Cargo crate without an enclosing workspace resolves to its own crate dir.
+        let standalone_repo = tmp.0.join("standalone-repo");
+        let nested_crate = standalone_repo.join("a");
+        let nested_src = nested_crate.join("src");
+        fs::create_dir_all(&nested_src).unwrap();
+        fs::write(
+            nested_crate.join("Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n# [workspace]\n",
+        )
+        .unwrap();
+        let nested_file = nested_src.join("lib.rs");
+        fs::write(&nested_file, "pub fn a() {}\n").unwrap();
+        assert_eq!(
+            ra.workspace_root(&nested_file, &standalone_repo),
+            Some(nested_crate)
+        );
+    }
+
+    #[test]
+    fn workspace_root_prefers_ancestor_workspace_markers_over_nested_package_markers() {
+        let tmp = TempDir::new("ws-markers");
+        let repo = tmp.0.join("repo");
+        let api = repo.join("services").join("api");
+        fs::create_dir_all(&api).unwrap();
+
+        fs::write(repo.join("go.work"), "go 1.22\nuse ./services/api\n").unwrap();
+        fs::write(api.join("go.mod"), "module example.com/api\n").unwrap();
+        let go_file = api.join("main.go");
+        fs::write(&go_file, "package main\n").unwrap();
+
+        let catalog = builtin_catalog();
+        let gopls = &catalog["gopls"];
+        assert_eq!(gopls.workspace_root(&go_file, &repo), Some(repo.clone()));
+
+        // Without go.work, gopls resolves to the nearest go.mod directory.
+        fs::remove_file(repo.join("go.work")).unwrap();
+        assert_eq!(gopls.workspace_root(&go_file, &repo), Some(api));
+
+        // pnpm-workspace.yaml at repo root beats nested package.json / tsconfig.json.
+        let pkg = repo.join("packages").join("web");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            repo.join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\n",
+        )
+        .unwrap();
+        fs::write(pkg.join("tsconfig.json"), "{}\n").unwrap();
+        let ts_file = pkg.join("index.ts");
+        fs::write(&ts_file, "export const x = 1;\n").unwrap();
+        let vtsls = &catalog["vtsls"];
+        assert_eq!(vtsls.workspace_root(&ts_file, &repo), Some(repo.clone()));
     }
 }
