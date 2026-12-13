@@ -40,7 +40,9 @@ fn fake_server() {
                 let file = fs::File::create("initializing").unwrap();
                 file.lock().unwrap();
                 fs::write("blocked", "").unwrap();
-                io::copy(&mut input, &mut io::sink()).unwrap();
+                // Ignore stdin EOF. Only killing this process can release
+                // "initializing" while the test holds the stall lock.
+                fs::File::open("stall").unwrap().lock().unwrap();
                 return;
             }
             "initialize" => {
@@ -52,6 +54,8 @@ fn fake_server() {
                 );
             }
             "initialized" => {
+                // Leave the initialization grace period while still indexing.
+                send(json!({"method":"experimental/serverStatus","params":{"quiescent":false}}));
                 send(json!({"id":1,"method":"workspace/configuration","params":{"items":[{},{}]}}));
             }
             "" => {
@@ -235,7 +239,7 @@ fn scenario(name: &str, run: fn(&Path, &Path)) {
     fs::write(project.join("lib.rs"), ORIGINAL).unwrap();
     let state = root.join(".structured-tools");
     run(&project, &state);
-    wait_for(|| fs::read_dir(&state).unwrap().next().is_none());
+    wait_empty(&state);
     wait_for(|| fs::remove_dir_all(&root).is_ok());
 }
 
@@ -310,7 +314,7 @@ fn sharing(project: &Path, _: &Path) {
 }
 
 fn cancellation(project: &Path, _: &Path) {
-    // Only this test uses a short deadline. Nothing has to beat the timeout.
+    // The server intentionally withholds the reply until it sees cancellation.
     let mut slow = Agent::spawn(Agent::command(project).env("STRUCTURED_TOOLS_TIMEOUT_SECS", "1"))
         .initialize();
     let mut peer = Agent::new(project);
@@ -377,7 +381,7 @@ fn contention(project: &Path, state: &Path) {
     let client = Agent::new(project);
     let address = endpoint(state);
     drop(client);
-    wait_for(|| fs::read_dir(state).unwrap().next().is_none());
+    wait_empty(state);
 
     // Simulate another process sweeping this stale endpoint. A competing
     // broker must exit without replacing the address or stealing the lease.
@@ -393,29 +397,47 @@ fn contention(project: &Path, state: &Path) {
     );
     assert_eq!(fs::read(&address).unwrap(), b"stale");
 
-    // The new client removes this sentinel during its startup sweep.
-    let sentinel = state.join("0123456789abcdef.lock");
-    fs::write(&sentinel, "").unwrap();
+    // Point the stale record at a listener that never authenticates. Observe
+    // the initial connection, the probe after spawning, and a retry. Each
+    // accept proves the client has already finished reading the address.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut record = [0; 34];
+    record[..2].copy_from_slice(&listener.local_addr().unwrap().port().to_be_bytes());
+    fs::write(&address, record).unwrap();
     let client = Agent::spawn(&mut Agent::command(project));
-    wait_for(|| !sentinel.exists());
-    assert_eq!(fs::read(&address).unwrap(), b"stale");
+    for _ in 0..2 {
+        wait_for(|| listener.accept().is_ok());
+    }
+    let mut probe = None;
+    wait_for(|| {
+        probe = listener.accept().ok();
+        probe.is_some()
+    });
     fs::remove_file(address).unwrap();
     drop(lock);
+    drop(probe);
     assert_eq!(client.initialize().status()["servers"], json!({}));
 }
 
 fn initializing(project: &Path, state: &Path) {
-    fs::write(project.join("stall"), "").unwrap();
+    let stall = fs::File::create(project.join("stall")).unwrap();
+    stall.lock().unwrap();
     let mut client = Agent::new(project);
     client.call("symbols", json!({"path":"lib.rs"}));
     wait_for(|| project.join("blocked").exists());
     client.0.kill().unwrap();
     drop(client);
-    wait_for(|| fs::read_dir(state).unwrap().next().is_none());
+    wait_empty(state);
     fs::File::open(project.join("initializing"))
         .unwrap()
         .try_lock()
         .unwrap();
+}
+
+#[track_caller]
+fn wait_empty(state: &Path) {
+    wait_for(|| fs::read_dir(state).unwrap().next().is_none());
 }
 
 #[track_caller]
