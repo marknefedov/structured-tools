@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-// Maintained here. Initial metadata adapted from Helix (MPL-2.0) and Mason
-// (Apache-2.0). See README.md for the snapshots and maintenance policy.
+// Initial metadata adapted from Helix (MPL-2.0) and Mason (Apache-2.0).
+// https://github.com/helix-editor/helix/blob/ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4/languages.toml
+// https://github.com/mason-org/mason-registry/releases/tag/2026-12-13-sleepy-rule
 use super::Role;
 
 type Associations = &'static [(&'static str, &'static str)];
