@@ -173,6 +173,7 @@ enum Event {
     Disconnect(Id),
     Server(Id, Value),
     ServerStderr(Id, Arc<Vec<u8>>),
+    DrainUpstream(Id),
     Stopped(Id, String),
     Shutdown,
 }
@@ -181,15 +182,23 @@ pub struct Hub(Handle, JoinHandle<()>);
 #[derive(Clone)]
 pub struct Handle(Sender<Event>);
 
-async fn write_frame(output: &mut (impl AsyncWrite + Unpin), value: Value) -> Result<()> {
+async fn write_frame_timeout(
+    output: &mut (impl AsyncWrite + Unpin),
+    value: Value,
+    limit: Duration,
+) -> Result<()> {
     let data = serde_json::to_vec(&value)?;
     let header = format!("Content-Length: {}\r\n\r\n", data.len());
-    timeout(Duration::from_secs(10), async {
+    timeout(limit, async {
         output.write_all(header.as_bytes()).await?;
         output.write_all(&data).await
     })
     .await??;
     Ok(())
+}
+
+async fn write_frame(output: &mut (impl AsyncWrite + Unpin), value: Value) -> Result<()> {
+    write_frame_timeout(output, value, Duration::from_secs(10)).await
 }
 
 async fn write_packet(output: &mut (impl AsyncWrite + Unpin), kind: u8, data: &[u8]) -> Result<()> {
@@ -276,7 +285,7 @@ impl Hub {
         let task = tokio::spawn(async move {
             let mut router = Router {
                 root,
-                registry,
+                registry: Arc::new(registry),
                 tx,
                 groups: BTreeMap::new(),
                 tasks: JoinSet::new(),
@@ -305,6 +314,9 @@ impl Hub {
                         Some(Event::ServerStderr(gid, chunk)) => if let Some(group) = router.groups.get(&gid) {
                             group.stderr(chunk);
                         },
+                        Some(Event::DrainUpstream(gid)) => if let Some(group) = router.groups.get_mut(&gid) {
+                            group.drain_upstream();
+                        },
                         Some(Event::Stopped(gid, reason)) => if let Some(mut group) = router.groups.remove(&gid) {
                             group.stopped(&reason);
                         },
@@ -315,6 +327,7 @@ impl Hub {
                     },
                     _ = router.tasks.join_next(), if !router.tasks.is_empty() => (),
                 }
+                router.evict_warm_headless();
                 router.groups.retain(|_, g| g.alive());
             }
             rx.close();
@@ -334,7 +347,7 @@ impl Hub {
 
 struct Router {
     root: PathBuf,
-    registry: Registry,
+    registry: Arc<Registry>,
     tx: Sender<Event>,
     groups: BTreeMap<Id, Group>,
     tasks: JoinSet<()>,
@@ -358,7 +371,7 @@ impl Router {
             .unwrap()
             .remove("workDoneToken")
             .filter(|v| !v.is_null());
-        let mut peer = Peer::new(out, stderr, request_id);
+        let mut peer = Peer::new(out, stderr, request_id, params.clone());
         if let Some(gid) = self
             .groups
             .values()
@@ -366,7 +379,6 @@ impl Router {
             .map(|g| g.gid)
         {
             let group = self.groups.get_mut(&gid).unwrap();
-            group.params = params.take();
             let ready = group.has_result();
             group.attach(id, peer);
             if ready {
@@ -444,6 +456,20 @@ impl Router {
         let program = Path::new(&command[0]);
         let mut child = lsp::spawn(&workspace_root, program, &command[1..])?;
         let pid = child.inner.id().ok_or("missing child PID")?;
+        let group = Group::new(
+            gid,
+            out,
+            GroupSpec {
+                command,
+                pid,
+                params,
+                private,
+                workspace_root,
+                init_token,
+            },
+        );
+        let out_waiting = group.out_waiting();
+        self.groups.insert(gid, group);
         let task = async move {
             let mut input = BufReader::new(child.inner.stdout.take().unwrap());
             let mut output = child.inner.stdin.take().unwrap();
@@ -453,14 +479,14 @@ impl Router {
                 loop {
                     let msg = match lsp::read_frame(&mut input).await {
                         Ok(msg) => msg,
-                        Err(err) => return err.to_string(),
+                        Err(err) => return (err.to_string(), false),
                     };
                     if msg["id"] == "mux/shutdown" && msg.get("method").is_none() {
-                        return "language server shut down".to_owned();
+                        return ("language server shut down".to_owned(), true);
                     }
-                    if events.send(Event::Server(gid, msg)).await.is_err() {
-                        return "router stopped".to_owned();
-                    }
+                    // If the router is already shutting down, keep draining frames
+                    // until the server replies to `mux/shutdown` (or writer's timeout fires).
+                    let _ = events.send(Event::Server(gid, msg)).await;
                 }
             });
             let err_events = tx.clone();
@@ -477,22 +503,58 @@ impl Router {
                 }
             });
 
+            let wake_events = tx.clone();
+            let mut send_exit = false;
             let reason = tokio::select! {
-                result = &mut reader => result.unwrap_or_else(|e| e.to_string()),
-                _ = async {
-                    while let Some(msg) = rx.recv().await {
-                        if write_frame(&mut output, msg).await.is_err() { return; }
+                result = &mut reader => match result {
+                    Ok((reason, got_shutdown)) => {
+                        send_exit = got_shutdown;
+                        reason
                     }
-                    let _ = write_frame(&mut output, json!({"jsonrpc":"2.0","id":"mux/shutdown","method":"shutdown","params":null})).await;
+                    Err(e) => e.to_string(),
+                },
+                shutdown_sent = async {
+                    while let Some(msg) = rx.recv().await {
+                        if write_frame(&mut output, msg).await.is_err() {
+                            return false;
+                        }
+                        if rx.len() <= 128
+                            && out_waiting.swap(false, Ordering::AcqRel)
+                            && wake_events.try_send(Event::DrainUpstream(gid)).is_err()
+                        {
+                            out_waiting.store(true, Ordering::Release);
+                        }
+                    }
+                    if write_frame_timeout(
+                        &mut output,
+                        json!({"jsonrpc":"2.0","id":"mux/shutdown","method":"shutdown","params":null}),
+                        Duration::from_secs(1),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return false;
+                    }
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                } => "language server stopped reading".to_owned(),
+                    true
+                } => {
+                    send_exit = shutdown_sent;
+                    "language server stopped reading".to_owned()
+                }
             };
             reader.abort();
             drop(rx);
             let _ = timeout(Duration::from_millis(50), &mut stderr_reader).await;
             stderr_reader.abort();
             let _ = tx.send(Event::Stopped(gid, reason)).await;
-            let _ = write_frame(&mut output, json!({"jsonrpc":"2.0","method":"exit"})).await;
+            if send_exit {
+                let _ = write_frame_timeout(
+                    &mut output,
+                    json!({"jsonrpc":"2.0","method":"exit"}),
+                    Duration::from_secs(1),
+                )
+                .await;
+            }
             drop(output);
             if timeout(Duration::from_secs(1), child.inner.wait())
                 .await
@@ -503,21 +565,6 @@ impl Router {
             }
         };
         self.tasks.spawn(task);
-        self.groups.insert(
-            gid,
-            Group::new(
-                gid,
-                out,
-                GroupSpec {
-                    command,
-                    pid,
-                    params,
-                    private,
-                    workspace_root,
-                    init_token,
-                },
-            ),
-        );
         Ok(gid)
     }
 
@@ -542,7 +589,7 @@ impl Router {
                 group.detach(id);
                 return;
             }
-            let params = group.params.clone();
+            let params = group.peer_params(id);
             let workspace_root = group.workspace_root.clone();
             let peer = group.migrate(id, msg);
             let command = group.command.clone();

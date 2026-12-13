@@ -4,11 +4,12 @@ mod common;
 
 use common::{TempDir, file_uri, read_lsp_frame, scrub_command, write_lsp_frame};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
 fn range(start: u32, end: u32) -> Value {
@@ -20,6 +21,7 @@ struct FakeArgs {
     encoding: Option<String>,
     fail_diag: bool,
     silent_diag: bool,
+    multi_doc: bool,
 }
 
 impl FakeArgs {
@@ -30,6 +32,7 @@ impl FakeArgs {
             encoding: None,
             fail_diag: false,
             silent_diag: false,
+            multi_doc: false,
         };
         while let Some(a) = args.next() {
             match a.as_str() {
@@ -37,6 +40,7 @@ impl FakeArgs {
                 "--encoding" => parsed.encoding = args.next(),
                 "--fail-diag" => parsed.fail_diag = true,
                 "--silent-diag" => parsed.silent_diag = true,
+                "--multi-doc" => parsed.multi_doc = true,
                 _ => (),
             }
         }
@@ -49,6 +53,7 @@ fn fake() {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut doc = Value::Null;
+    let mut docs: HashMap<String, Value> = HashMap::new();
     let mut folders = Value::Null;
     let mut init_root = Value::Null;
     let mut init_opts = Value::Null;
@@ -86,16 +91,13 @@ fn fake() {
                 res
             }
             "textDocument/didOpen" => {
-                assert!(
-                    !params["textDocument"]["uri"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .is_empty()
-                );
-                if opts.tag.is_none() {
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or_default();
+                assert!(!uri.is_empty());
+                if opts.tag.is_none() && !opts.multi_doc && !Path::new("multi-doc").exists() {
                     assert!(doc.is_null());
                 }
                 doc = params["textDocument"].clone();
+                docs.insert(uri.to_owned(), doc.clone());
                 if opts.tag.is_none()
                     && !opts.silent_diag
                     && env::var_os("SCRIPT_MCP").is_some()
@@ -110,27 +112,47 @@ fn fake() {
                 continue;
             }
             "textDocument/didClose" => {
-                assert!(
-                    !params["textDocument"]["uri"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .is_empty()
-                );
-                doc = Value::Null;
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or_default();
+                assert!(!uri.is_empty());
+                docs.remove(uri);
+                if doc["uri"].as_str() == Some(uri) {
+                    doc = Value::Null;
+                }
                 continue;
             }
             "textDocument/didChange" => {
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or_default();
+                let multi = opts.multi_doc || Path::new("multi-doc").exists();
+                let target = if multi {
+                    docs.get_mut(uri).unwrap_or(&mut doc)
+                } else {
+                    &mut doc
+                };
                 let change = &params["contentChanges"][0];
                 if change.get("range").is_none() {
-                    doc["text"] = change["text"].clone();
+                    target["text"] = change["text"].clone();
                 } else if change["range"]["start"]["line"] == 99 {
-                    doc["text"] = json!("fn desynced() {}");
+                    target["text"] = json!("fn desynced() {}");
                 } else {
-                    assert_eq!(doc["text"], "fn f() {}");
+                    assert_eq!(target["text"], "fn f() {}");
                     assert_eq!(change["range"], range(3, 4));
-                    doc["text"] = json!(format!("fn {}() {{}}", change["text"].as_str().unwrap()));
+                    target["text"] =
+                        json!(format!("fn {}() {{}}", change["text"].as_str().unwrap()));
                 }
-                doc["version"] = params["textDocument"]["version"].clone();
+                target["version"] = params["textDocument"]["version"].clone();
+                if multi {
+                    doc = target.clone();
+                }
+                continue;
+            }
+            "workspace/didChangeWatchedFiles" => {
+                if Path::new("record_watched").exists() {
+                    fs::write(
+                        "watched.json",
+                        serde_json::to_string(&params["changes"]).unwrap(),
+                    )
+                    .unwrap();
+                }
                 continue;
             }
             "test/stderr" => {
@@ -143,7 +165,9 @@ fn fake() {
                 folders = params["event"]["added"].clone();
                 continue;
             }
-            "test/status" => json!({"pid":std::process::id(),"folders":folders,"doc":doc}),
+            "test/status" => {
+                json!({"pid":std::process::id(),"folders":folders,"doc":doc,"open_count":docs.len()})
+            }
             "test/diagnostics" => {
                 write_lsp_frame(
                     &mut output,
@@ -173,6 +197,9 @@ fn fake() {
                     })
                 } else {
                     waiting = id.clone();
+                    if Path::new("record_hover").exists() {
+                        fs::write("hover-started", "").unwrap();
+                    }
                     write_lsp_frame(&mut output, json!({"method":"test/lookupStarted"}));
                     continue;
                 }
@@ -230,6 +257,11 @@ fn fake() {
                 json!([{"name": format!("Sym_{tag}"), "kind": 12, "location": {"uri": doc["uri"], "range": range(0, 1)}}])
             }
             "textDocument/references" => {
+                if Path::new("hold_refs").exists() {
+                    waiting = id.clone();
+                    write_lsp_frame(&mut output, json!({"method":"test/lookupStarted"}));
+                    continue;
+                }
                 assert_eq!(params["position"]["character"], 3);
                 let mut refs = vec![json!({"uri":doc["uri"],"range":range(3,4)})];
                 if Path::new("used").exists() {
@@ -254,7 +286,15 @@ fn fake() {
                 json!({"kind": "full", "items": items})
             }
             "textDocument/rename" => {
-                json!({"documentChanges":[{"textDocument":{"uri":doc["uri"],"version":doc["version"]},"edits":[{"range":range(3,4),"newText":params["newName"]}]}]})
+                if let Ok(target_uri) = fs::read_to_string("rename_changes_target") {
+                    let target_uri = target_uri.trim().to_owned();
+                    json!({"changes": {target_uri: [{"range": range(3, 4), "newText": params["newName"]}]}})
+                } else if let Ok(target_uri) = fs::read_to_string("rename_doc_target") {
+                    let target_uri = target_uri.trim().to_owned();
+                    json!({"documentChanges": [{"textDocument": {"uri": target_uri, "version": null}, "edits": [{"range": range(3, 4), "newText": params["newName"]}]}]})
+                } else {
+                    json!({"documentChanges":[{"textDocument":{"uri":doc["uri"],"version":doc["version"]},"edits":[{"range":range(3,4),"newText":params["newName"]}]}]})
+                }
             }
             "textDocument/prepareCallHierarchy" | "textDocument/prepareTypeHierarchy" => {
                 json!([{"name":"f","data":"opaque"}])
@@ -274,7 +314,15 @@ fn fake() {
                     );
                     continue;
                 }
-                if opts.tag.is_some() {
+                if let Ok(targets) = fs::read_to_string("codeaction_targets") {
+                    let mut lines = targets.lines();
+                    let other_uri = lines.next().unwrap().trim().to_owned();
+                    let self_uri = lines.next().unwrap().trim().to_owned();
+                    json!([
+                        {"title": "cross-peer", "edit": {"changes": {other_uri: [{"range": range(0, 1), "newText": "x"}]}}},
+                        {"title": "self-only", "edit": {"changes": {self_uri: [{"range": range(0, 1), "newText": "y"}]}}}
+                    ])
+                } else if opts.tag.is_some() {
                     let received = params["context"]["diagnostics"].as_array();
                     let diag_ranges: Vec<Value> = received
                         .into_iter()
@@ -1486,6 +1534,372 @@ fn proxy_transparency() {
     drop(e1);
 }
 
+fn mux_safety_and_lifecycle() {
+    // 1. N-1: Closed-file MCP query succeeds after a conflict split creates a `private: true` group.
+    {
+        let tmp = TempDir::new("n1-private-split");
+        let root = tmp.0.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let shared = root.join("lib.rs");
+        let closed = root.join("closed.rs");
+        fs::write(&shared, "fn f() {}").unwrap();
+        fs::write(&closed, "fn c() {}").unwrap();
+        fs::write(root.join("mixed"), "").unwrap();
+        fs::write(root.join("multi-doc"), "").unwrap();
+
+        let root_uri = file_uri(&root);
+        let init = json!({
+            "rootUri": root_uri,
+            "workspaceFolders": [{"name": "proj", "uri": root_uri}],
+            "capabilities": {}
+        });
+        let open_shared = |c: &mut Client, ver: u32| {
+            c.send(json!({"method":"textDocument/didOpen","params":{"textDocument":{
+                "uri": file_uri(&shared), "languageId": "rust", "version": ver, "text": "fn f() {}"
+            }}}));
+        };
+        let mut a = Client::editor(&root, &[], None);
+        let pid_a = a.request("initialize", init.clone())["pid"].clone();
+        a.send(json!({"method": "initialized", "params": {}}));
+        open_shared(&mut a, 1);
+        assert_eq!(a.status()["pid"], pid_a);
+
+        let mut b = Client::editor(&root, &[], None);
+        let pid_b_init = b.request("initialize", init)["pid"].clone();
+        assert_eq!(pid_b_init, pid_a);
+        b.send(json!({"method": "initialized", "params": {}}));
+        open_shared(&mut b, 1);
+        assert_eq!(b.status()["pid"], pid_a);
+
+        // Diverge Editor B to trigger a conflict split into a private group.
+        b.send(json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri": file_uri(&shared), "version": 2},
+            "contentChanges":[{"range": range(3, 4), "text": "edited"}]
+        }}));
+        let pid_b = b.status()["pid"].clone();
+        assert_ne!(pid_b, pid_a);
+
+        // Closed-file MCP query must ignore the private group and succeed cleanly.
+        let mut m = Client::mcp_pinned(&root, None, true);
+        let sym = call_tool(
+            &mut m,
+            "read_symbol",
+            json!({"path": "closed.rs", "name": "Outer/f"}),
+            false,
+        );
+        assert_eq!(sym["source"], "fn c() {}");
+
+        b.send(json!({"method": "exit"}));
+        drop(b);
+        a.send(json!({"method": "exit"}));
+        drop(a);
+    }
+
+    // 2. O-2 + A-3: Disk publish sends `workspace/didChangeWatchedFiles` to headless server,
+    //    and stale temporary document snapshot is rejected during `prepare_apply`.
+    {
+        let tmp = TempDir::new("o2-a3-snapshot");
+        let root = tmp.0.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let a_file = root.join("a.rs");
+        let b_file = root.join("b.rs");
+        fs::write(&a_file, "fn f() {}").unwrap();
+        fs::write(&b_file, "fn f() {}").unwrap();
+        fs::write(root.join("record_watched"), "").unwrap();
+        fs::write(root.join("multi-doc"), "").unwrap();
+
+        let mut m1 = Client::mcp_pinned(&root, None, true);
+        // O-2: Disk rename publishes `a.rs` and sends `workspace/didChangeWatchedFiles`.
+        call_tool(
+            &mut m1,
+            "rename_symbol",
+            json!({"path": "a.rs", "name": "f", "new_name": "g"}),
+            false,
+        );
+        assert_eq!(fs::read_to_string(&a_file).unwrap(), "fn g() {}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("watched.json").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "didChangeWatchedFiles not received"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let watched: Value =
+            serde_json::from_str(&fs::read_to_string(root.join("watched.json")).unwrap()).unwrap();
+        let changes = watched.as_array().unwrap();
+        assert_eq!(changes.len(), 1, "{watched}");
+        assert_eq!(changes[0]["uri"], file_uri(&a_file));
+        assert_eq!(changes[0]["type"], 2);
+
+        // A-3: Hold `b.rs` open as a temporary MCP snapshot while modifying `b.rs` on disk,
+        // then attempt a rename on `a.rs` that targets `b.rs`.
+        fs::write(&a_file, "fn f() {}").unwrap();
+        fs::write(&b_file, "fn f() {}").unwrap();
+        fs::write(root.join("record_hover"), "").unwrap();
+        fs::write(root.join("rename_doc_target"), file_uri(&b_file)).unwrap();
+
+        let mut m2 = Client::mcp_pinned(&root, None, true);
+        // Start a hanging hover on `b.rs` via m1 to pin `b.rs` in `group.agent.temporary`.
+        m1.mcp_send_raw(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "hover", "arguments": {"path": "b.rs", "line": 0, "character": 3}}
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.join("hover-started").exists() {
+            assert!(Instant::now() < deadline, "hover did not start");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Modify `b.rs` on disk BEFORE `m2` starts rename (so mtime <= started passes `edits.rs`).
+        fs::write(&b_file, "fn modified() {}").unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        // Rename on `a.rs` returns an edit for `b.rs`; `prepare_apply` must reject the stale temporary snapshot!
+        let err = call_tool(
+            &mut m2,
+            "rename_symbol",
+            json!({"path": "a.rs", "name": "f", "new_name": "z"}),
+            true,
+        );
+        assert!(
+            err.as_str().unwrap().contains("stale temporary snapshot"),
+            "expected stale temporary snapshot error, got: {err}"
+        );
+        assert_eq!(fs::read_to_string(&b_file).unwrap(), "fn modified() {}");
+        drop(m2);
+        drop(m1);
+    }
+
+    // 3. A-4: Editor A's rename/codeAction response touching Editor B's open file is blocked.
+    {
+        let tmp = TempDir::new("a4-cross-peer-edits");
+        let root = tmp.0.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let a_file = root.join("a.rs");
+        let b_file = root.join("b.rs");
+        fs::write(&a_file, "fn f() {}").unwrap();
+        fs::write(&b_file, "fn f() {}").unwrap();
+        fs::write(root.join("multi-doc"), "").unwrap();
+
+        let a_uri = file_uri(&a_file);
+        let b_uri = file_uri(&b_file);
+        let root_uri = file_uri(&root);
+        let init = json!({
+            "rootUri": root_uri,
+            "workspaceFolders": [{"name": "proj", "uri": root_uri}],
+            "capabilities": {}
+        });
+
+        let mut a = Client::editor(&root, &[], None);
+        let pid_a = a.request("initialize", init.clone())["pid"].clone();
+        a.send(json!({"method": "initialized", "params": {}}));
+        a.send(
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{
+                "uri": a_uri, "languageId": "rust", "version": 1, "text": "fn f() {}"
+            }}}),
+        );
+        assert_eq!(a.status()["pid"], pid_a);
+
+        let mut b = Client::editor(&root, &[], None);
+        let pid_b = b.request("initialize", init)["pid"].clone();
+        assert_eq!(pid_b, pid_a);
+        b.send(json!({"method": "initialized", "params": {}}));
+        b.send(
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{
+                "uri": b_uri, "languageId": "rust", "version": 1, "text": "fn unsaved() {}"
+            }}}),
+        );
+        assert_eq!(b.status()["pid"], pid_a);
+
+        // `textDocument/rename` returning `changes` touching Editor B's open file must be rejected.
+        fs::write(root.join("rename_changes_target"), &b_uri).unwrap();
+        a.send(json!({"id": "rn1", "method": "textDocument/rename", "params": {
+            "textDocument": {"uri": a_uri}, "position": {"line": 0, "character": 3}, "newName": "g"
+        }}));
+        let rn1 = a.recv();
+        assert_eq!(rn1["id"], "rn1", "{rn1}");
+        assert_eq!(rn1["error"]["code"], -32801, "{rn1}");
+        fs::remove_file(root.join("rename_changes_target")).unwrap();
+
+        // `textDocument/rename` returning `documentChanges` touching Editor B's open file must also be rejected.
+        fs::write(root.join("rename_doc_target"), &b_uri).unwrap();
+        a.send(json!({"id": "rn2", "method": "textDocument/rename", "params": {
+            "textDocument": {"uri": a_uri}, "position": {"line": 0, "character": 3}, "newName": "g"
+        }}));
+        let rn2 = a.recv();
+        assert_eq!(rn2["id"], "rn2", "{rn2}");
+        assert_eq!(rn2["error"]["code"], -32801, "{rn2}");
+        fs::remove_file(root.join("rename_doc_target")).unwrap();
+
+        // `textDocument/codeAction` must drop actions whose `changes` touch Editor B's open file.
+        fs::write(
+            root.join("codeaction_targets"),
+            format!("{b_uri}\n{a_uri}\n"),
+        )
+        .unwrap();
+        let actions = a.request(
+            "textDocument/codeAction",
+            json!({"textDocument": {"uri": a_uri}, "range": range(3, 3), "context": {"diagnostics": []}}),
+        );
+        let arr = actions.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "{actions}");
+        assert_eq!(arr[0]["title"], "self-only");
+
+        b.send(json!({"method": "exit"}));
+        drop(b);
+        a.send(json!({"method": "exit"}));
+        drop(a);
+    }
+
+    // 4. O-3: Typing (`didChange`) in unrelated file B does not abort an in-flight single-file read
+    //    (`hover`) on file A, while still aborting a cross-file query (`references`) on file A.
+    {
+        let tmp = TempDir::new("o3-doc-revisions");
+        let root = tmp.0.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let a_file = root.join("a.rs");
+        let b_file = root.join("b.rs");
+        fs::write(&a_file, "fn f() {}").unwrap();
+        fs::write(&b_file, "fn f() {}").unwrap();
+        fs::write(root.join("mixed"), "").unwrap();
+        fs::write(root.join("multi-doc"), "").unwrap();
+
+        let a_uri = file_uri(&a_file);
+        let b_uri = file_uri(&b_file);
+        let root_uri = file_uri(&root);
+        let mut ide = Client::editor(&root, &[], None);
+        let pid = ide.request(
+            "initialize",
+            json!({"rootUri": root_uri, "workspaceFolders": [{"name": "proj", "uri": root_uri}], "capabilities": {}}),
+        )["pid"]
+            .clone();
+        ide.send(json!({"method": "initialized", "params": {}}));
+        ide.send(
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{
+                "uri": a_uri, "languageId": "rust", "version": 1, "text": "fn f() {}"
+            }}}),
+        );
+        ide.send(
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{
+                "uri": b_uri, "languageId": "rust", "version": 1, "text": "fn f() {}"
+            }}}),
+        );
+        assert_eq!(ide.status()["pid"], pid);
+
+        let mut m = Client::mcp_pinned(&root, None, true);
+        // Start single-file `hover` on `a.rs`.
+        m.mcp_send_raw(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "hover", "arguments": {"path": "a.rs", "line": 0, "character": 3}}
+        }));
+        assert_eq!(ide.recv()["method"], "test/lookupStarted");
+
+        // Type in unrelated file `b.rs` while hover on `a.rs` is in flight.
+        ide.send(json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri": b_uri, "version": 2},
+            "contentChanges":[{"range": range(3, 4), "text": "b2"}]
+        }}));
+        ide.send(json!({"method": "test/finish"}));
+        let hover_reply = m.recv()["result"].clone();
+        assert_eq!(
+            hover_reply["isError"], false,
+            "unrelated edit aborted hover: {hover_reply}"
+        );
+
+        // Cross-file `references` on `a.rs` MUST still abort on `didChange` in `b.rs`.
+        fs::write(root.join("hold_refs"), "").unwrap();
+        m.mcp_send_raw(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "references", "arguments": {"path": "a.rs", "line": 0, "character": 3}}
+        }));
+        assert_eq!(ide.recv()["method"], "test/lookupStarted");
+        ide.send(json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri": b_uri, "version": 3},
+            "contentChanges":[{"text": "fn b3() {}"}]
+        }}));
+        ide.send(json!({"method": "test/finish"}));
+        let refs_reply = m.recv()["result"].clone();
+        assert_eq!(
+            refs_reply["isError"], true,
+            "expected cross-file references to abort: {refs_reply}"
+        );
+
+        ide.send(json!({"method": "exit"}));
+        drop(ide);
+    }
+
+    // 5. N-5: Conflict fork with >256 open documents replays cleanly without killing the forked server.
+    {
+        let tmp = TempDir::new("n5-large-fork");
+        let root = tmp.0.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let shared = root.join("shared.rs");
+        fs::write(&shared, "fn f() {}").unwrap();
+        fs::write(root.join("multi-doc"), "").unwrap();
+
+        let shared_uri = file_uri(&shared);
+        let root_uri = file_uri(&root);
+        let init = json!({
+            "rootUri": root_uri,
+            "workspaceFolders": [{"name": "proj", "uri": root_uri}],
+            "capabilities": {}
+        });
+
+        let mut a = Client::editor(&root, &[], None);
+        let pid_a = a.request("initialize", init.clone())["pid"].clone();
+        a.send(json!({"method": "initialized", "params": {}}));
+        a.send(
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{
+                "uri": shared_uri, "languageId": "rust", "version": 1, "text": "fn f() {}"
+            }}}),
+        );
+        assert_eq!(a.status()["pid"], pid_a);
+
+        let mut b = Client::editor(&root, &[], None);
+        let pid_b_init = b.request("initialize", init)["pid"].clone();
+        assert_eq!(pid_b_init, pid_a);
+        b.send(json!({"method": "initialized", "params": {}}));
+        b.send(
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{
+                "uri": shared_uri, "languageId": "rust", "version": 1, "text": "fn f() {}"
+            }}}),
+        );
+        let extra_docs = 270;
+        for i in 0..extra_docs {
+            let p = root.join(format!("doc_{i:03}.rs"));
+            b.send(
+                json!({"method":"textDocument/didOpen","params":{"textDocument":{
+                    "uri": file_uri(&p), "languageId": "rust", "version": 1, "text": "fn x() {}"
+                }}}),
+            );
+        }
+        assert_eq!(b.status()["open_count"], extra_docs + 1);
+
+        // Diverge on `shared.rs` -> triggers conflict fork replaying 271 didOpens + didChange (>256 channel).
+        b.send(json!({"method":"textDocument/didChange","params":{
+            "textDocument":{"uri": shared_uri, "version": 2},
+            "contentChanges":[{"range": range(3, 4), "text": "forked"}]
+        }}));
+        let st_b = b.status();
+        assert_ne!(st_b["pid"], pid_a);
+        assert_eq!(st_b["open_count"], extra_docs + 1);
+        assert_eq!(st_b["doc"]["text"], "fn forked() {}");
+        assert_eq!(a.status()["pid"], pid_a);
+
+        b.send(json!({"method": "exit"}));
+        drop(b);
+        a.send(json!({"method": "exit"}));
+        drop(a);
+    }
+}
+
 fn main() {
     if env::var_os("SCRIPT_SERVER").is_some() {
         return fake();
@@ -1505,7 +1919,8 @@ fn main() {
     editor_adoption();
     executable_mismatch_warnings();
     proxy_transparency();
+    mux_safety_and_lifecycle();
     println!(
-        "passed plain LSP sharing, callback routing, isolation, MCP queries, guarded writes, polyglot/multi-LSP, global routing, trust, editor adoption, mismatch warnings and proxy transparency"
+        "passed plain LSP sharing, callback routing, isolation, MCP queries, guarded writes, polyglot/multi-LSP, global routing, trust, editor adoption, mismatch warnings, proxy transparency and mux safety/lifecycle"
     );
 }

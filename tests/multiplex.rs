@@ -331,12 +331,13 @@ fn disconnect(project: &Path, _: &Path) {
     let mut b = Agent::new(project);
     b.call("references", position(0));
     wait_for(|| project.join("waiting").exists());
+    let killed = Instant::now();
     b.0.kill().unwrap();
     drop(b);
     wait_for(|| project.join("exited").exists());
     assert!(
-        !project.join("cancelled").exists(),
-        "request timed out before disconnect"
+        killed.elapsed() < Duration::from_secs(10),
+        "broker waited for request timeout instead of shutting down promptly on disconnect"
     );
 }
 
