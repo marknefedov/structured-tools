@@ -89,9 +89,6 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Handle internal cold-broker startup (`STRUCTURED_TOOLS_INTERNAL_BROKER=1` with exact
-/// `--broker <dir>` args) BEFORE shim dispatch so a Windows copied/hardlinked shim
-/// starting the broker never re-enters shim dispatch.
 fn maybe_serve_internal_broker() -> Option<Result<()>> {
     if env::var_os(lsp::INTERNAL_BROKER_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
         return None;
@@ -242,7 +239,6 @@ impl McpSession {
                 Ok(out)
             }
             Err(err) => {
-                // Evict broken client immediately so a failed project never stays poisoned.
                 self.clients.remove(root);
                 Err(err)
             }
@@ -549,7 +545,6 @@ impl McpSession {
                     projects.push(data);
                 }
                 _ => {
-                    // Remove dead/disconnected projects instead of failing or respawning.
                     self.clients.remove(&root);
                 }
             }
@@ -934,7 +929,6 @@ mod tests {
         assert!(!session.needs_client_roots(&abs_call));
         assert!(!session.needs_client_roots(&root_call));
 
-        // Simulate expired wait: roots_state remains Pending, so relative fallback to cwd is refused.
         let path_err = session
             .resolve_project_path("lib.rs", None)
             .unwrap_err()
@@ -944,7 +938,6 @@ mod tests {
         let dir_err = session.resolve_project_dir(None).unwrap_err().to_string();
         assert!(dir_err.contains("root"), "{dir_err}");
 
-        // Explicit `root` and absolute `path` bypass pending state immediately.
         let (abs_root, abs_rel) = session
             .resolve_project_path(repo.join("lib.rs").to_str().unwrap(), None)
             .unwrap();
@@ -990,7 +983,6 @@ mod tests {
             let rel_call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hover","arguments":{"path":"lib.rs"}}});
             assert!(!session.needs_client_roots(&rel_call));
 
-            // Relative paths refuse cwd fallback.
             let err = session
                 .resolve_project_path("lib.rs", None)
                 .unwrap_err()
@@ -999,7 +991,6 @@ mod tests {
             assert!(err.contains("path"), "{err}");
             assert!(session.resolve_project_dir(None).is_err());
 
-            // Explicit `root` and absolute `path` still succeed.
             let (abs_root, abs_rel) = session
                 .resolve_project_path(repo.join("lib.rs").to_str().unwrap(), None)
                 .unwrap();
@@ -1028,10 +1019,8 @@ mod tests {
         let sent = init_session(&mut session, true);
         let req_id = sent[0]["id"].clone();
 
-        // Initially refused while pending.
         assert!(session.resolve_project_path("lib.rs", None).is_err());
 
-        // Delayed valid roots/list response arrives later.
         session.handle_response(&json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -1045,7 +1034,6 @@ mod tests {
         assert_eq!(rel.as_deref(), Some("lib.rs"));
         assert_eq!(session.resolve_project_dir(None).unwrap(), repo);
 
-        // notifications/roots/list_changed clears roots and returns to Pending until new reply arrives.
         let mut out = Vec::new();
         handle(
             &mut session,
@@ -1057,7 +1045,6 @@ mod tests {
         assert!(session.client_roots.is_empty());
         assert!(session.resolve_project_path("lib.rs", None).is_err());
 
-        // Explicitly empty roots/list reply resolves and allows cwd fallback.
         let next_req: Value =
             serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
         session.handle_response(&json!({
@@ -1089,17 +1076,14 @@ mod tests {
     fn read_bounded_line_oversized_drains_and_recovers_next_line() {
         let input = b"12345678\n123456789\n{\"ok\":1}\n";
         let mut reader = BufReader::with_capacity(3, Cursor::new(input));
-        // Exact boundary (9 bytes including '\n') succeeds when limit is 9.
         assert_eq!(
             read_bounded_line(&mut reader, 9).unwrap(),
             LineFrame::Line("12345678\n".into())
         );
-        // 10 bytes exceeds limit 9 -> TooLarge, drained completely through '\n'.
         assert_eq!(
             read_bounded_line(&mut reader, 9).unwrap(),
             LineFrame::TooLarge
         );
-        // Next line is framed cleanly without desync.
         assert_eq!(
             read_bounded_line(&mut reader, 9).unwrap(),
             LineFrame::Line("{\"ok\":1}\n".into())
@@ -1109,8 +1093,6 @@ mod tests {
 
     #[test]
     fn read_bounded_line_oversized_cuts_multibyte_utf8() {
-        // "aaa" (3 bytes) + "🦀" (4 bytes) + "bbb\n" (4 bytes) = 11 bytes.
-        // With max_bytes = 5, the limit falls right inside the 4-byte emoji.
         let mut input = Vec::new();
         input.extend_from_slice("aaa🦀bbb\n".as_bytes());
         input.extend_from_slice(b"ok\n");

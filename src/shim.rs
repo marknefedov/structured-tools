@@ -1,4 +1,3 @@
-//! First-class PATH shim management and `argv[0]` dispatch for transparent LSP multiplexing.
 use crate::lsp::{
     INTERNAL_BROKER_ENV, SHIM_DEPTH_ENV, UPSTREAM_ENV, same_dir_path, sanitize_child_path,
     simplified,
@@ -56,7 +55,6 @@ const RESERVED_WINDOWS_NAMES: &[&str] = &[
     "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-/// Dedicated LSP servers that use a subcommand launcher and are safe to include in `shim sync`.
 const DEDICATED_SUBCOMMAND_SERVERS: &[&str] = &[
     "bash-language-server",
     "graphql-lsp",
@@ -66,11 +64,8 @@ const DEDICATED_SUBCOMMAND_SERVERS: &[&str] = &[
     "terraform-ls",
 ];
 
-/// General-purpose compilers that advertise an LSP flag and must remain opt-in (`shim add`).
 const SYNC_EXCLUDED_EXECUTABLES: &[&str] = &["solc"];
 
-/// Resolve the shim directory path. Returns `Err` if `STRUCTURED_TOOLS_SHIM_DIR` is set
-/// to a non-absolute path.
 pub fn shim_dir() -> Result<Option<PathBuf>> {
     shim_dir_from_env(
         env::var_os("STRUCTURED_TOOLS_SHIM_DIR").as_deref(),
@@ -159,7 +154,6 @@ fn shim_filename(name: &str) -> String {
     }
 }
 
-/// Normalize and strictly validate a shim executable name.
 pub fn validate_shim_name(raw: &str) -> Result<String> {
     let trimmed = raw;
     ensure!(!trimmed.is_empty(), "shim name must not be empty");
@@ -474,7 +468,7 @@ fn acquire_dir_lock(dir: &Path) -> Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        opts.share_mode(4); // FILE_SHARE_DELETE
+        opts.share_mode(4);
     }
     let file = opts
         .open(&lock_path)
@@ -504,8 +498,6 @@ fn unique_nonce() -> String {
         .unwrap_or(0);
     format!("{:x}-{:x}", std::process::id(), nanos)
 }
-
-// --- Pure-Rust FIPS 180-4 SHA-256 (zero external dependencies) ---
 
 #[cfg(test)]
 pub fn sha256_bytes(data: &[u8]) -> String {
@@ -654,8 +646,6 @@ impl Sha256 {
     }
 }
 
-// --- Positive Invocation Classifier ---
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransportSelector {
     Flag(String),
@@ -688,7 +678,6 @@ pub fn classify_spec(spec: &ServerSpec) -> InvocationClass {
         return InvocationClass::Dedicated;
     }
 
-    // Collect leading non-flag subcommand tokens.
     let sub_len = args.iter().take_while(|a| !a.starts_with('-')).count();
 
     if sub_len > 0 {
@@ -728,7 +717,6 @@ pub fn classify_spec(spec: &ServerSpec) -> InvocationClass {
         return InvocationClass::ExactFallback(args.to_vec());
     }
 
-    // No leading subcommand: look for a single recognized transport selector flag.
     let mut found_selector: Option<String> = None;
     for tok in args {
         if RECOGNIZED_TRANSPORT_FLAGS.contains(&tok.as_str()) {
@@ -799,8 +787,6 @@ pub fn should_multiplex(
         return false;
     }
 
-    // Explicitly treat a leading `--` as passthrough BEFORE truncating at `--`,
-    // so a dedicated server never sees an empty slice and mistakenly selects mux mode.
     if args.first().is_some_and(|a| a == "--") {
         return false;
     }
@@ -808,7 +794,6 @@ pub fn should_multiplex(
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let effective = &args[..end];
 
-    // Scan pre-`--` args for global passthrough / non-stdio flags.
     for arg in effective {
         if let Some(s) = arg.to_str()
             && is_global_passthrough_flag(s)
@@ -837,7 +822,6 @@ pub fn should_multiplex(
             if !first.starts_with('-') || first == "--" {
                 return false;
             }
-            // Reject conflicting transport flags (e.g. --stdio alongside --method socket).
             if has_conflicting_transport(effective, &[]) {
                 return false;
             }
@@ -941,7 +925,6 @@ fn has_conflicting_transport(args: &[OsString], allowed: &[TransportSelector]) -
     false
 }
 
-/// Conservative automatic eligibility policy for `structured-tools shim sync`.
 pub fn is_sync_eligible(spec: &ServerSpec) -> bool {
     if !spec.enabled || spec.command.is_empty() {
         return false;
@@ -971,10 +954,6 @@ pub fn is_sync_eligible(spec: &ServerSpec) -> bool {
     DEDICATED_SUBCOMMAND_SERVERS.contains(&spec.name.as_str())
 }
 
-// --- argv[0] Shim Detection & Dispatch ---
-
-/// Check whether this process was invoked as a managed shim and, if so, handle it.
-/// Returns `Ok(None)` for normal `structured-tools` CLI/MCP execution.
 pub fn maybe_dispatch() -> Result<Option<ExitCode>> {
     let Some(arg0) = env::args_os().next() else {
         return Ok(None);
@@ -997,7 +976,6 @@ pub fn maybe_dispatch() -> Result<Option<ExitCode>> {
         return Ok(None);
     }
 
-    // Recursion guards MUST run before classification or reading stdin.
     if env::var_os(UPSTREAM_ENV).is_some_and(|v| v == "1") {
         return Err(format!(
             "refusing recursive structured-tools shim dispatch for {raw_stem:?}: an upstream language server or wrapper re-invoked the shim inside {}",
@@ -1047,7 +1025,7 @@ pub fn maybe_dispatch() -> Result<Option<ExitCode>> {
                 env::var_os("STRUCTURED_TOOLS_PASSTHROUGH").as_deref(),
             )
         }
-        _ => false, // Server removed or disabled: fall back to safe passthrough.
+        _ => false,
     };
 
     if use_mux {
@@ -1102,7 +1080,6 @@ fn invoked_from_shim_dir(arg0: &OsStr, shim_dir: &Path) -> bool {
             }
             return false;
         }
-        // Bare argv[0]: mirror PATH lookup semantics (including relative PATH entries).
         let Some(path_var) = env::var_os("PATH") else {
             return false;
         };
@@ -1171,8 +1148,6 @@ fn run_passthrough(
         Ok(ExitCode::FAILURE)
     }
 }
-
-// --- Ownership, Installation & Replacement ---
 
 #[derive(Debug)]
 enum OwnershipState {
@@ -1285,8 +1260,6 @@ fn same_file_target(a: &Path, b: &Path) -> bool {
     false
 }
 
-/// Install a brand-new shim using a no-clobber operation so concurrent unmanaged files
-/// are never overwritten.
 fn install_new_shim_noclobber(dir: &Path, name: &str, fp: &ExeFingerprint) -> Result<ShimKind> {
     let dest = dir.join(shim_filename(name));
     #[cfg(unix)]
@@ -1331,7 +1304,6 @@ fn install_new_shim_noclobber(dir: &Path, name: &str, fp: &ExeFingerprint) -> Re
     }
 }
 
-/// Replace an already-verified owned shim via same-directory staging + direct rename.
 fn replace_owned_shim(dir: &Path, name: &str, fp: &ExeFingerprint) -> Result<ShimKind> {
     let dest = dir.join(shim_filename(name));
     let staged = dir.join(format!(
@@ -1382,8 +1354,6 @@ fn make_entry(server: &str, origin: ShimOrigin, kind: ShimKind, fp: &ExeFingerpr
         sha256: fp.sha256.clone(),
     }
 }
-
-// --- CLI Commands ---
 
 pub fn run_cli(args: &[OsString]) -> Result<()> {
     let sub = args.first().and_then(|s| s.to_str());
@@ -1478,7 +1448,6 @@ fn cmd_add(args: &[OsString]) -> Result<()> {
         let raw = raw_arg.to_str().ok_or("invalid UTF-8 server name")?;
         let (spec, shim_name) = resolve_server_for_add(&reg, raw)?;
 
-        // Reject missing targets to avoid dead shims that suppress editor download fallbacks.
         let target = match reg.discover_server_for_sync(spec) {
             DiscoveryOutcome::Found(path, _) => path,
             DiscoveryOutcome::NotFound(msg) => {
@@ -1550,7 +1519,6 @@ fn cmd_add(args: &[OsString]) -> Result<()> {
                     "refusing to overwrite unmanaged file {}",
                     dest.display()
                 );
-                // Publish ownership metadata before exposing new shim (rollback on failure).
                 let tentative_kind = if cfg!(unix) {
                     ShimKind::Symlink
                 } else {
@@ -1616,7 +1584,6 @@ fn cmd_remove(args: &[OsString]) -> Result<()> {
                 .lookup(raw)
                 .map(|(k, _)| k.to_owned())
                 .or_else(|| {
-                    // Match by stored canonical server name in manifest.
                     manifest
                         .shims
                         .iter()
@@ -1624,7 +1591,6 @@ fn cmd_remove(args: &[OsString]) -> Result<()> {
                         .map(|(k, _)| k.clone())
                 })
                 .or_else(|| {
-                    // Match by registry alias -> server -> manifest key.
                     let reg = reg.as_ref()?;
                     let canon = reg.canonical_name(raw)?;
                     manifest
@@ -1664,7 +1630,6 @@ fn cmd_remove(args: &[OsString]) -> Result<()> {
             }
             OwnershipState::Missing => {}
         }
-        // Remove manifest entry only after verified file removal.
         manifest.shims.remove(&key);
         write_manifest_atomic(&dir, &manifest)?;
         println!("removed {key}");
@@ -1740,7 +1705,6 @@ fn plan_sync(
         }
     }
 
-    // 1. Check all existing manifest entries (both sync and manual).
     for (name, entry) in &manifest.shims {
         if let Some(reason) = indeterminate.get(name) {
             ops.push(SyncOp::SkipIndeterminate {
@@ -1813,7 +1777,6 @@ fn plan_sync(
         }
     }
 
-    // 2. Plan additions for newly discovered eligible servers not yet in manifest.
     for (shim_name, (spec, target)) in &eligible_found {
         if manifest.lookup(shim_name).is_some() {
             continue;
@@ -2055,7 +2018,6 @@ fn cmd_status() -> Result<()> {
         ),
     }
 
-    // Best-effort mise hints.
     let home = user_home();
     let mise_shims = mise_shims_dirs(home.as_deref());
     let existing_mise_shims: Vec<&PathBuf> = mise_shims.iter().filter(|d| d.is_dir()).collect();
@@ -2252,7 +2214,6 @@ fn has_mise_installs_on_path(path_var: Option<&OsStr>, home: Option<&Path>) -> b
                 return true;
             }
         }
-        // Fallback heuristic if mise config relocated installs outside default env vars.
         if entry.components().any(|c| {
             matches!(c, Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case("mise"))
         }) && entry.components().any(|c| {

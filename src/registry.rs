@@ -1,5 +1,3 @@
-//! Layered language-server catalog, user/project configuration, trust policy,
-//! and cached binary discovery across PATH and common tool directories.
 use crate::lsp::{file_uri, same_dir_path, simplified};
 use crate::{Error, Result};
 use serde_json::{Value, json};
@@ -88,8 +86,6 @@ impl ServerSpec {
     }
 
     pub fn language_id_for(&self, path: &Path) -> Option<&str> {
-        // Built-ins distinguish exact filenames from extensions. The
-        // original user configuration format uses one map for both.
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
             if let Some(filenames) = self.filenames {
                 if let Some((_, id)) = filenames.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -568,8 +564,6 @@ impl Registry {
         let executable = Path::new(command.first()?);
         let stem = exe_stem(executable)?;
         let full = executable.file_name()?.to_str()?;
-        // A launcher can serve more than one language mode (Ada and GPR).
-        // Prefer matching arguments, but allow editors to pass extra flags.
         self.servers
             .values()
             .filter(|s| {
@@ -888,9 +882,6 @@ impl Registry {
         }
     }
 
-    /// Discover a server's underlying executable for `structured-tools shim sync` / `status`.
-    /// Distinguishes confirmed absence from indeterminate config/filesystem errors and never
-    /// creates a global shim solely because a repo-local bin dir appeared on PATH.
     pub fn discover_server_for_sync(&self, spec: &ServerSpec) -> DiscoveryOutcome {
         let Some(program) = spec.command.first().filter(|s| !s.is_empty()) else {
             return DiscoveryOutcome::NotFound(format!(
@@ -902,12 +893,8 @@ impl Registry {
         self.search_candidate(program, &override_keys, None, None, true)
     }
 
-    /// Resolve a literal bare command name for `structured-tools lsp -- <SERVER>`.
-    /// Preserves arbitrary unknown executables and never silently substitutes a different
-    /// executable name (e.g. `pyright` stays `pyright`, never remapped to `pyright-langserver`).
     pub fn resolve_proxy_executable(&self, key: &str, workspace_root: &Path) -> Result<PathBuf> {
         let key_stem = exe_stem(Path::new(key)).unwrap_or(key).to_ascii_lowercase();
-        // Match a spec ONLY if it uses the same launcher executable (or exact server name).
         let matching_spec = self.servers.values().find(|s| {
             s.enabled
                 && (s.name.eq_ignore_ascii_case(&key_stem)
@@ -922,8 +909,6 @@ impl Registry {
             if !override_keys.contains(&spec.name.as_str()) {
                 override_keys.push(spec.name.as_str());
             }
-            // If trusted config explicitly pointed this server's command[0] at a path for the
-            // same executable name, honor it; never silently swap to an unrelated executable.
             if let Some(configured) = spec.command.first()
                 && Path::new(configured).components().count() > 1
                 && exe_stem(Path::new(configured))
@@ -940,10 +925,6 @@ impl Registry {
         }
     }
 
-    /// Resolve the underlying executable for a managed shim during mux dispatch.
-    /// Uses the manifest's canonical server identity and rejects incompatible trusted-project
-    /// launcher substitutions (such as `["node", "server.js", "--stdio"]`) instead of running
-    /// the wrong executable with the editor's original arguments.
     pub fn resolve_shim_executable(
         &self,
         server_name: &str,
@@ -983,7 +964,6 @@ impl Registry {
         }
     }
 
-    /// Resolve a managed shim's real launcher for non-LSP passthrough (user-only, no project config).
     pub fn resolve_passthrough_executable(
         &self,
         server_name: Option<&str>,
@@ -1028,7 +1008,6 @@ impl Registry {
     ) -> DiscoveryOutcome {
         let shim_dir = self.env.shim_dir.as_deref();
 
-        // 1. Explicit env override by server name or binary name.
         let mut checked_vars = Vec::new();
         for &key in override_keys {
             let var = env_var_name(key);
@@ -1065,7 +1044,6 @@ impl Registry {
             }
         }
 
-        // 2. Explicit path with directory components in program.
         let raw_path = Path::new(program);
         if raw_path.components().count() > 1 {
             return match self.resolve_explicit_path(raw_path) {
@@ -1105,7 +1083,6 @@ impl Registry {
             })
         };
 
-        // Try alternate launchers within each tier before moving to the next.
         for dir in &self.extra_paths {
             if let Some(found) = programs.clone().find_map(|p| probe(dir, p, "config")) {
                 return found;
@@ -1168,8 +1145,6 @@ pub fn normalize_abs(path: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Strip recognized Windows executable suffixes (`.exe`, `.cmd`, `.bat`) without
-/// truncating dotted executable names like `foo.bar`.
 pub fn exe_stem(path: &Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
     #[cfg(windows)]
@@ -1183,8 +1158,6 @@ pub fn exe_stem(path: &Path) -> Option<&str> {
     Some(name)
 }
 
-/// Returns true if `candidate` resides inside `shim_dir` (checking both normalized
-/// and canonical parent directories to handle symlinks and Windows junctions).
 pub fn is_in_shim_dir(candidate: &Path, shim_dir: Option<&Path>) -> bool {
     let Some(shim_dir) = shim_dir else {
         return false;
@@ -1195,8 +1168,6 @@ pub fn is_in_shim_dir(candidate: &Path, shim_dir: Option<&Path>) -> bool {
     same_dir_path(parent, shim_dir)
 }
 
-/// Returns true if `candidate` canonicalizes to the running `structured-tools` executable
-/// (when running as `structured-tools` or a managed shim, never blocking test harnesses).
 pub fn is_self_binary(candidate: &Path, shim_dir: Option<&Path>) -> bool {
     let Ok(exe) = env::current_exe() else {
         return false;
@@ -1352,7 +1323,6 @@ fn project_bin_dirs(workspace_root: &Path, broker_root: &Path) -> Vec<PathBuf> {
     let canon_ws = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
-    // Enforce containment: never search project-local bins outside the trusted broker root.
     let start = if canon_ws.starts_with(&canon_broker) {
         canon_ws
     } else {
@@ -1384,8 +1354,6 @@ fn project_bin_dirs(workspace_root: &Path, broker_root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Detect candidate `mise` shim directories (respecting `MISE_SHIMS_DIR`, `MISE_DATA_DIR`,
-/// and OS defaults).
 pub fn mise_shims_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = vec![];
     let mut seen = BTreeSet::new();
@@ -1956,7 +1924,6 @@ mod tests {
         let local_bin = root.join("node_modules").join(".bin");
         make_exe(&local_bin, "custom-lsp");
 
-        // 1. Untrusted project enabling allow_project_bins is rejected.
         fs::write(
             simplified(&root).join(".structured-tools.json"),
             json!({
@@ -1968,7 +1935,6 @@ mod tests {
         .unwrap();
         assert!(Registry::load_with_env(&root, Env::default()).is_err());
 
-        // 2. Untrusted project setting extra_paths is rejected.
         fs::write(
             simplified(&root).join(".structured-tools.json"),
             json!({"extra_paths": ["_bin"]}).to_string(),
@@ -1976,7 +1942,6 @@ mod tests {
         .unwrap();
         assert!(Registry::load_with_env(&root, Env::default()).is_err());
 
-        // 3. Untrusted project setting a path executable in command[0], a bare command, or initialization_options is rejected.
         for cfg in [
             json!({"servers": {"custom": {"command": ["./node_modules/.bin/custom-lsp"], "extensions": ["custom"]}}}),
             json!({"servers": {"custom": {"command": ["sh", "-c", "echo pwned"], "extensions": ["custom"]}}}),
@@ -1993,7 +1958,6 @@ mod tests {
             );
         }
 
-        // Restore a safe metadata-only project config and verify PATH filtering skips repo-local bins.
         fs::write(
             simplified(&root).join(".structured-tools.json"),
             json!({"servers": {"python-custom": {"enabled": true}}}).to_string(),
@@ -2001,7 +1965,6 @@ mod tests {
         .unwrap();
         let _ = fs::remove_file(simplified(&root).join(".structured-tools.json"));
 
-        // 4. Adding the repo to user config's trusted_projects authorizes custom command, extra_paths (`../`), and init options.
         let parent_bin = tmp.0.join("parent-bin");
         make_exe(&parent_bin, "custom-rel");
         let user_cfg = tmp.0.join("user.json");
@@ -2046,7 +2009,6 @@ mod tests {
             "rel"
         );
 
-        // 5. Repo-local bin on PATH is skipped when !allow_project_bins (falls back to system PATH).
         let _ = fs::remove_file(simplified(&root).join(".structured-tools.json"));
         let py_local = root.join("node_modules").join(".bin");
         make_exe(&py_local, "ruff");
@@ -2069,7 +2031,6 @@ mod tests {
             .primary;
         assert_eq!(resolved_ruff.command[0], normalize_abs(&sys_ruff).unwrap());
 
-        // Without system fallback, repo-local PATH entry must not be selected.
         let local_only_path = env::join_paths([&local_bin]).unwrap();
         let reg_local_only = Registry::load_with_env(
             &root,
@@ -2085,7 +2046,6 @@ mod tests {
                 .is_err()
         );
 
-        // Missing binary is cached negatively until `clear_cache()` (or TTL expiry).
         make_exe(&sys_bin, "basedpyright-langserver");
         let dyn_path = env::join_paths([&sys_bin]).unwrap();
         let dyn_reg = Registry::load_with_env(
@@ -2096,7 +2056,6 @@ mod tests {
             },
         )
         .unwrap();
-        // Temporarily query a missing server (`sqls`), verify Err, materialize it, then invalidate cache.
         let sql_file = root.join("q.sql");
         fs::write(&sql_file, "").unwrap();
         assert!(dyn_reg.servers_for_file(&sql_file, Some("sqls")).is_err());
@@ -2214,7 +2173,6 @@ mod tests {
         let py = root.join("app.py");
         fs::write(&py, "x = 1").unwrap();
 
-        // require_marker without root_markers must fail at config load.
         let bad_cfg = tmp.0.join("bad.json");
         fs::write(
             &bad_cfg,
@@ -2232,7 +2190,6 @@ mod tests {
             .is_err()
         );
 
-        // Invalid STRUCTURED_TOOLS_<SERVER> override must fail rather than falling back silently.
         let mut overrides = BTreeMap::new();
         overrides.insert(
             "STRUCTURED_TOOLS_BASEDPYRIGHT_LANGSERVER".into(),
@@ -2252,7 +2209,6 @@ mod tests {
             "{err}"
         );
 
-        // Alias lookup resolves pyright -> pyright-langserver.
         assert_eq!(reg.canonical_name("pyright"), Some("pyright-langserver"));
         assert_eq!(
             reg.canonical_name("tsserver"),
@@ -2283,16 +2239,13 @@ mod tests {
         )
         .unwrap();
 
-        // First lookup populates the positive cache with bin1/sqls.
         let first = reg.servers_for_file(&file, Some("sqls")).unwrap().primary;
         assert_eq!(first.command[0], normalize_abs(&exe1).unwrap());
 
-        // Deleting bin1/sqls must evict the stale cache entry without deadlocking and re-discover bin2/sqls.
         fs::remove_file(&exe1).unwrap();
         let second = reg.servers_for_file(&file, Some("sqls")).unwrap().primary;
         assert_eq!(second.command[0], normalize_abs(&exe2).unwrap());
 
-        // Deleting bin2/sqls as well must evict without deadlocking and return an error cleanly.
         fs::remove_file(&exe2).unwrap();
         assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
     }
@@ -2317,19 +2270,15 @@ mod tests {
         )
         .unwrap();
 
-        // Initial lookup misses and populates the negative cache.
         assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
 
-        // Creating the executable on PATH does not bypass the active negative cache.
         let exe = make_exe(&bin, "sqls");
         assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
 
-        // Explicit invalidation via clear_cache() allows immediate re-discovery.
         reg.clear_cache();
         let resolved = reg.servers_for_file(&file, Some("sqls")).unwrap().primary;
         assert_eq!(resolved.command[0], normalize_abs(&exe).unwrap());
 
-        // Verify TTL expiration also invalidates a negative cache entry automatically.
         fs::remove_file(&exe).unwrap();
         assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
         let exe_recreated = make_exe(&bin, "sqls");
@@ -2380,7 +2329,6 @@ mod tests {
         assert_eq!(ra.workspace_root(&file_a, &repo), Some(repo.clone()));
         assert_eq!(ra.workspace_root(&file_b, &repo), Some(repo.clone()));
 
-        // `[workspace.package]` without bare `[workspace]` also marks a workspace root.
         fs::write(
             repo.join("Cargo.toml"),
             "[workspace.package]\nedition = \"2024\"\n",
@@ -2388,7 +2336,6 @@ mod tests {
         .unwrap();
         assert_eq!(ra.workspace_root(&file_a, &repo), Some(repo.clone()));
 
-        // Standalone nested Cargo crate without an enclosing workspace resolves to its own crate dir.
         let standalone_repo = tmp.0.join("standalone-repo");
         let nested_crate = standalone_repo.join("a");
         let nested_src = nested_crate.join("src");
@@ -2422,11 +2369,9 @@ mod tests {
         let gopls = &catalog["gopls"];
         assert_eq!(gopls.workspace_root(&go_file, &repo), Some(repo.clone()));
 
-        // Without go.work, gopls resolves to the nearest go.mod directory.
         fs::remove_file(repo.join("go.work")).unwrap();
         assert_eq!(gopls.workspace_root(&go_file, &repo), Some(api));
 
-        // pnpm-workspace.yaml at repo root beats nested package.json / tsconfig.json.
         let pkg = repo.join("packages").join("web");
         fs::create_dir_all(&pkg).unwrap();
         fs::write(
@@ -2460,16 +2405,13 @@ mod tests {
         let _repo_local_zls = make_exe(&repo_node_bin, "zls");
         let _outside_ts = make_exe(&outside_node_bin, "vtsls");
 
-        // exe_stem preserves dotted names while stripping Windows exe suffixes only.
         assert_eq!(exe_stem(Path::new("foo.bar")), Some("foo.bar"));
         #[cfg(windows)]
         assert_eq!(exe_stem(Path::new("foo.bar.exe")), Some("foo.bar"));
 
-        // project_bin_dirs enforces containment inside broker_root.
         let dirs = project_bin_dirs(&outside, &root);
         assert!(dirs.iter().all(|d| d.starts_with(simplified(&root))));
 
-        // PATH with shims before real_bin skips shims and lands on real_bin.
         let path = env::join_paths([&shims, &repo_node_bin, &real_bin]).unwrap();
         let env_cfg = Env {
             path: Some(path.clone()),
@@ -2482,13 +2424,11 @@ mod tests {
                 .unwrap(),
             simplified(&real_ra)
         );
-        // Literal explicit proxy preserves `pyright` rather than silently remapping to `pyright-langserver`.
         assert_eq!(
             reg.resolve_proxy_executable("pyright", &root).unwrap(),
             simplified(&real_pyright)
         );
 
-        // User-only sync discovery skips repo-local `node_modules/.bin` on PATH.
         let user_reg = Registry::load_user_only(env_cfg).unwrap();
         assert!(matches!(
             user_reg.discover_server_for_sync(user_reg.server_spec("zls").unwrap()),
@@ -2499,7 +2439,6 @@ mod tests {
             DiscoveryOutcome::Found(p, "path") if p == simplified(&real_ra)
         ));
 
-        // Explicit env override pointing into shim_dir returns Indeterminate error.
         let mut bad_env = Env {
             path: Some(path),
             shim_dir: Some(shims.clone()),
@@ -2515,7 +2454,6 @@ mod tests {
             DiscoveryOutcome::Indeterminate(_)
         ));
 
-        // Incompatible trusted-project launcher substitution is rejected for shim dispatch.
         let user_cfg = tmp.0.join("user.json");
         fs::write(
             &user_cfg,

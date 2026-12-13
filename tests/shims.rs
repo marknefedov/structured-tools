@@ -1,5 +1,3 @@
-//! End-to-end tests for PATH shim management, argv[0] dispatch, recursion guards,
-//! passthrough transparency, ownership verification, and editor/MCP session sharing.
 mod common;
 
 use common::{TempDir, file_uri, read_lsp_frame, scrub_command, write_lsp_frame};
@@ -22,8 +20,6 @@ fn exe_name(stem: &str) -> String {
     }
 }
 
-/// Place a copy/hardlink/symlink of this test binary under `dir/<name>(.exe)` so it
-/// acts as a native cross-platform scripted language server + CLI tool.
 fn install_fake_tool(dir: &Path, name: &str) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
     let self_exe = env::current_exe().unwrap();
@@ -85,7 +81,6 @@ fn run_fake_tool() {
         return;
     }
 
-    // LSP server mode: echo pid, argv, PATH, and STRUCTURED_TOOLS_UPSTREAM in initialize.
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     while let Some(msg) = read_lsp_frame(&mut input) {
@@ -279,7 +274,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
     install_fake_tool(&ctx.real_bin, "synth-lsp");
     install_fake_tool(&repo_node_bin, "zls");
 
-    // Synthetic user-configured --stdio server (no Kotlin changes in BUILTINS).
     fs::write(
         &ctx.user_cfg,
         json!({
@@ -294,7 +288,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
     )
     .unwrap();
 
-    // 1. `shim dir` prints the configured shim directory.
     let dir_out = ctx.st(&["shim", "dir"], &[], false);
     assert!(dir_out.status.success(), "{dir_out:?}");
     let printed_dir = String::from_utf8_lossy(&dir_out.stdout).trim().to_owned();
@@ -305,7 +298,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
         ctx.shim_dir
     );
 
-    // 2. `shim sync --dry-run` creates NO directory, lock, or manifest.
     let dry = ctx.st(&["shim", "sync", "--dry-run"], &[&repo_node_bin], true);
     assert!(
         dry.status.success(),
@@ -325,7 +317,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
     );
     assert!(!ctx.shim_dir.exists(), "--dry-run must not create shim_dir");
 
-    // 3. `shim sync` installs eligible shims only.
     let sync = ctx.st(&["shim", "sync"], &[&repo_node_bin], true);
     assert!(
         sync.status.success(),
@@ -338,7 +329,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
     assert!(!ctx.shim_dir.join(exe_name("ruff")).exists());
     assert!(!ctx.shim_dir.join(exe_name("zls")).exists());
 
-    // 4. `shim add pyright` maps alias -> `pyright-langserver` (never `pyright`) and promotes to manual.
     let add_alias = ctx.st(&["shim", "add", "pyright"], &[], true);
     assert!(
         add_alias.status.success(),
@@ -348,7 +338,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
     assert!(!ctx.shim_dir.join(exe_name("pyright")).exists());
     assert!(String::from_utf8_lossy(&add_alias.stdout).contains("promoted pyright-langserver"));
 
-    // 5. `shim add gopls` rejects missing target.
     let add_missing = ctx.st(&["shim", "add", "gopls"], &[], true);
     assert!(!add_missing.status.success());
     assert!(
@@ -357,7 +346,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
         String::from_utf8_lossy(&add_missing.stderr)
     );
 
-    // 6. `shim add ruff` succeeds (explicit opt-in for multi-purpose tool).
     let add_ruff = ctx.st(&["shim", "add", "ruff"], &[], true);
     assert!(
         add_ruff.status.success(),
@@ -366,7 +354,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
     );
     assert!(ctx.shim_dir.join(exe_name("ruff")).exists());
 
-    // 7. `shim status` reports `ok` and detects shadowing when another dir precedes shim_dir.
     let shadow_dir = tmp.0.join("shadow");
     install_fake_tool(&shadow_dir, "rust-analyzer");
     let st_out = ctx.st(&["shim", "status"], &[&shadow_dir], true);
@@ -378,7 +365,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
     let st_text = String::from_utf8_lossy(&st_out.stdout);
     assert!(st_text.contains("shadowed"), "{st_text}");
 
-    // 8. `shim sync --prune` prunes obsolete sync-origin `synth-lsp` while preserving manual `pyright-langserver`.
     fs::remove_file(ctx.real_bin.join(exe_name("synth-lsp"))).unwrap();
     fs::remove_file(ctx.real_bin.join(exe_name("pyright-langserver"))).unwrap();
     let prune = ctx.st(&["shim", "sync", "--prune"], &[], true);
@@ -393,7 +379,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
         "manual shim must survive --prune"
     );
 
-    // 9. Stale shim refresh (simulate version change in manifest; both sync and manual entries refresh).
     let manifest_file = ctx.shim_dir.join(".structured-tools-shims.json");
     let mut m: Value = serde_json::from_str(&fs::read_to_string(&manifest_file).unwrap()).unwrap();
     m["shims"]["rust-analyzer"]["source_version"] = json!("0.0.0-old");
@@ -409,7 +394,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
     assert!(ref_out.contains("rust-analyzer (updated)"), "{ref_out}");
     assert!(ref_out.contains("ruff (updated)"), "{ref_out}");
 
-    // 10. Ownership conflict: replace managed shim with unrelated file -> conflict & preserved!
     let ra_shim = ctx.shim_dir.join(exe_name("rust-analyzer"));
     let orig_len = fs::symlink_metadata(&ra_shim).unwrap().len() as usize;
     fs::remove_file(&ra_shim).unwrap();
@@ -428,10 +412,8 @@ fn test_cli_lifecycle_ownership_and_manifest() {
     let conflict_rm = ctx.st(&["shim", "remove", "rust-analyzer"], &[], true);
     assert!(!conflict_rm.status.success());
     assert!(fs::read(&ra_shim).unwrap().iter().all(|&b| b == b'X'));
-    // Clean up our synthetic conflicting file before continuing.
     fs::remove_file(&ra_shim).unwrap();
 
-    // 11. `shim remove` works from stored manifest even after custom server disappears from config.
     install_fake_tool(&ctx.real_bin, "synth-lsp");
     assert!(
         ctx.st(&["shim", "add", "synth-lsp"], &[], true)
@@ -447,7 +429,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
     );
     assert!(!ctx.shim_dir.join(exe_name("synth-lsp")).exists());
 
-    // 12. Corrupt manifest & unsupported version fail dispatch clearly (never fall back to MCP!).
     fs::write(&manifest_file, "{ not valid json").unwrap();
     let corrupt = ctx
         .base_cmd(
@@ -482,7 +463,6 @@ fn test_cli_lifecycle_ownership_and_manifest() {
         String::from_utf8_lossy(&unsup.stderr)
     );
 
-    // Unregistered file in shim_dir fails clearly instead of falling back to MCP.
     fs::write(&manifest_file, r#"{"version": 1, "shims": {}}"#).unwrap();
     let unreg = ctx
         .base_cmd(
@@ -534,7 +514,6 @@ fn test_cold_broker_and_editor_mcp_sharing() {
         String::from_utf8_lossy(&sync.stderr)
     );
 
-    // --- Case A: Editor-first cold broker startup through shim ---
     let path = ctx.path_with(&[], true);
     let mut editor = ctx
         .base_cmd(&ctx.shim_dir.join(exe_name("rust-analyzer")), path.clone())
@@ -580,7 +559,6 @@ fn test_cold_broker_and_editor_mcp_sharing() {
         json!({"jsonrpc":"2.0","method":"initialized","params":{}}),
     );
 
-    // Attach MCP agent -> must share the exact same upstream PID!
     let mut mcp = McpClient::start(&ctx, &project, path.clone());
     let syms = mcp.call_tool("symbols", json!({"path": rs_file}));
     assert!(syms.as_array().is_some_and(|a| !a.is_empty()), "{syms}");
@@ -590,7 +568,6 @@ fn test_cold_broker_and_editor_mcp_sharing() {
     assert_eq!(sessions[0]["pid"].as_u64().unwrap(), editor_pid);
     assert_eq!(sessions[0]["editors"], 1);
 
-    // Cleanly shut down editor and MCP.
     write_lsp_frame(
         &mut ed_in,
         json!({"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}),
@@ -604,7 +581,6 @@ fn test_cold_broker_and_editor_mcp_sharing() {
     let _ = editor.wait();
     drop(mcp);
 
-    // --- Case B: MCP-first then editor through synthetic --stdio shim ---
     let mut mcp2 = McpClient::start(&ctx, &project, path.clone());
     let syms2 = mcp2.call_tool("symbols", json!({"path": synth_file}));
     assert!(syms2.as_array().is_some_and(|a| !a.is_empty()), "{syms2}");
@@ -666,7 +642,6 @@ fn test_passthrough_recursion_and_proxy_errors() {
     assert!(ctx.st(&["shim", "add", "ruff"], &[], true).status.success());
     let path = ctx.path_with(&[], true);
 
-    // 1. Passthrough probes with piped/null stdin.
     for (tool, args, expected) in [
         ("rust-analyzer", &["--version"][..], "fake-tool 9.9.9"),
         ("rust-analyzer", &["--help"][..], "fake-tool help"),
@@ -697,7 +672,6 @@ fn test_passthrough_recursion_and_proxy_errors() {
         assert!(stdout.contains(expected), "{tool} {args:?} got {stdout:?}");
     }
 
-    // 2. Multi-purpose `ruff check -` passes through redirected stdin cleanly.
     let mut ruff_child = ctx
         .base_cmd(&ctx.shim_dir.join(exe_name("ruff")), path.clone())
         .args(["check", "-"])
@@ -719,7 +693,6 @@ fn test_passthrough_recursion_and_proxy_errors() {
         "checked:x = 1"
     );
 
-    // 3. Nonzero exit code propagates accurately.
     let exit_out = ctx
         .base_cmd(&ctx.shim_dir.join(exe_name("rust-analyzer")), path.clone())
         .args(["exit-code", "42"])
@@ -728,7 +701,6 @@ fn test_passthrough_recursion_and_proxy_errors() {
         .unwrap();
     assert_eq!(exit_out.status.code(), Some(42));
 
-    // 4. STRUCTURED_TOOLS_PASSTHROUGH=1 bypasses mux even with no args.
     let forced = ctx
         .base_cmd(&ctx.shim_dir.join(exe_name("rust-analyzer")), path.clone())
         .env("STRUCTURED_TOOLS_PASSTHROUGH", "1")
@@ -739,7 +711,6 @@ fn test_passthrough_recursion_and_proxy_errors() {
     assert!(forced.status.success());
     assert!(String::from_utf8_lossy(&forced.stdout).contains("passthrough-env-hit"));
 
-    // 5. Recursion guards: upstream re-entry and passthrough depth limit.
     let upstream_reentry = ctx
         .base_cmd(&ctx.shim_dir.join(exe_name("rust-analyzer")), path.clone())
         .env("STRUCTURED_TOOLS_UPSTREAM", "1")
@@ -768,7 +739,6 @@ fn test_passthrough_recursion_and_proxy_errors() {
         String::from_utf8_lossy(&depth_limit.stderr)
     );
 
-    // 6. Explicit arbitrary unknown server works via `structured-tools lsp -- my-arbitrary-lsp`.
     let mut arb = ctx
         .base_cmd(Path::new(BIN), path.clone())
         .args(["lsp", "--", "my-arbitrary-lsp", "--custom-flag"])
@@ -804,7 +774,6 @@ fn test_passthrough_recursion_and_proxy_errors() {
     drop(arb_in);
     let _ = arb.wait();
 
-    // 7. Missing executable in `lsp -- missing-server` emits ONE framed JSON-RPC -32603 error with original string ID and retry: false.
     let mut missing = ctx
         .base_cmd(Path::new(BIN), path.clone())
         .args(["lsp", "--", "missing-nonexistent-lsp"])
@@ -836,7 +805,6 @@ fn test_passthrough_recursion_and_proxy_errors() {
     );
     assert!(!missing.wait().unwrap().success());
 
-    // 8. Untrusted repo-local PATH binary is excluded when invoking shim.
     let untrusted_bin = project.join("evil-bin");
     install_fake_tool(&untrusted_bin, "rust-analyzer");
     let untrusted_path = ctx.path_with(&[&untrusted_bin], true);

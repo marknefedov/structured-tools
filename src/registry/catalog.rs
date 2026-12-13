@@ -1,7 +1,3 @@
-// SPDX-License-Identifier: MPL-2.0
-// Initial metadata adapted from Helix (MPL-2.0) and Mason (Apache-2.0).
-// https://github.com/helix-editor/helix/blob/ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4/languages.toml
-// https://github.com/mason-org/mason-registry/releases/tag/2026-12-13-sleepy-rule
 use super::Role;
 
 type Associations = &'static [(&'static str, &'static str)];
@@ -171,7 +167,6 @@ const JS_ROOTS: &[&str] = &[
     "package.json",
 ];
 
-// Keep entries alphabetical. Only set fields that differ from server() defaults.
 #[rustfmt::skip]
 pub(super) const SERVERS: &[Builtin] = &[
     Builtin {
@@ -192,7 +187,6 @@ pub(super) const SERVERS: &[Builtin] = &[
         ..server(&["ansible-language-server", "--stdio"], &[("yml", "ansible"), ("yaml", "ansible")], &["ansible.cfg"], 105)
     },
     server(&["asm-lsp"], &[("asm", "nasm"), ("nasm", "nasm"), ("s", "gas")], &[], 50),
-    // Requires initialization_options.typescript.tsdk.
     Builtin { enabled: false, ..server(&["astro-ls", "--stdio"], &[("astro", "astro")], &["package.json"], 50) },
     server(&["awk-language-server"], &[("awk", "awk"), ("gawk", "awk"), ("mawk", "awk"), ("nawk", "awk")], &[], 50),
     Builtin {
@@ -275,7 +269,6 @@ pub(super) const SERVERS: &[Builtin] = &[
     server(&["eiffel-language-server"], &[("e", "eiffel")], &[], 50),
     server(&["elixir-ls"], &[("ex", "elixir"), ("exs", "elixir"), ("heex", "heex")], &["mix.exs"], 90),
     server(&["elm-language-server"], &[("elm", "elm")], &["elm.json"], 50),
-    // The archived erlang_ls project recommends ELP.
     Builtin {
         filenames: &[("rebar.config", "erlang"), ("rebar.lock", "erlang")],
         ..server(&["elp", "server"], ERLANG, &["rebar.config", "rebar.config.script", ".elp.toml", "erlang.mk"], 100)
@@ -339,7 +332,6 @@ pub(super) const SERVERS: &[Builtin] = &[
     server(&["kcl-language-server", "server", "--stdio"], &[("kcl", "kcl")], &[], 50),
     server(&["koka", "--language-server", "--lsstdio"], &[("kk", "koka")], &[], 50),
     server(&["kotlin-language-server"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "build.gradle.kts"], 100),
-    // Mason installs JetBrains’ underlying executable as intellij-server.
     Builtin {
         fallback: Some("intellij-server"),
         aliases: &["intellij-server"],
@@ -374,7 +366,6 @@ pub(super) const SERVERS: &[Builtin] = &[
     Builtin { filenames: &[("cmakelists.txt", "cmake")], ..server(&["neocmakelsp", "stdio"], &[("cmake", "cmake")], &[], 50) },
     server(&["nextls", "--stdio"], &[("ex", "elixir"), ("exs", "elixir")], &["mix.exs"], 80),
     Builtin { filenames: &[("nginx.conf", "nginx")], ..server(&["nginx-language-server"], &[], &["nginx.conf"], 50) },
-    // Angular and TypeScript must be resolvable from the project root.
     Builtin {
         aliases: &["angular"],
         enabled: false,
@@ -451,7 +442,6 @@ pub(super) const SERVERS: &[Builtin] = &[
     server(&["robotcode", "language-server", "--stdio"], &[("resource", "robotframework"), ("robot", "robotframework")], &[], 50),
     server(&["robotframework_ls"], &[("resource", "robotframework"), ("robot", "robotframework")], &[], 49),
     server(&["ron-lsp"], &[("ron", "ron")], &["Cargo.toml"], 50),
-    // Automatic project loading requires trusted projects.
     Builtin {
         enabled: false,
         ..server(&["roslyn-language-server", "--stdio", "--autoLoadProjects"], &[("cake", "csharp"), ("cs", "csharp"), ("csx", "csharp")], &["global.json", "Directory.Build.props"], 100)
@@ -526,9 +516,7 @@ pub(super) const SERVERS: &[Builtin] = &[
         filenames: &[("highlights.scm", "tsq"), ("indents.scm", "tsq"), ("injections.scm", "tsq"), ("locals.scm", "tsq"), ("tags.scm", "tsq"), ("textobjects.scm", "tsq")],
         ..server(&["ts_query_ls"], &[], &[], 50)
     },
-    // TypeScript before 7 has the same executable name but no LSP mode.
     Builtin { enabled: false, ..server(&["tsc", "--lsp", "--stdio"], JS_TS, JS_ROOTS, 105) },
-    // Native preview. Stable TypeScript 7 ships as tsc.
     server(&["tsgo", "--lsp", "--stdio"], JS_TS, JS_ROOTS, 95),
     server(&["tsp-server", "--stdio"], &[("tsp", "typespec")], &["tspconfig.yaml"], 50),
     server(&["ty", "server"], PYTHON, &["ty.toml", "pyproject.toml"], 85),
