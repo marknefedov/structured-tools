@@ -4,6 +4,20 @@
 that apply across projects and a project file for settings shared with a repository.
 Both files contain a JSON object. Omit any field to keep its previous value.
 
+## Which settings apply?
+
+- **LSP proxy.** The editor supplies the server arguments and initialization
+  options. A bare executable name uses [binary discovery](#binary-discovery).
+  A path such as `structured-tools lsp -- /opt/bin/clangd` selects the executable
+  directly. Never use a structured-tools shim as the target of `lsp --`.
+- **Managed shims.** The [shim commands](sharing.md#manage-launchers) read user
+  settings before a project is known. A custom launcher must be defined in
+  the user file with a bare executable name. At launch, the proxy can resolve
+  the server in the selected workspace.
+- **MCP.** The broker uses file mappings, priorities and workspace markers
+  to select servers. When it starts a server itself, it supplies the configured
+  command and initialization options.
+
 ## File locations and precedence
 
 The broker starts with the [built-in server catalog](../src/registry/catalog.rs),
@@ -16,8 +30,31 @@ file in place of the platform default.
 | Windows | `%APPDATA%\structured-tools\config.json`, falling back to `%USERPROFILE%\.config\structured-tools\config.json` if absent |
 | Linux and macOS | `$XDG_CONFIG_HOME/structured-tools/config.json` when `XDG_CONFIG_HOME` is absolute, otherwise `~/.config/structured-tools/config.json` |
 
-After editing either file, disconnect all clients so the next connection starts
-a fresh broker. Use the MCP `status` tool with a file `path` to check discovery.
+Disconnect all clients after editing either file. The next connection starts
+a fresh broker with the new settings. To inspect discovery through MCP,
+call [`status`](mcp.md#sessions) with a file path.
+
+## Binary discovery
+
+The [catalog](../src/registry/catalog.rs) lists known servers. Discovery works
+offline. When MCP starts a language server, it checks these locations in order.
+
+1. An executable override such as `STRUCTURED_TOOLS_RUST_ANALYZER`. Use an
+   absolute path. Uppercase the server name and replace punctuation with `_`.
+2. An explicit executable path in the effective `command`, if present.
+3. Directories in `extra_paths`, in order.
+4. Project-local directories such as `node_modules/.bin`, `.venv/bin` or
+   `venv/bin` (Windows uses `Scripts` for virtual environments), only when
+   `allow_project_bins` is enabled.
+5. Absolute entries on `PATH`.
+6. Common tool directories, including mise shims, Mason, Cargo, Go and
+   global JavaScript package manager bins.
+
+The proxy and shims also search these directories for bare executable names.
+A matching explicit configured launcher path takes precedence for those
+clients. The broker excludes its own shim directory to avoid recursion.
+See [mise paths](editors.md#mise-paths) if different clients resolve different
+copies of the same server.
 
 ## User example
 
@@ -43,9 +80,6 @@ backslash in JSON strings.
   }
 }
 ```
-
-Declare custom servers in the user file if you use shims. The shim classifier
-reads the built-in catalog and user settings before it knows the project root.
 
 ## Top-level fields
 
@@ -78,11 +112,34 @@ rejects `command`, `initialization_options`, `extra_paths`, `trusted_projects`, 
 `allow_project_bins: true` in an untrusted file.
 
 To let a repository choose executables and server startup options, review its
-configuration and add its root to your **user** file. For example, on Windows:
+configuration and add its root to your **user** file. The example below trusts
+one project on Windows.
 
 ```json
 {
   "trusted_projects": ["A:/src/my-project"]
+}
+```
+
+## Server selection
+
+Several servers can handle the same extension. Navigation and edits normally
+use the highest-priority primary server. Diagnostics and code actions also
+consult auxiliary servers such as linters. Pass `server` to select one by name.
+
+The following user settings collect Ruff diagnostics alongside a Python
+language server.
+
+```json
+{
+  "servers": {
+    "ruff": {
+      "command": ["ruff", "server"],
+      "languages": { "py": "python", "pyi": "python" },
+      "role": "auxiliary",
+      "priority": 50
+    }
+  }
 }
 ```
 
@@ -117,5 +174,18 @@ the nearest matching workspace marker (`go.work`, `pnpm-workspace.yaml`,
 ordinary marker. With no match it falls back to the project root unless
 `require_marker` is enabled.
 
-See [binary discovery](../README.md#how-binaries-are-discovered-in-order) for
-executable overrides and search order.
+## Environment variables
+
+Set these in the environment of the process that launches structured-tools.
+The first client to start a broker supplies its environment.
+
+| Variable | Effect |
+| --- | --- |
+| `STRUCTURED_TOOLS_<SERVER>` | Override the executable for any language server (absolute file path, e.g. `STRUCTURED_TOOLS_RUST_ANALYZER`). |
+| `STRUCTURED_TOOLS_CONFIG` | Path to a global JSON config file (overrides the default OS config path). |
+| `STRUCTURED_TOOLS_SHIM_DIR` | Override the PATH shim directory with an absolute path. Defaults to `%LOCALAPPDATA%\structured-tools\shims` on Windows or `$XDG_DATA_HOME/structured-tools/shims` / `~/.local/share/structured-tools/shims` on Unix. |
+| `STRUCTURED_TOOLS_PASSTHROUGH` | When set to a nonempty value other than `0`, `false` or `no`, bypasses shim multiplexing and forwards directly to the real executable. |
+| `STRUCTURED_TOOLS_NO_TOOL_DIRS` | When set, disables discovery in common user tool directories. |
+| `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout in seconds before the MCP client drops an unused project broker connection (default `600`). Set to `0` to disable idle eviction. Dropping the connection shuts down the broker if that agent was its last client. |
+| `STRUCTURED_TOOLS_MAX_PROJECTS` | Maximum project connections per MCP client (default `8`, minimum `1`). The least recently used connection is evicted first. |
+| `STRUCTURED_TOOLS_TIMEOUT_SECS` | Per-request timeout in seconds for MCP queries (`1`–`90`, default `40`). |
