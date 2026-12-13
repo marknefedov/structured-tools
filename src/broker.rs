@@ -85,6 +85,7 @@ fn connect(path: &Path) -> Result<TcpStream> {
     ensure!(proof == record[2..18], "wrong broker");
     conn.write_all(&record[18..])?;
     conn.set_read_timeout(Some(Duration::from_secs(180)))?;
+    conn.set_write_timeout(Some(Duration::from_secs(30)))?;
     Ok(conn)
 }
 
@@ -283,7 +284,15 @@ async fn listen(root: PathBuf, path: &Path, registry: Registry) -> Result<()> {
     loop {
         tokio::select! {
             incoming = listener.accept(), if clients.len() < MAX_CLIENTS => {
-                clients.spawn(session(incoming?.0, pool.clone(), record));
+                match incoming {
+                    Ok((stream, _)) => {
+                        clients.spawn(session(stream, pool.clone(), record));
+                    }
+                    Err(err) => {
+                        eprintln!("broker accept error: {err}");
+                        sleep(Duration::from_millis(50)).await;
+                    }
+                }
             }
             _ = clients.join_next(), if !clients.is_empty() => {
                 if clients.is_empty() { break; }
@@ -348,5 +357,43 @@ async fn session(mut conn: tokio::net::TcpStream, pool: Pool, record: [u8; 34]) 
             stream.write_all(format!("{reply}\n").as_bytes()),
         )
         .await??;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener as StdTcpListener;
+
+    #[test]
+    fn connect_sets_post_handshake_timeouts() {
+        let listener = StdTcpListener::bind((LOCAL, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut record = [0u8; 34];
+        record[..2].copy_from_slice(&port.to_be_bytes());
+        for (i, b) in record[2..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(1);
+        }
+
+        let endpoint_path = env::temp_dir().join(format!(
+            "structured-tools-connect-test-{}.addr",
+            std::process::id()
+        ));
+        fs::write(&endpoint_path, record).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(&record[2..18]).unwrap();
+            let mut client_proof = [0u8; 16];
+            stream.read_exact(&mut client_proof).unwrap();
+            assert_eq!(client_proof, record[18..]);
+        });
+
+        let conn = connect(&endpoint_path).unwrap();
+        let _ = fs::remove_file(&endpoint_path);
+        server.join().unwrap();
+
+        assert_eq!(conn.read_timeout().unwrap(), Some(Duration::from_secs(180)));
+        assert_eq!(conn.write_timeout().unwrap(), Some(Duration::from_secs(30)));
     }
 }
