@@ -73,7 +73,7 @@ Configure `structured-tools` **once** as an MCP server—it automatically discov
 2. **Layered JSON config:** User global config (`STRUCTURED_TOOLS_CONFIG`, `%APPDATA%\structured-tools\config.json` on Windows, or `$XDG_CONFIG_HOME/structured-tools/config.json` / `~/.config/structured-tools/config.json` on Unix), merged with project-local `.structured-tools.json`.
 3. **Repo-local binaries (opt-in only):** `node_modules/.bin`, `.venv/bin` (`.venv\Scripts` on Windows), and `venv/...` are searched **only** when `"allow_project_bins": true` is explicitly set in config.
 4. **System `PATH`** (absolute entries only).
-5. **Common user tool & IDE extension directories:** Neovim Mason, `~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, global npm/pnpm/bun/yarn bins, and VS Code / Cursor / Windsurf / VSCodium extension directories.
+5. **Common user tool & IDE extension directories:** `mise` shims (`MISE_SHIMS_DIR` / `MISE_DATA_DIR`), Neovim Mason, `~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, global npm/pnpm/bun/yarn bins, and VS Code / Cursor / Windsurf / VSCodium extension directories. (`structured-tools`'s own shim directory is always excluded to prevent recursion.)
 6. **Live proxied editor sessions:** Any custom language server launched by an editor through `structured-tools lsp -- <server>` is automatically adopted for its open files and sibling files of the same extension—even with zero config.
 
 #### Built-in catalog & multi-LSP support
@@ -138,6 +138,105 @@ If `--root` is omitted, the broker directory uses the same canonical project roo
 - **Automatic conflict isolation:** Opening a conflicting version of an already-open document, editing a document opened by multiple editors, changing workspace folders, or sending a differing `workspace/didChangeConfiguration` transparently forks the changing editor onto its own private server—replaying configuration and open buffers before forwarding the change. In-flight requests on the previous session receive `ContentModified` (`-32801`). The forked server stays private until disconnect.
 - **Request & callback routing:** Each editor keeps independent request IDs, cancellations, and progress tokens. Dynamic capability registrations are replayed to late joiners; diagnostics and versioned edits are translated back to each editor's document versions. Registration, progress-creation, and `*/refresh` requests are mirrored across peers with one editor answering upstream; `workspace/applyEdit` is routed to the command origin or unambiguous buffer owner (and declined if ambiguous). Interactive callbacks (`window/showMessageRequest`, `window/showDocument`) stay open until answered or the editor shuts down/disconnects; other server callbacks use the first available editor with a 30-second timeout.
 - **Fault isolation & stderr:** An editor's `shutdown`/`exit` detaches only that editor. A crashed upstream closes its attached clients so editors can re-initialize with their live buffers. Server `stderr` is forwarded best-effort to attached editors without blocking LSP frames, and bounded output queues absorb notification bursts before disconnecting a permanently stalled peer.
+
+---
+
+## Transparent PATH Shims (Zero Editor Config)
+
+Instead of editing every editor's settings with `structured-tools lsp -- <server>`, you can let `structured-tools` manage a **PATH shim directory** placed ahead of your tool manager or LSP bin directories. Any editor that resolves language servers from `PATH` (including Zed built-in servers and extensions that check `PATH`, Neovim, Helix, and VS Code) will route LSP sessions through `structured-tools` automatically—while keeping external package-manager updates (`mise upgrade`, `brew upgrade`, `rustup update`, `scoop update`, etc.) working normally.
+
+```text
+Editor (no LSP settings overrides)
+ └─ <structured-tools shim dir>/rust-analyzer
+     └─ structured-tools broker (shared with MCP agents)
+         └─ real rust-analyzer (from mise, rustup, Homebrew, Mason, Scoop, ...)
+```
+
+### How Shims Work
+
+- **Safe pass-through by default:** Non-LSP invocations—interactive terminals (TTY), `--version`, `--help`, diagnostic/check flags (such as `clangd --check=...` or `rust-analyzer --print-config-schema`), non-stdio transport flags (`--socket`, `-listen`, `-remote`), leading `--`, non-LSP subcommands (such as `ruff check -`), or any run with `STRUCTURED_TOOLS_PASSTHROUGH=1`—forward directly to the real executable with its original exit code and streams.
+- **Conservative auto-sync:** `structured-tools shim sync` creates shims only for **installed, dedicated LSP executables** (direct servers like `rust-analyzer`/`gopls`/`clangd`, dedicated `--stdio` servers, and a small curated set of dedicated subcommand servers like `marksman` and `terraform-ls`). Multi-purpose CLIs (`ruff`, `biome`, `taplo`, `dart`, `ty`) and VS Code extension-only binaries are opt-in via `structured-tools shim add <server>`. Generic runtimes (`node`, `python`, `java`, `cargo`, `go`, `mise`) are never shimmed.
+- **No recursion & safe ownership:** `structured-tools` always excludes its shim directory during discovery, strips it from child `PATH`s, guards against wrapper re-entry, tracks managed shims in `.structured-tools-shims.json` (with SHA-256 ownership verification on Windows and symlink-target checks on Unix), and never overwrites or deletes unmanaged files.
+
+### CLI Commands
+
+```sh
+structured-tools shim dir                   # Print the shim directory path
+structured-tools shim sync [--dry-run]      # Create/refresh shims for discovered eligible LSPs
+structured-tools shim sync --prune          # Also remove obsolete synced shims (keeps manual shims)
+structured-tools shim add <SERVER>...       # Explicitly install or promote a manual shim (e.g. ruff, pyright)
+structured-tools shim remove <SERVER>...    # Remove managed shims (or `--all`)
+structured-tools shim status                # Show PATH order, shadowing, mise hints, and shim health
+```
+
+- Server aliases resolve to their canonical launcher executable (for example `structured-tools shim add pyright` manages `pyright-langserver`, never `pyright`).
+- Custom servers not in the built-in catalog must first be declared under `"servers"` in your user `config.json` so both the shim classifier and headless MCP know their LSP command and arguments.
+- After upgrading `structured-tools` itself (especially on Windows, where cross-volume shims are copied), run `structured-tools shim sync` to refresh all managed shims.
+
+### Setup with `mise`
+
+1. **Install your language servers with `mise`** as usual (global or per-project `mise.toml`), then generate shims:
+   ```sh
+   structured-tools shim sync
+   ```
+2. **Prepend the `structured-tools` shim directory ahead of `mise`'s `shims` directory on your User/Login `PATH`** (so GUI editors like Zed inherit it):
+   - **Windows:** Find the path with `structured-tools shim dir` (default `%LOCALAPPDATA%\structured-tools\shims`) and place it **above** `%LOCALAPPDATA%\mise\shims` (or your `MISE_DATA_DIR\shims`) in your Windows User `PATH` environment variable.
+   - **macOS / Linux:** Prepend `"$(structured-tools shim dir)"` (default `~/.local/share/structured-tools/shims`) ahead of `mise/shims` in your login shell profile (`~/.zprofile`, `~/.profile`, or macOS launchd / Linux `environment.d` for GUI editors).
+3. **Pin `mise/shims` in user `config.json`** (`%APPDATA%\structured-tools\config.json` on Windows, `~/.config/structured-tools/config.json` on Unix) so activated shells (which put `mise/installs/...` on `PATH`) and GUI editors (which see `mise/shims`) resolve the **exact same executable** and share one live server:
+   ```json
+   {
+     "extra_paths": ["/absolute/path/to/mise/shims"]
+   }
+   ```
+4. **Optional: auto-sync new LSP installs via a global `mise` hook** in `~/.config/mise/config.toml`:
+   ```toml
+   [hooks]
+   postinstall = "structured-tools shim sync"
+   ```
+   *(Avoid `--prune` inside `postinstall`: `mise` can run `postinstall` before the initiating command finishes updating configuration. Run `structured-tools shim sync --prune` manually when you uninstall a server.)*
+5. **Verify your setup:** Run `structured-tools shim status` to confirm `PATH` order, check for shadowed executables, and inspect every managed shim. Because the broker inherits the first client's environment, restart your editor/MCP clients after `mise upgrade` if you want an already-running language server to switch to the newly upgraded version.
+
+### Setup for Non-`mise` Installs (Homebrew, Cargo/`rustup`, Mason, Scoop, npm/pnpm, uv/pipx, System Packages)
+
+Shims work identically without `mise`—anything installed on `PATH` or in standard tool directories (`~/.cargo/bin`, `~/go/bin`, Mason, Homebrew, Scoop, global `npm`/`pnpm`/`bun`/`yarn`, `uv`/`pipx`, `/usr/local/bin`, etc.) is discovered automatically:
+
+1. **Install your language servers** with your normal package manager(s), for example:
+   - Rust: `rustup component add rust-analyzer` (or Homebrew / Scoop)
+   - Go: `go install golang.org/x/tools/gopls@latest`
+   - TypeScript / Web: `npm install -g typescript-language-server typescript vtsls`
+   - Python: `uv tool install basedpyright` (and optionally `uv tool install ruff`, then `structured-tools shim add ruff`)
+   - C/C++, Lua, Zig, etc.: `brew install llvm lua-language-server zls` / `scoop install ...` / Neovim Mason
+2. **Generate shims** for installed eligible servers:
+   ```sh
+   structured-tools shim sync --dry-run   # Preview what will be shimmed
+   structured-tools shim sync             # Create managed shims
+   ```
+   To also shim a multi-purpose CLI (like `ruff`, `biome`, or `taplo`) or a custom server declared in user `config.json`:
+   ```sh
+   structured-tools shim add ruff biome
+   ```
+3. **Prepend the shim directory to `PATH`** before your package manager's bin directory:
+   - **Windows (PowerShell — persists to User `PATH` for both terminals and GUI editors):**
+     ```powershell
+     $shimDir = structured-tools shim dir
+     $userPath = [Environment]::GetEnvironmentVariable("PATH", "User")
+     [Environment]::SetEnvironmentVariable("PATH", "$shimDir;$userPath", "User")
+     ```
+     Restart your terminal and editor afterward so they pick up the updated `PATH`.
+   - **macOS / Linux (Bash / Zsh):**
+     Add to `~/.zprofile` (macOS login shells) or `~/.profile` / `~/.bashrc` (Linux):
+     ```sh
+     export PATH="$(structured-tools shim dir):$PATH"
+     ```
+     For GUI editors that do not read interactive shell rc files, also add the directory printed by `structured-tools shim dir` to `~/.config/environment.d/structured-tools.conf` (systemd/Linux) or your editor's launch environment.
+4. **Verify:** Run `structured-tools shim status`. If an entry shows `shadowed`, another directory earlier on `PATH` contains that binary—move the `structured-tools` shim directory ahead of it.
+5. **Day-to-day maintenance:** Normal LSP upgrades (`brew upgrade`, `rustup update`, `scoop update`, `npm update -g`) work automatically without re-running `shim sync` as long as the executable name stays the same. Re-run `structured-tools shim sync` after installing a new language server or upgrading `structured-tools`, and run `structured-tools shim sync --prune` after uninstalling servers you no longer use.
+
+### Shim Caveats
+
+- **Symlink-resolving launchers on Unix:** Unix shims are symlinks to `structured-tools`. If an editor canonicalizes a symlink to its target before executing it, `argv[0]` becomes `structured-tools` and shim dispatch cannot identify the tool name—for those editors, use explicit `structured-tools lsp -- <server>` configuration instead.
+- **Argument-order matching:** Editors and headless MCP share a server only when arguments match (prefix-compatible with the catalog command). If an editor passes flags in a different form or order than the headless default, `structured-tools` still proxies the editor cleanly, and you can confirm sharing via the MCP `status` tool.
+- **Temporary bypass:** Set `STRUCTURED_TOOLS_PASSTHROUGH=1` in your environment to bypass shim multiplexing for any command without removing shims.
 
 ---
 
@@ -281,6 +380,8 @@ Every mutation is serialized inside the broker and fully validated before anythi
 | --- | --- |
 | `STRUCTURED_TOOLS_<SERVER>` | Override the executable for any language server (absolute file path, e.g. `STRUCTURED_TOOLS_RUST_ANALYZER`). |
 | `STRUCTURED_TOOLS_CONFIG` | Path to a global JSON config file (overrides the default OS config path). |
+| `STRUCTURED_TOOLS_SHIM_DIR` | Override the PATH shim directory (must be an absolute directory path; defaults to `%LOCALAPPDATA%\structured-tools\shims` on Windows or `$XDG_DATA_HOME/structured-tools/shims` / `~/.local/share/structured-tools/shims` on Unix). |
+| `STRUCTURED_TOOLS_PASSTHROUGH` | When set to a truthy value (not `0`, `false`, or `no`), bypasses shim multiplexing and forwards directly to the real executable. |
 | `STRUCTURED_TOOLS_NO_TOOL_DIRS` | When set, disables scanning common user tool and IDE extension directories. |
 | `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout in seconds before global MCP mode drops an unused project broker connection (default `600`; `0` disables). Dropping the connection shuts down the broker if that agent was its last client. |
 | `STRUCTURED_TOOLS_MAX_PROJECTS` | Maximum concurrently connected project brokers kept open by one global MCP client (default `8`). |
@@ -307,14 +408,15 @@ Run the full check suite locally:
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
-cargo test --release --locked --test multiplex --test features
+cargo test --release --locked --test multiplex --test features --test shims
 ```
 
 All tests are self-contained and require **no installed language servers**—the integration binaries double as scripted language servers:
 
-- **Unit tests (`src/`):** UTF-8/UTF-16/UTF-32 offset math, incremental buffer replay, symbol path resolution, URI encoding, LSP framing, and pre-publish edit validation.
+- **Unit tests (`src/`):** UTF-8/UTF-16/UTF-32 offset math, incremental buffer replay, symbol path resolution, URI encoding, LSP framing, pre-publish edit validation, SHA-256 verification, PATH sanitization, and shim invocation classification.
 - **Broker lifecycle (`tests/multiplex.rs`):** Concurrent multiplexing, reverse reply ordering, external file-change detection during active lookups, project containment and worktree isolation, LSP crash restart, request timeout isolation, mid-request and init-time disconnects, broker crash recovery, lock contention, and last-client shutdown (re-run against the release binary in CI).
 - **MCP & LSP features (`tests/features.rs`):** Editor-first and agent-first sharing, custom editor handoff, live unsaved buffers, `workspace/applyEdit` routing, callback forwarding, conflict splitting, diagnostics (push and pull), hierarchical lookup, and guarded writes.
+- **PATH shims (`tests/shims.rs`):** Shim CLI lifecycle (`dir`, `sync`, `add`, `remove`, `status`, `--prune`, `--dry-run`), ownership conflict protection, cold broker startup through shims, editor-first and MCP-first PID sharing, passthrough transparency and exit-code propagation, recursion guards, and framed post-initialize proxy errors.
 
 CI runs on Windows x64, Linux x64, Linux ARM64, and macOS ARM64 with the latest stable Rust toolchain and [mr-boxington](https://github.com/jdx/mr-boxington).
 
