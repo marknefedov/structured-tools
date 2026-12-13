@@ -91,12 +91,22 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - name: Publish archives and checksums
+      - name: Attest archives and sign the Packslip manifest
+        uses: jdx/packslip@512beebdbf8d4ecd2e60b4b4376909abcb49c609 # v1.12.0
+        with:
+          artifacts: dist/*.tar.gz dist/*.zip
+          bin: structured-tools
+          attest: true
+          out: dist
+          upload: false
+      - name: Publish archives, checksums and signed manifest
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
