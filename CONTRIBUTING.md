@@ -27,22 +27,14 @@ macOS ARM64 with stable Rust and [mr-boxington](https://github.com/jdx/mr-boxing
 
 ## Publish a release
 
-1. Set `package.version` in [Cargo.toml](Cargo.toml) following
-   [Semantic Versioning](https://semver.org/).
-2. Run `cargo check` to update [Cargo.lock](Cargo.lock). Commit both files
-   and merge into `master`.
-3. Fetch `origin/master` and verify the release commit. Tag it as
-   `vMAJOR.MINOR.PATCH` and push that tag. The example assumes the tip of
-   `origin/master` is the release commit for version 0.1.2.
+Increase `package.version` in [Cargo.toml](Cargo.toml) to the next stable
+[SemVer](https://semver.org/) version. Run `cargo check` to update
+[Cargo.lock](Cargo.lock) and merge both files into `master`. Pushes that
+leave the version unchanged run CI without publishing.
 
-   ```sh
-   git fetch origin master
-   git log -1 origin/master
-   git tag v0.1.2 origin/master
-   git push origin v0.1.2
-   ```
+GitHub Actions checks `structured-tools --version` on all four platforms.
+Once all checks pass, it tags the tested commit as `vMAJOR.MINOR.PATCH`
+and publishes the attested archives, signed Packslip manifest and
+`SHA256SUMS` to GitHub Releases.
 
-GitHub Actions checks the tag against `structured-tools --version` on each
-platform. After all checks pass it attests the four archives, signs the
-Packslip manifest and publishes the archives, manifest and `SHA256SUMS`
-to GitHub Releases.
+If publishing fails, rerun the failed jobs on the original version bump.
