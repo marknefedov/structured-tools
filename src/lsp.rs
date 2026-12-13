@@ -318,7 +318,7 @@ pub fn uri_path(root: &Path, uri: &str) -> Result<PathBuf> {
 }
 
 /// Canonical project root for a starting directory (or file's parent).
-/// Shared between global MCP routing and `structured-tools lsp` so both hit the same broker.
+/// Shared between MCP routing and `structured-tools lsp` so both hit the same broker.
 pub fn discover_project_root(
     start: &Path,
     client_roots: &[PathBuf],

@@ -92,7 +92,6 @@ fn connect(path: &Path) -> Result<TcpStream> {
 fn start(root: &Path, path: &Path) -> Result<TcpStream> {
     let mut cmd = Command::new(env::current_exe()?);
     cmd.arg("--broker")
-        .arg("--root")
         .arg(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

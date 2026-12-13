@@ -73,64 +73,32 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let mut root: Option<PathBuf> = None;
-    let mut serve = false;
-    let mut lsp_mode = false;
-    let mut command = vec![];
-    while let Some(arg) = args.next() {
-        if arg == "--root" {
-            root = Some(args.next().ok_or("--root needs a directory")?.into());
-        } else if arg == "lsp" {
-            lsp_mode = true;
-        } else if lsp_mode && arg == "--" {
-            command.extend(args);
-            break;
-        } else if arg == "--broker" {
-            serve = true;
-        } else if arg == "--version" || arg == "-V" {
-            println!("structured-tools {VERSION}");
-            return Ok(());
-        } else if arg == "--help" || arg == "-h" {
-            println!(
-                "structured-tools [--root DIRECTORY]\nRun the MCP server over stdio. Without --root, routes lazily across multiple projects.\nWith --root, pins and sandboxes the session to a single project directory.\n\nstructured-tools lsp [--root DIRECTORY] -- SERVER [ARGS...]\nShare a language server over standard LSP stdio.\n\nstructured-tools --version, -V\nPrint the version and exit."
-            );
-            return Ok(());
-        } else {
-            return Err(format!("unknown argument {arg:?}").into());
+    let Some(mut arg) = args.next() else {
+        return run_mcp();
+    };
+    if arg == "lsp" {
+        arg = args.next().ok_or("expected lsp -- SERVER [ARGS...]")?;
+        if arg == "--" {
+            let command: Vec<_> = args.collect();
+            ensure!(!command.is_empty(), "expected lsp -- SERVER [ARGS...]");
+            return mux::proxy(command);
         }
-    }
-    if lsp_mode {
-        ensure!(!command.is_empty(), "expected lsp -- SERVER [ARGS...]");
-        if !serve {
-            return mux::proxy(root, command);
-        }
-    }
-    if serve {
-        let root = root
-            .ok_or("--broker requires --root")?
-            .canonicalize()
-            .map_err(|e| Error::from(e).context("resolving project root"))?;
+    } else if arg == "--broker" {
+        let root = PathBuf::from(args.next().ok_or("missing broker directory")?).canonicalize()?;
         ensure!(root.is_dir(), "project root must be a directory");
+        ensure!(args.next().is_none(), "unexpected broker argument");
         return broker::serve(root);
     }
-
-    let mode = match root {
-        Some(path) => {
-            let canon = path
-                .canonicalize()
-                .map_err(|e| Error::from(e).context("resolving project root"))?;
-            ensure!(canon.is_dir(), "project root must be a directory");
-            ProjectMode::Pinned(canon)
-        }
-        None => ProjectMode::Global,
-    };
-    run_mcp(mode)
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum ProjectMode {
-    Pinned(PathBuf),
-    Global,
+    if arg == "--version" || arg == "-V" {
+        println!("structured-tools {VERSION}");
+        return Ok(());
+    } else if arg != "--help" && arg != "-h" {
+        return Err(format!("unknown argument {arg:?}").into());
+    }
+    println!(
+        "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools --version, -V\nPrint the version and exit."
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,12 +115,10 @@ struct ProjectEntry {
 }
 
 struct McpSession {
-    mode: ProjectMode,
     cwd: PathBuf,
     home: Option<PathBuf>,
     clients: BTreeMap<PathBuf, ProjectEntry>,
     client_roots: Vec<PathBuf>,
-    client_supports_roots: bool,
     roots_state: RootsState,
     pending_roots_id: Option<Value>,
     next_server_req: u64,
@@ -161,7 +127,7 @@ struct McpSession {
 }
 
 impl McpSession {
-    fn open(mode: ProjectMode) -> Result<Self> {
+    fn open() -> Result<Self> {
         let cwd = env::current_dir()?.canonicalize()?;
         let idle_secs = env::var("STRUCTURED_TOOLS_IDLE_SECS")
             .ok()
@@ -172,24 +138,11 @@ impl McpSession {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(8)
             .max(1);
-        let mut clients = BTreeMap::new();
-        if let ProjectMode::Pinned(ref root) = mode {
-            // Preserve eager broker connection in pinned mode.
-            clients.insert(
-                root.clone(),
-                ProjectEntry {
-                    client: broker::Client::open(root.clone())?,
-                    last_used: Instant::now(),
-                },
-            );
-        }
         Ok(Self {
-            mode,
             cwd,
             home: registry::user_home(),
-            clients,
+            clients: BTreeMap::new(),
             client_roots: vec![],
-            client_supports_roots: false,
             roots_state: RootsState::Unsupported,
             pending_roots_id: None,
             next_server_req: 0,
@@ -202,9 +155,6 @@ impl McpSession {
         let Some(ttl) = self.idle_ttl else {
             return;
         };
-        if matches!(self.mode, ProjectMode::Pinned(_)) {
-            return;
-        }
         let now = Instant::now();
         self.clients
             .retain(|_, entry| now.duration_since(entry.last_used) < ttl);
@@ -258,8 +208,7 @@ impl McpSession {
     }
 
     fn needs_client_roots(&self, msg: &Value) -> bool {
-        if self.mode != ProjectMode::Global
-            || self.roots_state != RootsState::Pending
+        if self.roots_state != RootsState::Pending
             || self.pending_roots_id.is_none()
             || msg["method"] != "tools/call"
         {
@@ -320,9 +269,7 @@ impl McpSession {
         if invalidate {
             self.client_roots.clear();
         }
-        if !self.client_supports_roots || self.mode != ProjectMode::Global {
-            self.roots_state = RootsState::Unsupported;
-            self.pending_roots_id = None;
+        if self.roots_state == RootsState::Unsupported {
             return Ok(());
         }
         self.roots_state = RootsState::Pending;
@@ -394,58 +341,18 @@ impl McpSession {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .ok_or("path must be a nonempty string")?;
-                Some(s.to_owned())
+                Some(s)
             }
             None => None,
         };
 
-        if let ProjectMode::Pinned(pinned) = self.mode.clone() {
-            if let Some(ref r) = explicit_root {
-                ensure!(
-                    r == &pinned,
-                    "server is pinned to --root {}, cannot access {}",
-                    simplified(&pinned).display(),
-                    simplified(r).display()
-                );
-            }
-            if let Some(ref raw_path) = raw_path {
-                let p = normalize_path(raw_path)?;
-                if p.is_absolute() {
-                    let canon = p.canonicalize().map_err(|e| {
-                        Error::from(e).context(format!("resolving {}", simplified(&p).display()))
-                    })?;
-                    ensure!(
-                        canon.starts_with(&pinned),
-                        "path {} is outside pinned root {}",
-                        simplified(&canon).display(),
-                        simplified(&pinned).display()
-                    );
-                    let rel = canon
-                        .strip_prefix(&pinned)
-                        .map_err(|_| "failed to relativize path")?;
-                    forwarded_args.insert("path".into(), json!(rel_to_string(rel)?));
-                } else if !is_truly_relative(&p) {
-                    return Err(format!(
-                        "invalid path {raw_path:?}; pass an absolute or project-relative path"
-                    )
-                    .into());
-                }
-            }
-            if name == "status" {
-                forwarded_args.remove("path");
-            }
-            let call = json!({"name": name, "arguments": forwarded_args});
-            return self.call_broker(&pinned, &call);
-        }
-
-        // Global mode
         if name == "status" && explicit_root.is_none() && raw_path.is_none() {
             return Ok((self.global_status(), false));
         }
 
-        let (target_root, rewritten_path) = match raw_path.as_deref() {
-            Some(raw) => self.resolve_global_path(raw, explicit_root)?,
-            None => (self.resolve_global_dir(explicit_root)?, None),
+        let (target_root, rewritten_path) = match raw_path {
+            Some(raw) => self.resolve_project_path(raw, explicit_root)?,
+            None => (self.resolve_project_dir(explicit_root)?, None),
         };
         if name == "status" {
             forwarded_args.remove("path");
@@ -456,7 +363,7 @@ impl McpSession {
         self.call_broker(&target_root, &call)
     }
 
-    fn resolve_global_dir(&self, explicit_root: Option<PathBuf>) -> Result<PathBuf> {
+    fn resolve_project_dir(&self, explicit_root: Option<PathBuf>) -> Result<PathBuf> {
         if let Some(r) = explicit_root {
             return Ok(r);
         }
@@ -512,7 +419,7 @@ impl McpSession {
         Ok((broker_root, prefixed))
     }
 
-    fn resolve_global_path(
+    fn resolve_project_path(
         &self,
         raw_path: &str,
         explicit_root: Option<PathBuf>,
@@ -695,8 +602,8 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<
     }
 }
 
-fn run_mcp(mode: ProjectMode) -> Result<()> {
-    let mut session = McpSession::open(mode)?;
+fn run_mcp() -> Result<()> {
+    let mut session = McpSession::open()?;
     let (tx, rx) = mpsc::sync_channel::<io::Result<LineFrame>>(64);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
@@ -827,15 +734,13 @@ fn handle(session: &mut McpSession, msg: Value, out: &mut impl Write) -> Result<
     let params = &msg["params"];
     let result = match method {
         "initialize" => {
-            session.client_supports_roots = params["capabilities"]["roots"].is_object();
             session.client_roots.clear();
             session.pending_roots_id = None;
-            session.roots_state =
-                if session.client_supports_roots && session.mode == ProjectMode::Global {
-                    RootsState::Pending
-                } else {
-                    RootsState::Unsupported
-                };
+            session.roots_state = if params["capabilities"]["roots"].is_object() {
+                RootsState::Pending
+            } else {
+                RootsState::Unsupported
+            };
             let version = params["protocolVersion"]
                 .as_str()
                 .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26" | "2025-06-18"))
@@ -898,14 +803,12 @@ mod tests {
         }
     }
 
-    fn global_session(cwd: PathBuf) -> McpSession {
+    fn test_session(cwd: PathBuf) -> McpSession {
         McpSession {
-            mode: ProjectMode::Global,
             cwd,
             home: None,
             clients: BTreeMap::new(),
             client_roots: vec![],
-            client_supports_roots: false,
             roots_state: RootsState::Unsupported,
             pending_roots_id: None,
             next_server_req: 0,
@@ -950,16 +853,16 @@ mod tests {
         fs::write(cwd.join("lib.rs"), "fn main() {}").unwrap();
         let cwd = cwd.canonicalize().unwrap();
 
-        let mut session = global_session(cwd.clone());
+        let mut session = test_session(cwd.clone());
         let sent = init_session(&mut session, false);
         assert!(sent.is_empty());
         assert_eq!(session.roots_state, RootsState::Unsupported);
         assert!(session.pending_roots_id.is_none());
 
-        let (root, rel) = session.resolve_global_path("lib.rs", None).unwrap();
+        let (root, rel) = session.resolve_project_path("lib.rs", None).unwrap();
         assert_eq!(root, cwd);
         assert_eq!(rel.as_deref(), Some("lib.rs"));
-        assert_eq!(session.resolve_global_dir(None).unwrap(), cwd);
+        assert_eq!(session.resolve_project_dir(None).unwrap(), cwd);
     }
 
     #[test]
@@ -974,7 +877,7 @@ mod tests {
         let cwd = cwd.canonicalize().unwrap();
         let repo = repo.canonicalize().unwrap();
 
-        let mut session = global_session(cwd);
+        let mut session = test_session(cwd);
         let sent = init_session(&mut session, true);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["method"], "roots/list");
@@ -991,28 +894,28 @@ mod tests {
 
         // Simulate expired wait: roots_state remains Pending, so relative fallback to cwd is refused.
         let path_err = session
-            .resolve_global_path("lib.rs", None)
+            .resolve_project_path("lib.rs", None)
             .unwrap_err()
             .to_string();
         assert!(path_err.contains("root"), "{path_err}");
         assert!(path_err.contains("path"), "{path_err}");
-        let dir_err = session.resolve_global_dir(None).unwrap_err().to_string();
+        let dir_err = session.resolve_project_dir(None).unwrap_err().to_string();
         assert!(dir_err.contains("root"), "{dir_err}");
 
         // Explicit `root` and absolute `path` bypass pending state immediately.
         let (abs_root, abs_rel) = session
-            .resolve_global_path(repo.join("lib.rs").to_str().unwrap(), None)
+            .resolve_project_path(repo.join("lib.rs").to_str().unwrap(), None)
             .unwrap();
         assert_eq!(abs_root, repo);
         assert_eq!(abs_rel.as_deref(), Some("lib.rs"));
 
         let (exp_root, exp_rel) = session
-            .resolve_global_path("lib.rs", Some(repo.clone()))
+            .resolve_project_path("lib.rs", Some(repo.clone()))
             .unwrap();
         assert_eq!(exp_root, repo);
         assert_eq!(exp_rel, None);
         assert_eq!(
-            session.resolve_global_dir(Some(repo.clone())).unwrap(),
+            session.resolve_project_dir(Some(repo.clone())).unwrap(),
             repo
         );
     }
@@ -1033,7 +936,7 @@ mod tests {
             json!({"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"}}),
             json!({"jsonrpc":"2.0","result":{"unexpected":true}}),
         ] {
-            let mut session = global_session(cwd.clone());
+            let mut session = test_session(cwd.clone());
             let sent = init_session(&mut session, true);
             let mut reply = bad_reply;
             reply["id"] = sent[0]["id"].clone();
@@ -1047,21 +950,21 @@ mod tests {
 
             // Relative paths refuse cwd fallback.
             let err = session
-                .resolve_global_path("lib.rs", None)
+                .resolve_project_path("lib.rs", None)
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("root"), "{err}");
             assert!(err.contains("path"), "{err}");
-            assert!(session.resolve_global_dir(None).is_err());
+            assert!(session.resolve_project_dir(None).is_err());
 
             // Explicit `root` and absolute `path` still succeed.
             let (abs_root, abs_rel) = session
-                .resolve_global_path(repo.join("lib.rs").to_str().unwrap(), None)
+                .resolve_project_path(repo.join("lib.rs").to_str().unwrap(), None)
                 .unwrap();
             assert_eq!(abs_root, repo);
             assert_eq!(abs_rel.as_deref(), Some("lib.rs"));
             assert_eq!(
-                session.resolve_global_dir(Some(repo.clone())).unwrap(),
+                session.resolve_project_dir(Some(repo.clone())).unwrap(),
                 repo
             );
         }
@@ -1079,12 +982,12 @@ mod tests {
         let cwd = cwd.canonicalize().unwrap();
         let repo = repo.canonicalize().unwrap();
 
-        let mut session = global_session(cwd.clone());
+        let mut session = test_session(cwd.clone());
         let sent = init_session(&mut session, true);
         let req_id = sent[0]["id"].clone();
 
         // Initially refused while pending.
-        assert!(session.resolve_global_path("lib.rs", None).is_err());
+        assert!(session.resolve_project_path("lib.rs", None).is_err());
 
         // Delayed valid roots/list response arrives later.
         session.handle_response(&json!({
@@ -1095,10 +998,10 @@ mod tests {
         assert_eq!(session.roots_state, RootsState::Resolved);
         assert!(session.pending_roots_id.is_none());
 
-        let (resolved_root, rel) = session.resolve_global_path("lib.rs", None).unwrap();
+        let (resolved_root, rel) = session.resolve_project_path("lib.rs", None).unwrap();
         assert_eq!(resolved_root, repo);
         assert_eq!(rel.as_deref(), Some("lib.rs"));
-        assert_eq!(session.resolve_global_dir(None).unwrap(), repo);
+        assert_eq!(session.resolve_project_dir(None).unwrap(), repo);
 
         // notifications/roots/list_changed clears roots and returns to Pending until new reply arrives.
         let mut out = Vec::new();
@@ -1110,7 +1013,7 @@ mod tests {
         .unwrap();
         assert_eq!(session.roots_state, RootsState::Pending);
         assert!(session.client_roots.is_empty());
-        assert!(session.resolve_global_path("lib.rs", None).is_err());
+        assert!(session.resolve_project_path("lib.rs", None).is_err());
 
         // Explicitly empty roots/list reply resolves and allows cwd fallback.
         let next_req: Value =
@@ -1121,7 +1024,7 @@ mod tests {
             "result": {"roots": []}
         }));
         assert_eq!(session.roots_state, RootsState::Resolved);
-        let (fallback_root, fallback_rel) = session.resolve_global_path("lib.rs", None).unwrap();
+        let (fallback_root, fallback_rel) = session.resolve_project_path("lib.rs", None).unwrap();
         assert_eq!(fallback_root, cwd);
         assert_eq!(fallback_rel.as_deref(), Some("lib.rs"));
     }

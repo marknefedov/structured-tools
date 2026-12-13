@@ -99,8 +99,7 @@ impl Agent {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
         let state_root = root.parent().unwrap();
         common::scrub_command(&mut cmd, state_root, &state_root.join("home"));
-        cmd.args(["--root"])
-            .arg(root)
+        cmd.current_dir(root)
             .env(
                 "STRUCTURED_TOOLS_RUST_ANALYZER",
                 env::current_exe().unwrap(),
@@ -174,7 +173,7 @@ impl Agent {
     }
 
     fn status(&mut self) -> Value {
-        self.call("status", json!({}));
+        self.call("status", json!({"path":"."}));
         self.result()
     }
 }
@@ -283,7 +282,7 @@ fn sharing(project: &Path, _: &Path) {
     drop(c);
     assert_eq!(status, b.status());
 
-    b.call("symbols", json!({"path":"../outside.rs"}));
+    b.call("symbols", json!({"root":".","path":"../outside.rs"}));
     b.expect_error("outside project root");
     for path in ["sub/mod.rs", "./sub/mod.rs", "sub/../sub/mod.rs"] {
         b.call("symbols", json!({"path":path}));
@@ -299,8 +298,9 @@ fn sharing(project: &Path, _: &Path) {
     assert_eq!(b.result()["languageId"], "rust");
     let restarted = b.status();
     assert!(restarted["servers"]["rust-analyzer"].is_number());
-    // A client which has only initialized must also keep the LSP alive.
+    // A client that only requested project status also keeps the LSP alive.
     let mut last = Agent::new(project);
+    assert_eq!(last.status(), restarted);
     drop(b);
     assert_eq!(last.status(), restarted);
     drop(last);
@@ -357,7 +357,11 @@ fn endpoint(state: &Path) -> std::path::PathBuf {
 
 fn recovery(project: &Path, state: &Path) {
     // Keep the client alive across a real broker crash.
-    let mut broker = Agent::command(project).arg("--broker").spawn().unwrap();
+    let mut broker = Agent::command(project)
+        .arg("--broker")
+        .arg(project)
+        .spawn()
+        .unwrap();
     let address = endpoint(state);
     let mut client = Agent::new(project);
     assert_eq!(client.status()["broker_pid"], broker.id());
@@ -378,7 +382,8 @@ fn recovery(project: &Path, state: &Path) {
 }
 
 fn contention(project: &Path, state: &Path) {
-    let client = Agent::new(project);
+    let mut client = Agent::new(project);
+    client.status();
     let address = endpoint(state);
     drop(client);
     wait_empty(state);
@@ -391,6 +396,7 @@ fn contention(project: &Path, state: &Path) {
     assert!(
         Agent::command(project)
             .arg("--broker")
+            .arg(project)
             .status()
             .unwrap()
             .success()
@@ -405,7 +411,8 @@ fn contention(project: &Path, state: &Path) {
     let mut record = [0; 34];
     record[..2].copy_from_slice(&listener.local_addr().unwrap().port().to_be_bytes());
     fs::write(&address, record).unwrap();
-    let client = Agent::spawn(&mut Agent::command(project));
+    let mut client = Agent::new(project);
+    client.call("status", json!({"path":"."}));
     for _ in 0..2 {
         wait_for(|| listener.accept().is_ok());
     }
@@ -417,7 +424,7 @@ fn contention(project: &Path, state: &Path) {
     fs::remove_file(address).unwrap();
     drop(lock);
     drop(probe);
-    assert_eq!(client.initialize().status()["servers"], json!({}));
+    assert_eq!(client.result()["servers"], json!({}));
 }
 
 fn initializing(project: &Path, state: &Path) {

@@ -46,7 +46,7 @@ fn read_exact_or_eof(input: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> 
     Ok(true)
 }
 
-pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
+pub fn proxy(mut command: Vec<OsString>) -> Result<()> {
     let program = Path::new(&command[0]);
     command[0] = if program.components().count() > 1 {
         resolve_command_path(&std::env::current_dir()?, program)?
@@ -59,19 +59,10 @@ pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
     ensure!(init["method"] == "initialize", "expected initialize");
     let params = &init["params"];
     let folder = |uri: &Value| uri.as_str().and_then(file_path).filter(|p| p.is_dir());
-    let root = match root {
-        Some(dir) => {
-            let canon = dir.canonicalize()?;
-            ensure!(canon.is_dir(), "invalid workspace directory");
-            canon
-        }
-        None => {
-            let start = folder(&params["workspaceFolders"][0]["uri"])
-                .or_else(|| folder(&params["rootUri"]))
-                .unwrap_or(std::env::current_dir()?);
-            discover_project_root(&start, &[], user_home().as_deref())?
-        }
-    };
+    let start = folder(&params["workspaceFolders"][0]["uri"])
+        .or_else(|| folder(&params["rootUri"]))
+        .unwrap_or(std::env::current_dir()?);
+    let root = discover_project_root(&start, &[], user_home().as_deref())?;
     let mut conn = broker::socket(&root, &command)?;
     conn.set_read_timeout(None)?;
     conn.set_write_timeout(None)?;

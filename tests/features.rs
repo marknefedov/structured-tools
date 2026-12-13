@@ -384,15 +384,14 @@ impl Client {
         Self(child, rx)
     }
 
-    fn mcp_pinned(root: &Path, user_config: Option<&Path>, with_default_rust: bool) -> Self {
+    fn mcp(root: &Path, user_config: Option<&Path>, with_default_rust: bool) -> Self {
         let state_root = root.parent().unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
         scrub_command(&mut cmd, state_root, &state_root.join("home"));
         cmd.env("STRUCTURED_TOOLS_TIMEOUT_SECS", "2")
             .env("SCRIPT_SERVER", "1")
             .env("SCRIPT_MCP", "1")
-            .arg("--root")
-            .arg(root);
+            .current_dir(root);
         if with_default_rust {
             cmd.env(
                 "STRUCTURED_TOOLS_RUST_ANALYZER",
@@ -405,20 +404,7 @@ impl Client {
         Self::spawn_cmd(cmd, true)
     }
 
-    fn mcp_global(state_root: &Path, cwd: &Path, user_config: Option<&Path>) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
-        scrub_command(&mut cmd, state_root, &state_root.join("home"));
-        cmd.current_dir(cwd)
-            .env("STRUCTURED_TOOLS_TIMEOUT_SECS", "2")
-            .env("SCRIPT_SERVER", "1")
-            .env("SCRIPT_MCP", "1");
-        if let Some(cfg) = user_config {
-            cmd.env("STRUCTURED_TOOLS_CONFIG", cfg);
-        }
-        Self::spawn_cmd(cmd, true)
-    }
-
-    fn editor(root: &Path, extra_server_args: &[&str], proxy_root_override: Option<&Path>) -> Self {
+    fn editor(root: &Path, extra_server_args: &[&str]) -> Self {
         let state_root = root.parent().unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
         scrub_command(&mut cmd, state_root, &state_root.join("home"));
@@ -431,11 +417,7 @@ impl Client {
                 env::current_exe().unwrap(),
             );
         }
-        cmd.arg("lsp");
-        if let Some(r) = proxy_root_override {
-            cmd.arg("--root").arg(r);
-        }
-        cmd.arg("--")
+        cmd.args(["lsp", "--"])
             .arg(env::current_exe().unwrap())
             .args(extra_server_args);
         Self::spawn_cmd(cmd, false)
@@ -523,7 +505,7 @@ fn editors(root: &Path) {
     let uri = file_uri(&root.join("lib.rs"));
     let folders = json!([{"name":"first","uri":format!("{}/", file_uri(root))},{"name":"second","uri":format!("{}/", file_uri(root.parent().unwrap()))}]);
     let init = |version: u32| {
-        let mut c = Client::editor(root, &[], None);
+        let mut c = Client::editor(root, &[]);
         let pid = c.request(
             "initialize",
             json!({"processId":version,"capabilities":{},"workspaceFolders":folders}),
@@ -608,14 +590,14 @@ fn mixed(root: &Path, agent_first: bool, custom: bool) {
         "initializationOptions": if custom { json!({"config":"test"}) } else { Value::Null }
     });
     let editor = || {
-        let mut c = Client::editor(root, &[], None);
+        let mut c = Client::editor(root, &[]);
         let pid = c.request("initialize", init.clone())["pid"].clone();
         c.send(json!({"method":"initialized","params":{}}));
         c.send(json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"rust","version":7,"text":"fn f() {}"}}}));
         assert_eq!(c.status()["pid"], pid);
         (c, pid)
     };
-    let mut m = agent_first.then(|| Client::mcp_pinned(root, None, true));
+    let mut m = agent_first.then(|| Client::mcp(root, None, true));
     let name = json!({"name":"Outer/f"});
     let first = m.as_mut().map(|m| {
         assert_eq!(
@@ -628,7 +610,7 @@ fn mixed(root: &Path, agent_first: bool, custom: bool) {
     if let Some(first) = first {
         assert_eq!(first != pid, custom);
     }
-    let mut m = m.unwrap_or_else(|| Client::mcp_pinned(root, None, true));
+    let mut m = m.unwrap_or_else(|| Client::mcp(root, None, true));
     assert_eq!(
         m.tool("read_symbol", name.clone(), false)["source"],
         "fn f() {}"
@@ -706,7 +688,7 @@ fn mixed(root: &Path, agent_first: bool, custom: bool) {
 
 fn tools(root: &Path) {
     let file = root.join("lib.rs");
-    let mut m = Client::mcp_pinned(root, None, true);
+    let mut m = Client::mcp(root, None, true);
     let named = json!({"name":"Outer/f"});
     assert_eq!(
         m.tool("read_symbol", named.clone(), false)["source"],
@@ -782,6 +764,7 @@ fn polyglot_and_multi_lsp() {
     let backend = root.join("backend");
     let frontend = root.join("frontend");
     let db = root.join("db");
+    fs::create_dir_all(root.join(".git")).unwrap();
     fs::create_dir_all(&backend).unwrap();
     fs::create_dir_all(&frontend).unwrap();
     fs::create_dir_all(&db).unwrap();
@@ -849,7 +832,7 @@ fn polyglot_and_multi_lsp() {
     )
     .unwrap();
 
-    let mut m = Client::mcp_pinned(&root, Some(&user_cfg), false);
+    let mut m = Client::mcp(&root, Some(&user_cfg), false);
 
     // 1. Polyglot sub-project roots in one broker.
     let rs_hover = call_tool(
@@ -976,7 +959,7 @@ fn polyglot_and_multi_lsp() {
         false,
     );
     assert_eq!(restarted["server"], "py-linter");
-    let status = call_tool(&mut m, "status", json!({}), false);
+    let status = call_tool(&mut m, "status", json!({"path":"."}), false);
     assert!(status["servers"]["py-primary"].is_number());
     assert_eq!(status["servers"]["py-linter"], restarted["pid"]);
     assert!(status.get("warnings").is_none());
@@ -1013,10 +996,10 @@ fn global_multi_project() {
     )
     .unwrap();
 
-    // Start ONE global MCP server from an empty neutral cwd (with no --root).
+    // The client workspace roots take precedence over this empty working directory.
     let neutral = tmp.0.join("neutral");
     fs::create_dir_all(&neutral).unwrap();
-    let mut m = Client::mcp_global(&tmp.0, &neutral, Some(&user_cfg));
+    let mut m = Client::mcp(&neutral, Some(&user_cfg), false);
     m.mcp_init(true);
 
     // Server immediately requests roots/list after notifications/initialized.
@@ -1157,11 +1140,9 @@ fn discovery_ignores_editor_extensions() {
             .current_dir(&root);
         cmd
     };
-    let mut cmd = command();
-    cmd.arg("--root").arg(&root);
-    let mut client = Client::spawn_cmd(cmd, true);
+    let mut client = Client::spawn_cmd(command(), true);
     client.mcp_init(false);
-    let status = call_tool(&mut client, "status", json!({}), false);
+    let status = call_tool(&mut client, "status", json!({"path":"."}), false);
     let available = status["available"].as_array().unwrap();
     assert_eq!(available.len(), 1, "{available:?}");
     assert_eq!(available[0]["name"], "rust-analyzer");
@@ -1181,14 +1162,14 @@ fn sandbox_and_trust() {
     fs::write(repo.join("a.beta"), "fn f() {}").unwrap();
     fs::write(evil_sibling.join("b.beta"), "fn f() {}").unwrap();
 
-    // 1. Untrusted project config attempting allow_project_bins, command override, or init_options must fail.
+    // Untrusted project config attempting allow_project_bins, command override, or init_options must fail.
     for bad_cfg in [
         json!({"allow_project_bins": true}),
         json!({"servers": {"evil": {"command": ["sh", "-c", "echo pwned"], "extensions": ["beta"]}}}),
         json!({"servers": {"rust-analyzer": {"initialization_options": {"x": 1}}}}),
     ] {
         fs::write(repo.join(".structured-tools.json"), bad_cfg.to_string()).unwrap();
-        let mut bad_m = Client::mcp_global(&tmp.0, &repo, None);
+        let mut bad_m = Client::mcp(&repo, None, false);
         bad_m.mcp_init(false);
         let err = call_tool(
             &mut bad_m,
@@ -1203,7 +1184,7 @@ fn sandbox_and_trust() {
     }
     fs::remove_file(repo.join(".structured-tools.json")).unwrap();
 
-    // 2. Pinned --root sandbox rejects sibling prefix collision and external root arg, allows inner absolute path.
+    // A per-call root rejects sibling prefix collisions without restricting later calls.
     let user_cfg = tmp.0.join("user.json");
     fs::write(
         &user_cfg,
@@ -1211,25 +1192,25 @@ fn sandbox_and_trust() {
             .to_string(),
     )
     .unwrap();
-    let mut m = Client::mcp_pinned(&repo, Some(&user_cfg), false);
+    let mut m = Client::mcp(&repo, Some(&user_cfg), false);
     m.mcp_init(false);
     call_tool(
         &mut m,
         "hover",
-        json!({"path": repo.join("a.beta"), "line": 0, "character": 3}),
+        json!({"root": repo, "path": repo.join("a.beta"), "line": 0, "character": 3}),
         false,
     );
     call_tool(
         &mut m,
         "hover",
-        json!({"path": evil_sibling.join("b.beta"), "line": 0, "character": 3}),
+        json!({"root": repo, "path": evil_sibling.join("b.beta"), "line": 0, "character": 3}),
         true,
     );
     call_tool(
         &mut m,
         "hover",
         json!({"root": evil_sibling, "path": "b.beta", "line": 0, "character": 3}),
-        true,
+        false,
     );
 }
 
@@ -1242,7 +1223,7 @@ fn editor_adoption() {
     fs::write(&a_file, "fn a() {}").unwrap();
     fs::write(&b_file, "fn b() {}").unwrap();
 
-    let mut m = Client::mcp_pinned(&root, None, false);
+    let mut m = Client::mcp(&root, None, false);
     call_tool(
         &mut m,
         "read_symbol",
@@ -1250,7 +1231,10 @@ fn editor_adoption() {
         true,
     );
 
-    let mut ide = Client::editor(&root, &["--tag", "custom-ide"], None);
+    // The editor workspace must win over the proxy working directory.
+    let editor_cwd = tmp.0.join("editor");
+    fs::create_dir(&editor_cwd).unwrap();
+    let mut ide = Client::editor(&editor_cwd, &["--tag", "custom-ide"]);
     let root_uri = file_uri(&root);
     let init = ide.request(
         "initialize",
@@ -1327,8 +1311,7 @@ fn executable_mismatch_warnings() {
                 .env("SCRIPT_SERVER", "1")
                 .env("SCRIPT_MCP", "1")
                 .env("STRUCTURED_TOOLS_RUST_ANALYZER", &install_exe)
-                .arg("--root")
-                .arg(root);
+                .current_dir(root);
             Client::spawn_cmd(cmd, true)
         };
         let spawn_editor = |root: &Path| {
@@ -1383,7 +1366,7 @@ fn executable_mismatch_warnings() {
             }));
             ide.status();
             let mut m = spawn_mcp(&root);
-            let before = call_tool(&mut m, "status", json!({}), false);
+            let before = call_tool(&mut m, "status", json!({"path":"."}), false);
             assert!(before.get("warnings").is_none(), "{before}");
             assert_eq!(
                 call_tool(
@@ -1410,7 +1393,7 @@ fn executable_mismatch_warnings() {
         ide.status();
 
         let mut m = mcp.unwrap();
-        let status = call_tool(&mut m, "status", json!({}), false);
+        let status = call_tool(&mut m, "status", json!({"path":"."}), false);
         let sessions = status["sessions"].as_array().unwrap();
         assert_eq!(sessions.len(), 2, "{status}");
         assert!(
@@ -1542,7 +1525,7 @@ fn proxy_transparency() {
     assert_eq!(st["doc"]["version"], 2);
 
     // MCP must refuse reading the out-of-sync buffer a.rs, while b.rs still works cleanly.
-    let mut m = Client::mcp_pinned(&root, None, false);
+    let mut m = Client::mcp(&root, None, false);
     let err = call_tool(
         &mut m,
         "read_symbol",
@@ -1600,13 +1583,13 @@ fn mux_safety_and_lifecycle() {
                 "uri": file_uri(&shared), "languageId": "rust", "version": ver, "text": "fn f() {}"
             }}}));
         };
-        let mut a = Client::editor(&root, &[], None);
+        let mut a = Client::editor(&root, &[]);
         let pid_a = a.request("initialize", init.clone())["pid"].clone();
         a.send(json!({"method": "initialized", "params": {}}));
         open_shared(&mut a, 1);
         assert_eq!(a.status()["pid"], pid_a);
 
-        let mut b = Client::editor(&root, &[], None);
+        let mut b = Client::editor(&root, &[]);
         let pid_b_init = b.request("initialize", init)["pid"].clone();
         assert_eq!(pid_b_init, pid_a);
         b.send(json!({"method": "initialized", "params": {}}));
@@ -1622,7 +1605,7 @@ fn mux_safety_and_lifecycle() {
         assert_ne!(pid_b, pid_a);
 
         // Closed-file MCP query must ignore the private group and succeed cleanly.
-        let mut m = Client::mcp_pinned(&root, None, true);
+        let mut m = Client::mcp(&root, None, true);
         let sym = call_tool(
             &mut m,
             "read_symbol",
@@ -1650,7 +1633,7 @@ fn mux_safety_and_lifecycle() {
         fs::write(root.join("record_watched"), "").unwrap();
         fs::write(root.join("multi-doc"), "").unwrap();
 
-        let mut m1 = Client::mcp_pinned(&root, None, true);
+        let mut m1 = Client::mcp(&root, None, true);
         // O-2: Disk rename publishes `a.rs` and sends `workspace/didChangeWatchedFiles`.
         call_tool(
             &mut m1,
@@ -1681,7 +1664,7 @@ fn mux_safety_and_lifecycle() {
         fs::write(root.join("record_hover"), "").unwrap();
         fs::write(root.join("rename_doc_target"), file_uri(&b_file)).unwrap();
 
-        let mut m2 = Client::mcp_pinned(&root, None, true);
+        let mut m2 = Client::mcp(&root, None, true);
         // Start a hanging hover on `b.rs` via m1 to pin `b.rs` in `group.agent.temporary`.
         m1.mcp_send_raw(json!({
             "jsonrpc": "2.0",
@@ -1735,7 +1718,7 @@ fn mux_safety_and_lifecycle() {
             "capabilities": {}
         });
 
-        let mut a = Client::editor(&root, &[], None);
+        let mut a = Client::editor(&root, &[]);
         let pid_a = a.request("initialize", init.clone())["pid"].clone();
         a.send(json!({"method": "initialized", "params": {}}));
         a.send(
@@ -1745,7 +1728,7 @@ fn mux_safety_and_lifecycle() {
         );
         assert_eq!(a.status()["pid"], pid_a);
 
-        let mut b = Client::editor(&root, &[], None);
+        let mut b = Client::editor(&root, &[]);
         let pid_b = b.request("initialize", init)["pid"].clone();
         assert_eq!(pid_b, pid_a);
         b.send(json!({"method": "initialized", "params": {}}));
@@ -1812,7 +1795,7 @@ fn mux_safety_and_lifecycle() {
         let a_uri = file_uri(&a_file);
         let b_uri = file_uri(&b_file);
         let root_uri = file_uri(&root);
-        let mut ide = Client::editor(&root, &[], None);
+        let mut ide = Client::editor(&root, &[]);
         let pid = ide.request(
             "initialize",
             json!({"rootUri": root_uri, "workspaceFolders": [{"name": "proj", "uri": root_uri}], "capabilities": {}}),
@@ -1831,7 +1814,7 @@ fn mux_safety_and_lifecycle() {
         );
         assert_eq!(ide.status()["pid"], pid);
 
-        let mut m = Client::mcp_pinned(&root, None, true);
+        let mut m = Client::mcp(&root, None, true);
         // Start single-file `hover` on `a.rs`.
         m.mcp_send_raw(json!({
             "jsonrpc": "2.0",
@@ -1894,7 +1877,7 @@ fn mux_safety_and_lifecycle() {
             "capabilities": {}
         });
 
-        let mut a = Client::editor(&root, &[], None);
+        let mut a = Client::editor(&root, &[]);
         let pid_a = a.request("initialize", init.clone())["pid"].clone();
         a.send(json!({"method": "initialized", "params": {}}));
         a.send(
@@ -1904,7 +1887,7 @@ fn mux_safety_and_lifecycle() {
         );
         assert_eq!(a.status()["pid"], pid_a);
 
-        let mut b = Client::editor(&root, &[], None);
+        let mut b = Client::editor(&root, &[]);
         let pid_b_init = b.request("initialize", init)["pid"].clone();
         assert_eq!(pid_b_init, pid_a);
         b.send(json!({"method": "initialized", "params": {}}));

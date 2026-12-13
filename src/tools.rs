@@ -14,7 +14,7 @@ const TOOLS: &[(&str, &str, &str)] = &[
     (
         "status",
         "",
-        "Show broker PID, language servers, attached editors, position encodings, and available servers.",
+        "List connected projects. Pass 'path' or 'root' for one project's broker PID, language servers, attached editors, position encodings, and available servers.",
     ),
     (
         "restart_language_server",
