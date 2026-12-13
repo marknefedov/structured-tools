@@ -84,9 +84,10 @@ Run the checks locally with Cargo.
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test --locked
+cargo test --locked --all-targets
+cargo test --release --locked --test multiplex
 ```
 
-The integration test uses independent clients and a scripted language server. It exercises identical MCP IDs, reverse reply order, timeout isolation, mid-query edits, path containment, worktree isolation, client and broker crashes, stale locks and a new connection during shutdown. It needs no external language servers.
+CI runs the full suite with debug assertions and repeats the broker tests against the release binary before packaging. Each scenario uses a private temporary home, real stdio clients and a scripted language server. It needs no installed language servers. The tests synchronize on protocol messages and filesystem events to cover reverse reply order, mid-query edits, path containment, worktree isolation, crashes, stale locks and last-client shutdown. Only the cancellation scenario uses a short request timeout.
 
 For a live check, launch several clients against a small Rust crate with `rust-analyzer` on their shared `PATH`. Request the same function with `read_symbol` concurrently, then compare `status` results. A Windows release smoke test with 20 clients returned the expected source to all 20 and reported a single broker PID and a single rust-analyzer PID. This checks process sharing. Actual memory use depends on the workspace and language server.

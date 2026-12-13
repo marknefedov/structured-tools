@@ -462,3 +462,34 @@ async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
     reader.read_exact(&mut body).await?;
     Ok(serde_json::from_slice(&body)?)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frames_use_byte_lengths_and_leave_the_next_message_intact() {
+        let mut input = "Content-Type: application/json\r\ncontent-length: 6\r\n\r\n\"🦀\"Content-Length: 2\n\n{}".as_bytes();
+        assert_eq!(read_frame(&mut input).await.unwrap(), "🦀");
+        assert_eq!(read_frame(&mut input).await.unwrap(), json!({}));
+        assert!(input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_lengths_and_incomplete_frames() {
+        for frame in [
+            "\r\n{}",
+            "Content-Length: -1\r\n\r\n{}",
+            "Content-Length: 3\r\n\r\n{}",
+            "Content-Length: 2\r\n\r\n{]",
+        ] {
+            assert!(
+                read_frame(&mut frame.as_bytes()).await.is_err(),
+                "{frame:?}"
+            );
+        }
+        let mut oversized = b"Content-Length: 16777217\r\n\r\n".as_slice();
+        let error = read_frame(&mut oversized).await.unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
+}
