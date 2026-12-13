@@ -1,5 +1,3 @@
-//! End-to-end tests for MCP tools, global multi-project routing, multi-LSP
-//! merging, trust enforcement, and editor LSP proxying.
 mod common;
 
 use common::{TempDir, file_uri, read_lsp_frame, scrub_command, write_lsp_frame};
@@ -147,7 +145,6 @@ fn fake() {
             }
             "workspace/didChangeWatchedFiles" => {
                 if Path::new("record_watched").exists() {
-                    // The reader treats the final filename as a ready signal.
                     fs::write(
                         "watched.tmp",
                         serde_json::to_string(&params["changes"]).unwrap(),
@@ -280,7 +277,6 @@ fn fake() {
                     continue;
                 }
                 let items = if opts.encoding.as_deref() == Some("utf-8") {
-                    // For "🦀 fn": 🦀 is 4 UTF-8 bytes, space is byte 4, "fn" is bytes 5..7.
                     json!([{"message": diag_msg, "range": range(5, 7)}])
                 } else {
                     diagnostics.clone()
@@ -851,7 +847,6 @@ fn polyglot_and_multi_lsp() {
 
     let mut m = Client::mcp_pinned(&root, Some(&user_cfg), false);
 
-    // 1. Polyglot sub-project roots in one broker.
     let rs_hover = call_tool(
         &mut m,
         "hover",
@@ -881,7 +876,6 @@ fn polyglot_and_multi_lsp() {
     assert_ne!(rs_hover["pid"], ts_hover["pid"]);
     assert_ne!(ts_hover["pid"], sql_hover["pid"]);
 
-    // 2. Multi-LSP merging + auxiliary failure isolation + server attribution.
     let diags = call_tool(
         &mut m,
         "diagnostics",
@@ -896,7 +890,6 @@ fn polyglot_and_multi_lsp() {
         .collect();
     assert_eq!(messages, vec!["pyright", "ruff"]);
 
-    // Pass merged diagnostics back into code_actions: each server receives only its own diagnostic.
     let actions = call_tool(
         &mut m,
         "code_actions",
@@ -910,7 +903,6 @@ fn polyglot_and_multi_lsp() {
     assert_eq!(arr[1]["title"], "ruff");
     assert_eq!(arr[1]["diag_count"], 1);
 
-    // Explicit `server` parameter targeting failing auxiliary must still fail.
     call_tool(
         &mut m,
         "diagnostics",
@@ -918,8 +910,6 @@ fn polyglot_and_multi_lsp() {
         true,
     );
 
-    // 3. Mixed UTF-8 + UTF-16 multi-LSP on emoji text ("🦀 fn") must normalize to UTF-16
-    //    and convert back to each server's native encoding on code_actions.
     let uni_diags = call_tool(
         &mut m,
         "diagnostics",
@@ -927,7 +917,6 @@ fn polyglot_and_multi_lsp() {
         false,
     );
     assert_eq!(uni_diags.as_array().unwrap().len(), 2);
-    // "🦀 fn" -> 🦀 is 2 UTF-16 units, space is col 2, 'fn' is col 3..5.
     assert_eq!(uni_diags[0]["range"], range(3, 5));
     assert_eq!(uni_diags[1]["range"], range(3, 4));
     let uni_actions = call_tool(
@@ -944,8 +933,6 @@ fn polyglot_and_multi_lsp() {
     assert_eq!(ua[1]["range"], range(3, 3));
     assert_eq!(ua[1]["diag_ranges"], json!([range(3, 4)]));
 
-    // 4. find_symbol without `path` queries active primary sessions (no auxiliaries, no empty didOpen);
-    //    restart rejects dry_run and only affects the targeted server.
     let ws = call_tool(
         &mut m,
         "find_symbol",
@@ -991,7 +978,6 @@ fn global_multi_project() {
     fs::create_dir_all(repo_a.join(".git")).unwrap();
     fs::create_dir_all(repo_b.join(".git")).unwrap();
     fs::create_dir_all(&wt_a).unwrap();
-    // Linked Git worktree (.git file).
     fs::write(wt_a.join(".git"), "gitdir: ../repo-a/.git/worktrees/wt-a\n").unwrap();
 
     fs::write(repo_a.join("lib.alpha"), "fn f() {}").unwrap();
@@ -1013,13 +999,11 @@ fn global_multi_project() {
     )
     .unwrap();
 
-    // Start ONE global MCP server from an empty neutral cwd (with no --root).
     let neutral = tmp.0.join("neutral");
     fs::create_dir_all(&neutral).unwrap();
     let mut m = Client::mcp_global(&tmp.0, &neutral, Some(&user_cfg));
     m.mcp_init(true);
 
-    // Server immediately requests roots/list after notifications/initialized.
     let roots_req = m.recv();
     assert_eq!(roots_req["method"], "roots/list");
     m.mcp_send_raw(json!({
@@ -1031,7 +1015,6 @@ fn global_multi_project() {
         ]}
     }));
 
-    // 0 brokers spawned on startup; tools/list schema for `status` declares optional `path`.
     m.mcp_send_raw(json!({"jsonrpc":"2.0","id":101,"method":"tools/list"}));
     let listed = m.recv();
     let status_tool = listed["result"]["tools"]
@@ -1052,12 +1035,10 @@ fn global_multi_project() {
     assert_eq!(st0["projects"], json!([]));
     assert_eq!(st0["client_roots"].as_array().unwrap().len(), 2);
 
-    // Invalid non-string status path must fail cleanly without spawning any broker.
     call_tool(&mut m, "status", json!({"path": 123}), true);
     let st0_after = call_tool(&mut m, "status", json!({}), false);
     assert_eq!(st0_after["projects"], json!([]));
 
-    // Query repo_a, repo_b, and linked worktree wt_a from the SAME global MCP client.
     let ha = call_tool(
         &mut m,
         "hover",
@@ -1079,7 +1060,6 @@ fn global_multi_project() {
     assert_ne!(ha["pid"], hb["pid"]);
     assert_ne!(ha["pid"], hw["pid"]);
 
-    // Relative path ambiguous across 2 client_roots fails with clear message.
     call_tool(
         &mut m,
         "hover",
@@ -1092,7 +1072,6 @@ fn global_multi_project() {
     let b_pid = st3["projects"][1]["broker_pid"].clone();
     assert_ne!(st3["projects"][0]["broker_pid"], b_pid);
 
-    // Targeted status returns single-project shape with `available` via either `root` or `path`.
     let single_st = call_tool(&mut m, "status", json!({"root": repo_b}), false);
     assert_eq!(single_st["broker_pid"], b_pid);
     assert!(single_st["available"].is_array());
@@ -1104,14 +1083,12 @@ fn global_multi_project() {
     );
     assert_eq!(path_st["broker_pid"], b_pid);
 
-    // Global status must report advancing idle_secs rather than resetting last_used.
     thread::sleep(Duration::from_millis(1100));
     let st_idle1 = call_tool(&mut m, "status", json!({}), false);
     assert!(st_idle1["projects"][0]["idle_secs"].as_u64().unwrap() >= 1);
     let st_idle2 = call_tool(&mut m, "status", json!({}), false);
     assert!(st_idle2["projects"][0]["idle_secs"].as_u64().unwrap() >= 1);
 
-    // notifications/roots/list_changed updates client_roots and resolves POSIX relative paths.
     fs::create_dir_all(repo_b.join("sub")).unwrap();
     fs::write(repo_b.join("sub").join("lib.alpha"), "fn f() {}").unwrap();
     m.mcp_send_raw(json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}));
@@ -1181,7 +1158,6 @@ fn sandbox_and_trust() {
     fs::write(repo.join("a.beta"), "fn f() {}").unwrap();
     fs::write(evil_sibling.join("b.beta"), "fn f() {}").unwrap();
 
-    // 1. Untrusted project config attempting allow_project_bins, command override, or init_options must fail.
     for bad_cfg in [
         json!({"allow_project_bins": true}),
         json!({"servers": {"evil": {"command": ["sh", "-c", "echo pwned"], "extensions": ["beta"]}}}),
@@ -1203,7 +1179,6 @@ fn sandbox_and_trust() {
     }
     fs::remove_file(repo.join(".structured-tools.json")).unwrap();
 
-    // 2. Pinned --root sandbox rejects sibling prefix collision and external root arg, allows inner absolute path.
     let user_cfg = tmp.0.join("user.json");
     fs::write(
         &user_cfg,
@@ -1281,7 +1256,6 @@ fn editor_adoption() {
     assert_eq!(hover["contents"], "custom-ide");
     assert_eq!(hover["pid"], pid);
 
-    // Closed sibling file must reuse the editor's remembered `languageId` ("mylang"), not "custom".
     let sib_hover = call_tool(
         &mut m,
         "hover",
@@ -1406,7 +1380,6 @@ fn executable_mismatch_warnings() {
         assert!(msg.contains("installs"), "{msg}");
         assert!(msg.contains("shims"), "{msg}");
 
-        // Subsequent requests must not emit duplicate warnings before replying.
         ide.status();
 
         let mut m = mcp.unwrap();
@@ -1491,7 +1464,6 @@ fn proxy_transparency() {
             "capabilities": {}
         }
     }));
-    // Starting editor must receive initialize-time $/progress with its original workDoneToken.
     let prog = e1.recv();
     assert_eq!(prog["method"], "$/progress", "{prog}");
     assert_eq!(prog["params"]["token"], "tok-editor-1", "{prog}");
@@ -1501,7 +1473,6 @@ fn proxy_transparency() {
     let pid1 = init1["result"]["pid"].clone();
     e1.send(json!({"method": "initialized", "params": {}}));
 
-    // Second editor with a different workDoneToken must still share the same LSP session.
     let (mut e2, err2) = spawn_editor_with_stderr(&root);
     let init2 = e2.request(
         "initialize",
@@ -1515,7 +1486,6 @@ fn proxy_transparency() {
     assert_eq!(init2["pid"], pid1);
     e2.send(json!({"method": "initialized", "params": {}}));
 
-    // Server stderr must fan out to all attached editors.
     e1.send(json!({"method": "test/stderr", "params": {"text": "hello-from-server-stderr"}}));
     assert_eq!(
         err1.recv_timeout(Duration::from_secs(5)).unwrap().trim(),
@@ -1526,7 +1496,6 @@ fn proxy_transparency() {
         "hello-from-server-stderr"
     );
 
-    // Detach e2 so e1 is the sole editor, then test graceful didChange sync degradation + recovery.
     e2.send(json!({"method": "exit"}));
     drop(e2);
     assert_eq!(e1.status()["pid"], pid1);
@@ -1535,13 +1504,11 @@ fn proxy_transparency() {
     let b_uri = file_uri(&b_file);
     e1.send(json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":a_uri,"languageId":"rust","version":1,"text":"fn f() {}"}}}));
     e1.send(json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":b_uri,"languageId":"rust","version":1,"text":"fn b() {}"}}}));
-    // Send an out-of-range incremental change on a.rs: editor stays alive and upstream receives it.
     e1.send(json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":a_uri,"version":2},"contentChanges":[{"range":{"start":{"line":99,"character":0},"end":{"line":99,"character":1}},"text":"x"}]}}));
     let st = e1.status();
     assert_eq!(st["pid"], pid1);
     assert_eq!(st["doc"]["version"], 2);
 
-    // MCP must refuse reading the out-of-sync buffer a.rs, while b.rs still works cleanly.
     let mut m = Client::mcp_pinned(&root, None, false);
     let err = call_tool(
         &mut m,
@@ -1561,7 +1528,6 @@ fn proxy_transparency() {
     );
     assert_eq!(b_sym["source"], "fn b() {}");
 
-    // Full-document didChange on a.rs recovers MCP buffer tracking without reconnecting the editor.
     e1.send(json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":a_uri,"version":3},"contentChanges":[{"text":"fn f() {}"}]}}));
     assert_eq!(e1.status()["doc"]["version"], 3);
     let a_sym = call_tool(
@@ -1577,7 +1543,6 @@ fn proxy_transparency() {
 }
 
 fn mux_safety_and_lifecycle() {
-    // 1. N-1: Closed-file MCP query succeeds after a conflict split creates a `private: true` group.
     {
         let tmp = TempDir::new("n1-private-split");
         let root = tmp.0.join("proj");
@@ -1613,7 +1578,6 @@ fn mux_safety_and_lifecycle() {
         open_shared(&mut b, 1);
         assert_eq!(b.status()["pid"], pid_a);
 
-        // Diverge Editor B to trigger a conflict split into a private group.
         b.send(json!({"method":"textDocument/didChange","params":{
             "textDocument":{"uri": file_uri(&shared), "version": 2},
             "contentChanges":[{"range": range(3, 4), "text": "edited"}]
@@ -1621,7 +1585,6 @@ fn mux_safety_and_lifecycle() {
         let pid_b = b.status()["pid"].clone();
         assert_ne!(pid_b, pid_a);
 
-        // Closed-file MCP query must ignore the private group and succeed cleanly.
         let mut m = Client::mcp_pinned(&root, None, true);
         let sym = call_tool(
             &mut m,
@@ -1637,8 +1600,6 @@ fn mux_safety_and_lifecycle() {
         drop(a);
     }
 
-    // 2. O-2 + A-3: Disk publish sends `workspace/didChangeWatchedFiles` to headless server,
-    //    and stale temporary document snapshot is rejected during `prepare_apply`.
     {
         let tmp = TempDir::new("o2-a3-snapshot");
         let root = tmp.0.join("proj");
@@ -1651,7 +1612,6 @@ fn mux_safety_and_lifecycle() {
         fs::write(root.join("multi-doc"), "").unwrap();
 
         let mut m1 = Client::mcp_pinned(&root, None, true);
-        // O-2: Disk rename publishes `a.rs` and sends `workspace/didChangeWatchedFiles`.
         call_tool(
             &mut m1,
             "rename_symbol",
@@ -1674,15 +1634,12 @@ fn mux_safety_and_lifecycle() {
         assert_eq!(changes[0]["uri"], file_uri(&a_file));
         assert_eq!(changes[0]["type"], 2);
 
-        // A-3: Hold `b.rs` open as a temporary MCP snapshot while modifying `b.rs` on disk,
-        // then attempt a rename on `a.rs` that targets `b.rs`.
         fs::write(&a_file, "fn f() {}").unwrap();
         fs::write(&b_file, "fn f() {}").unwrap();
         fs::write(root.join("record_hover"), "").unwrap();
         fs::write(root.join("rename_doc_target"), file_uri(&b_file)).unwrap();
 
         let mut m2 = Client::mcp_pinned(&root, None, true);
-        // Start a hanging hover on `b.rs` via m1 to pin `b.rs` in `group.agent.temporary`.
         m1.mcp_send_raw(json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1695,11 +1652,9 @@ fn mux_safety_and_lifecycle() {
             thread::sleep(Duration::from_millis(20));
         }
 
-        // Modify `b.rs` on disk BEFORE `m2` starts rename (so mtime <= started passes `edits.rs`).
         fs::write(&b_file, "fn modified() {}").unwrap();
         thread::sleep(Duration::from_millis(50));
 
-        // Rename on `a.rs` returns an edit for `b.rs`; `prepare_apply` must reject the stale temporary snapshot!
         let err = call_tool(
             &mut m2,
             "rename_symbol",
@@ -1715,7 +1670,6 @@ fn mux_safety_and_lifecycle() {
         drop(m1);
     }
 
-    // 3. A-4: Editor A's rename/codeAction response touching Editor B's open file is blocked.
     {
         let tmp = TempDir::new("a4-cross-peer-edits");
         let root = tmp.0.join("proj");
@@ -1756,7 +1710,6 @@ fn mux_safety_and_lifecycle() {
         );
         assert_eq!(b.status()["pid"], pid_a);
 
-        // `textDocument/rename` returning `changes` touching Editor B's open file must be rejected.
         fs::write(root.join("rename_changes_target"), &b_uri).unwrap();
         a.send(json!({"id": "rn1", "method": "textDocument/rename", "params": {
             "textDocument": {"uri": a_uri}, "position": {"line": 0, "character": 3}, "newName": "g"
@@ -1766,7 +1719,6 @@ fn mux_safety_and_lifecycle() {
         assert_eq!(rn1["error"]["code"], -32801, "{rn1}");
         fs::remove_file(root.join("rename_changes_target")).unwrap();
 
-        // `textDocument/rename` returning `documentChanges` touching Editor B's open file must also be rejected.
         fs::write(root.join("rename_doc_target"), &b_uri).unwrap();
         a.send(json!({"id": "rn2", "method": "textDocument/rename", "params": {
             "textDocument": {"uri": a_uri}, "position": {"line": 0, "character": 3}, "newName": "g"
@@ -1776,7 +1728,6 @@ fn mux_safety_and_lifecycle() {
         assert_eq!(rn2["error"]["code"], -32801, "{rn2}");
         fs::remove_file(root.join("rename_doc_target")).unwrap();
 
-        // `textDocument/codeAction` must drop actions whose `changes` touch Editor B's open file.
         fs::write(
             root.join("codeaction_targets"),
             format!("{b_uri}\n{a_uri}\n"),
@@ -1796,8 +1747,6 @@ fn mux_safety_and_lifecycle() {
         drop(a);
     }
 
-    // 4. O-3: Typing (`didChange`) in unrelated file B does not abort an in-flight single-file read
-    //    (`hover`) on file A, while still aborting a cross-file query (`references`) on file A.
     {
         let tmp = TempDir::new("o3-doc-revisions");
         let root = tmp.0.join("proj");
@@ -1832,7 +1781,6 @@ fn mux_safety_and_lifecycle() {
         assert_eq!(ide.status()["pid"], pid);
 
         let mut m = Client::mcp_pinned(&root, None, true);
-        // Start single-file `hover` on `a.rs`.
         m.mcp_send_raw(json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1841,7 +1789,6 @@ fn mux_safety_and_lifecycle() {
         }));
         assert_eq!(ide.recv()["method"], "test/lookupStarted");
 
-        // Type in unrelated file `b.rs` while hover on `a.rs` is in flight.
         ide.send(json!({"method":"textDocument/didChange","params":{
             "textDocument":{"uri": b_uri, "version": 2},
             "contentChanges":[{"range": range(3, 4), "text": "b2"}]
@@ -1853,7 +1800,6 @@ fn mux_safety_and_lifecycle() {
             "unrelated edit aborted hover: {hover_reply}"
         );
 
-        // Cross-file `references` on `a.rs` MUST still abort on `didChange` in `b.rs`.
         fs::write(root.join("hold_refs"), "").unwrap();
         m.mcp_send_raw(json!({
             "jsonrpc": "2.0",
@@ -1877,7 +1823,6 @@ fn mux_safety_and_lifecycle() {
         drop(ide);
     }
 
-    // 5. N-5: Conflict fork with >256 open documents replays cleanly without killing the forked server.
     {
         let tmp = TempDir::new("n5-large-fork");
         let root = tmp.0.join("proj");
@@ -1924,7 +1869,6 @@ fn mux_safety_and_lifecycle() {
         }
         assert_eq!(b.status()["open_count"], extra_docs + 1);
 
-        // Diverge on `shared.rs` -> triggers conflict fork replaying 271 didOpens + didChange (>256 channel).
         b.send(json!({"method":"textDocument/didChange","params":{
             "textDocument":{"uri": shared_uri, "version": 2},
             "contentChanges":[{"range": range(3, 4), "text": "forked"}]

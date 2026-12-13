@@ -1,5 +1,3 @@
-//! One authenticated endpoint per project. A length-prefixed command after
-//! the handshake distinguishes editor connections from MCP (empty command).
 use crate::{Result, VERSION, lsp::MAX_FRAME_BYTES, mux::Pool, registry::Registry, tools};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
@@ -100,7 +98,7 @@ fn start(root: &Path, path: &Path) -> Result<TcpStream> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x00000208); // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+        cmd.creation_flags(0x00000208);
     }
     #[cfg(unix)]
     {
@@ -171,9 +169,6 @@ impl Client {
         })
     }
 
-    /// Perform an RPC call against this project broker, reconnecting and retrying
-    /// once on transport disconnect when the tool is read-only or `dry_run: true`.
-    /// Also returns `Err` when a disconnect occurs without retrying mutations.
     pub fn call_or_reconnect(&mut self, params: &Value) -> Result<(Value, bool)> {
         match self.call_existing(params) {
             Ok(out) => Ok(out),
@@ -189,7 +184,6 @@ impl Client {
         }
     }
 
-    /// Perform an RPC call using the existing broker socket without reconnecting or spawning.
     pub fn call_existing(&mut self, params: &Value) -> Result<(Value, bool)> {
         let reply = self.exchange_transport(params)?;
         if let Some(message) = reply["error"].as_str() {
@@ -217,7 +211,7 @@ fn claim(path: &Path, create: bool) -> Option<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(4); // FILE_SHARE_DELETE only: no concurrent openers.
+        options.share_mode(4);
     }
     let file = options.create(create).write(true).open(path).ok()?;
     file.try_lock().ok()?;
@@ -297,7 +291,6 @@ async fn listen(root: PathBuf, path: &Path, registry: Registry) -> Result<()> {
             _ = clients.join_next(), if !clients.is_empty() => {
                 if clients.is_empty() { break; }
             }
-            // Only for a launcher that died before making its first connection.
             _ = sleep(Duration::from_secs(5)), if clients.is_empty() => break,
         }
     }

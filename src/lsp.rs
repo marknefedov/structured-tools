@@ -1,5 +1,3 @@
-//! Core LSP primitives: paths, file URIs, position encodings, framing, and process trees.
-//! Depends only on crate error types — no circular dependencies on registry, mux, or tools.
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -89,8 +87,6 @@ impl PositionEncoding {
         Some(offset)
     }
 
-    /// Convert a byte offset into a line/character JSON position.
-    /// Returns `None` if `offset` is out of bounds or not on a UTF-8 char boundary.
     pub fn position(self, text: &str, offset: usize) -> Option<Value> {
         if offset > text.len() || !text.is_char_boundary(offset) {
             return None;
@@ -145,7 +141,6 @@ pub fn simplified(path: &Path) -> &Path {
     path
 }
 
-/// True only for genuine relative paths (excludes Windows drive-rooted `/foo` and `C:foo`).
 pub fn is_truly_relative(path: &Path) -> bool {
     path.is_relative()
         && !path.has_root()
@@ -264,8 +259,6 @@ pub fn file_path(uri: &str) -> Option<PathBuf> {
     }
 }
 
-/// Canonicalize existing local paths so symlinks, junctions, and drive-letter spellings
-/// map to the same document key while preserving wire URIs for editors.
 pub fn uri_key(uri: &str) -> String {
     if let Some(path) = file_path(uri)
         && let Ok(path) = path.canonicalize()
@@ -317,8 +310,6 @@ pub fn uri_path(root: &Path, uri: &str) -> Result<PathBuf> {
     project_file(root, &path)
 }
 
-/// Canonical project root for a starting directory (or file's parent).
-/// Shared between global MCP routing and `structured-tools lsp` so both hit the same broker.
 pub fn discover_project_root(
     start: &Path,
     client_roots: &[PathBuf],
@@ -344,8 +335,6 @@ pub fn discover_project_root(
         .filter(|r| canonical.starts_with(r))
         .max_by_key(|r| r.components().count());
 
-    // 1. Nearest `.git` (handles both repos and linked worktrees), avoiding dotfiles-in-$HOME.
-    //    Keep identical behavior with `structured-tools lsp` so both hit the same broker.
     if let Some(git) = canonical
         .ancestors()
         .find(|p| simplified(p).join(".git").exists())
@@ -354,12 +343,10 @@ pub fn discover_project_root(
         return Ok(git.to_path_buf());
     }
 
-    // 2. Longest matching MCP client root.
     if let Some(client) = deepest_client {
         return Ok(client.clone());
     }
 
-    // 3. Nearest `.structured-tools.json`.
     if let Some(cfg) = canonical
         .ancestors()
         .find(|p| simplified(p).join(".structured-tools.json").is_file())
@@ -368,7 +355,6 @@ pub fn discover_project_root(
         return Ok(cfg.to_path_buf());
     }
 
-    // 4. Fallback to the canonical starting directory itself.
     Ok(canonical)
 }
 
@@ -420,7 +406,6 @@ mod win_job {
     use std::ptr;
 
     pub(super) struct Job(*mut c_void);
-    // SAFETY: A Windows Job Object handle may be closed from any thread.
     unsafe impl Send for Job {}
 
     #[repr(C)]
@@ -461,10 +446,10 @@ mod win_job {
             }
             let job = Job(job);
             let mut info: ExtendedLimit = std::mem::zeroed();
-            info.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            info.limit_flags = 0x2000;
             let ok = SetInformationJobObject(
                 job.0,
-                9, // JobObjectExtendedLimitInformation
+                9,
                 (&raw const info).cast(),
                 size_of::<ExtendedLimit>() as u32,
             ) != 0
@@ -507,7 +492,7 @@ pub fn spawn(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std_cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        std_cmd.creation_flags(0x0800_0000);
     }
     #[cfg(unix)]
     {
@@ -642,7 +627,6 @@ mod tests {
             PositionEncoding::Utf16.convert_position(text, &utf16, PositionEncoding::Utf32),
             Some(json!({"line": 1, "character": 2}))
         );
-        // Mid-emoji byte offset (inside 4-byte 🦀 at byte 3..7) must return None, not panic.
         assert_eq!(PositionEncoding::Utf16.position(text, 4), None);
         assert_eq!(
             PositionEncoding::Utf16.offset("🦀", &json!({"line": 0, "character": 1})),
@@ -660,7 +644,6 @@ mod tests {
             PositionEncoding::Utf8.offset_clamped("🦀", &json!({"line": 0, "character": 2})),
             None
         );
-        // Past-EOL character clamps to line end before \r/\n or EOF per LSP 3.17.
         assert_eq!(
             PositionEncoding::Utf16.offset("🦀 fn", &json!({"line": 0, "character": u32::MAX})),
             Some("🦀 fn".len())
@@ -678,7 +661,6 @@ mod tests {
 
     #[test]
     fn exclusive_eof_and_line_clamping_without_trailing_newline() {
-        // Single-line file without trailing \n: line 1, char 0 is exclusive EOF.
         let one = "fn f() {}";
         assert_eq!(
             PositionEncoding::Utf16.offset(one, &json!({"line": 1, "character": 0})),
@@ -701,7 +683,6 @@ mod tests {
             Some(one.len())
         );
 
-        // Multi-line file without trailing \n: line_count == 2 -> {line: 2, character: 0} is EOF.
         let two = "a\r\n🦀b";
         assert_eq!(
             PositionEncoding::Utf16.offset(two, &json!({"line": 0, "character": u32::MAX})),
@@ -720,7 +701,6 @@ mod tests {
             Some(two.len())
         );
 
-        // File WITH trailing \n: line 1 char 0 is EOF; line 2 char 0 is out of range for offset().
         let trailing = "a\n";
         assert_eq!(
             PositionEncoding::Utf16.offset(trailing, &json!({"line": 1, "character": 0})),
@@ -735,7 +715,6 @@ mod tests {
             Some(trailing.len())
         );
 
-        // Empty file: line 0 is valid, line 1 is out of range for offset() and clamped for offset_clamped().
         assert_eq!(
             PositionEncoding::Utf16.offset("", &json!({"line": 0, "character": 0})),
             Some(0)

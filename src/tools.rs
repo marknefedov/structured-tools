@@ -1108,8 +1108,6 @@ mod tests {
             ..utf8_src.clone()
         };
 
-        // Single-server UTF-8 diagnostic handed off to multi-server code_actions keeps native range
-        // and is not leaked to the UTF-16 server.
         let single_diag = vec![json!({
             "message": "utf8",
             "range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}},
@@ -1130,7 +1128,6 @@ mod tests {
                 .is_empty()
         );
 
-        // Multi-server UTF-16-normalized diagnostic converts back to UTF-8 for the UTF-8 server.
         let multi_diag = vec![json!({
             "message": "utf8",
             "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 5}},
@@ -1142,7 +1139,6 @@ mod tests {
             json!({"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}})
         );
 
-        // Unattributed diagnostic passed to a single non-UTF-16 server is not blindly assumed UTF-16.
         let raw_native = vec![json!({
             "message": "raw",
             "range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}}
@@ -1153,7 +1149,6 @@ mod tests {
             json!({"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}})
         );
 
-        // Unattributed diagnostic passed to multi-server code_actions assumes MCP UTF-16 input.
         let raw_utf16 = vec![json!({
             "message": "manual",
             "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 5}}
@@ -1164,7 +1159,6 @@ mod tests {
             json!({"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}})
         );
 
-        // Invalid _server / _encoding metadata is rejected.
         assert!(prepare_server_diagnostics(&utf8_src, &[json!({"_server": 123})], true).is_err());
         assert!(
             prepare_server_diagnostics(&utf8_src, &[json!({"_encoding": "latin1"})], true).is_err()

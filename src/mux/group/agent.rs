@@ -1,5 +1,3 @@
-//! Agent state is owned by a Group, alongside editor versions and callbacks.
-//! Temporary disk opens only exist while at least one query uses them.
 use super::{Group, Id, OpenDocument, Peer, notification, response};
 use crate::{
     Result, error,
@@ -207,8 +205,6 @@ impl Group {
         if self.peers.values().any(|p| p.init_params == *params) {
             return true;
         }
-        // Reuse a headless initialization for a plain client with no
-        // server-specific negotiation. Rich editors get their own handshake.
         if !self.headless()
             || self.upstream_params["capabilities"]["experimental"]["serverStatusNotification"]
                 != true

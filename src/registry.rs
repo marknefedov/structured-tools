@@ -1,5 +1,3 @@
-//! Layered language-server catalog, user/project configuration, trust policy,
-//! and cached binary discovery across PATH and common tool directories.
 use crate::lsp::{file_uri, simplified};
 use crate::{Error, Result};
 use serde_json::{Value, json};
@@ -85,8 +83,6 @@ impl ServerSpec {
     }
 
     pub fn language_id_for(&self, path: &Path) -> Option<&str> {
-        // Built-ins distinguish exact filenames from extensions. The
-        // original user configuration format uses one map for both.
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
             if let Some(filenames) = self.filenames {
                 if let Some((_, id)) = filenames.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))
@@ -505,8 +501,6 @@ impl Registry {
         let executable = Path::new(command.first()?);
         let stem = executable.file_stem()?.to_str()?;
         let full = executable.file_name()?.to_str()?;
-        // A launcher can serve more than one language mode (Ada and GPR).
-        // Prefer matching arguments, but allow editors to pass extra flags.
         self.servers
             .values()
             .filter(|s| {
@@ -807,7 +801,6 @@ impl Registry {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("server {:?} has an empty command", spec.name))?;
 
-        // 1. Explicit env override by server name or binary name.
         for key in spec.override_keys() {
             let var = env_var_name(key);
             if let Some(raw) = self.env.overrides.get(&var) {
@@ -825,22 +818,18 @@ impl Registry {
             }
         }
 
-        // 2. Explicit path with directory components in command[0].
         let raw_path = Path::new(program);
         if raw_path.components().count() > 1 {
             return Ok((resolve_command_path(&self.root, raw_path)?, "config"));
         }
 
-        // Keep the search tiers intact when a package manager renames a launcher.
         let mut programs = std::iter::once(program.as_str()).chain(spec.fallback);
-        // 3. Trusted extra_paths.
         for dir in &self.extra_paths {
             if let Some(file) = programs.clone().find_map(|p| resolve_in_dir(dir, p)) {
                 return Ok((normalize_abs(&file)?, "config"));
             }
         }
 
-        // 4. Repo-local bins (ONLY when opted in by user config or trusted project).
         if self.allow_project_bins {
             for dir in project_bin_dirs(workspace_root, &self.root) {
                 if let Some(file) = programs.clone().find_map(|p| resolve_in_dir(&dir, p)) {
@@ -849,7 +838,6 @@ impl Registry {
             }
         }
 
-        // 5. System PATH (absolute entries only, skipping project-local bins unless allowed).
         let allow = |candidate: &Path| self.allow_project_bins || !self.is_project_local(candidate);
         if let Some(file) = programs
             .clone()
@@ -858,7 +846,6 @@ impl Registry {
             return Ok((normalize_abs(&file)?, "path"));
         }
 
-        // 6. Common user-level tool directories.
         if let Some(file) = programs.find_map(|p| find_in_tool_dirs(p, &self.env, &allow)) {
             return Ok((normalize_abs(&file)?, "tool_dir"));
         }
@@ -943,7 +930,6 @@ fn user_extra_paths(env: &Env) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Resolve a bare or explicit command name for `structured-tools lsp -- <SERVER>`.
 pub fn find_executable(key: &str) -> Result<PathBuf> {
     let env = Env::system();
     let key_stem = Path::new(key)
@@ -1624,7 +1610,6 @@ mod tests {
         let local_bin = root.join("node_modules").join(".bin");
         make_exe(&local_bin, "custom-lsp");
 
-        // 1. Untrusted project enabling allow_project_bins is rejected.
         fs::write(
             simplified(&root).join(".structured-tools.json"),
             json!({
@@ -1636,7 +1621,6 @@ mod tests {
         .unwrap();
         assert!(Registry::load_with_env(&root, Env::default()).is_err());
 
-        // 2. Untrusted project setting extra_paths is rejected.
         fs::write(
             simplified(&root).join(".structured-tools.json"),
             json!({"extra_paths": ["_bin"]}).to_string(),
@@ -1644,7 +1628,6 @@ mod tests {
         .unwrap();
         assert!(Registry::load_with_env(&root, Env::default()).is_err());
 
-        // 3. Untrusted project setting a path executable in command[0], a bare command, or initialization_options is rejected.
         for cfg in [
             json!({"servers": {"custom": {"command": ["./node_modules/.bin/custom-lsp"], "extensions": ["custom"]}}}),
             json!({"servers": {"custom": {"command": ["sh", "-c", "echo pwned"], "extensions": ["custom"]}}}),
@@ -1661,7 +1644,6 @@ mod tests {
             );
         }
 
-        // Restore a safe metadata-only project config and verify PATH filtering skips repo-local bins.
         fs::write(
             simplified(&root).join(".structured-tools.json"),
             json!({"servers": {"python-custom": {"enabled": true}}}).to_string(),
@@ -1669,7 +1651,6 @@ mod tests {
         .unwrap();
         let _ = fs::remove_file(simplified(&root).join(".structured-tools.json"));
 
-        // 4. Adding the repo to user config's trusted_projects authorizes custom command, extra_paths (`../`), and init options.
         let parent_bin = tmp.0.join("parent-bin");
         make_exe(&parent_bin, "custom-rel");
         let user_cfg = tmp.0.join("user.json");
@@ -1714,7 +1695,6 @@ mod tests {
             "rel"
         );
 
-        // 5. Repo-local bin on PATH is skipped when !allow_project_bins (falls back to system PATH).
         let _ = fs::remove_file(simplified(&root).join(".structured-tools.json"));
         let py_local = root.join("node_modules").join(".bin");
         make_exe(&py_local, "ruff");
@@ -1737,7 +1717,6 @@ mod tests {
             .primary;
         assert_eq!(resolved_ruff.command[0], normalize_abs(&sys_ruff).unwrap());
 
-        // Without system fallback, repo-local PATH entry must not be selected.
         let local_only_path = env::join_paths([&local_bin]).unwrap();
         let reg_local_only = Registry::load_with_env(
             &root,
@@ -1753,7 +1732,6 @@ mod tests {
                 .is_err()
         );
 
-        // Missing binary is cached negatively until `clear_cache()` (or TTL expiry).
         make_exe(&sys_bin, "basedpyright-langserver");
         let dyn_path = env::join_paths([&sys_bin]).unwrap();
         let dyn_reg = Registry::load_with_env(
@@ -1764,7 +1742,6 @@ mod tests {
             },
         )
         .unwrap();
-        // Temporarily query a missing server (`sqls`), verify Err, materialize it, then invalidate cache.
         let sql_file = root.join("q.sql");
         fs::write(&sql_file, "").unwrap();
         assert!(dyn_reg.servers_for_file(&sql_file, Some("sqls")).is_err());
@@ -1882,7 +1859,6 @@ mod tests {
         let py = root.join("app.py");
         fs::write(&py, "x = 1").unwrap();
 
-        // require_marker without root_markers must fail at config load.
         let bad_cfg = tmp.0.join("bad.json");
         fs::write(
             &bad_cfg,
@@ -1900,7 +1876,6 @@ mod tests {
             .is_err()
         );
 
-        // Invalid STRUCTURED_TOOLS_<SERVER> override must fail rather than falling back silently.
         let mut overrides = BTreeMap::new();
         overrides.insert(
             "STRUCTURED_TOOLS_BASEDPYRIGHT_LANGSERVER".into(),
@@ -1920,7 +1895,6 @@ mod tests {
             "{err}"
         );
 
-        // Alias lookup resolves pyright -> pyright-langserver.
         assert_eq!(reg.canonical_name("pyright"), Some("pyright-langserver"));
         assert_eq!(
             reg.canonical_name("tsserver"),
@@ -1951,16 +1925,13 @@ mod tests {
         )
         .unwrap();
 
-        // First lookup populates the positive cache with bin1/sqls.
         let first = reg.servers_for_file(&file, Some("sqls")).unwrap().primary;
         assert_eq!(first.command[0], normalize_abs(&exe1).unwrap());
 
-        // Deleting bin1/sqls must evict the stale cache entry without deadlocking and re-discover bin2/sqls.
         fs::remove_file(&exe1).unwrap();
         let second = reg.servers_for_file(&file, Some("sqls")).unwrap().primary;
         assert_eq!(second.command[0], normalize_abs(&exe2).unwrap());
 
-        // Deleting bin2/sqls as well must evict without deadlocking and return an error cleanly.
         fs::remove_file(&exe2).unwrap();
         assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
     }
@@ -1985,19 +1956,15 @@ mod tests {
         )
         .unwrap();
 
-        // Initial lookup misses and populates the negative cache.
         assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
 
-        // Creating the executable on PATH does not bypass the active negative cache.
         let exe = make_exe(&bin, "sqls");
         assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
 
-        // Explicit invalidation via clear_cache() allows immediate re-discovery.
         reg.clear_cache();
         let resolved = reg.servers_for_file(&file, Some("sqls")).unwrap().primary;
         assert_eq!(resolved.command[0], normalize_abs(&exe).unwrap());
 
-        // Verify TTL expiration also invalidates a negative cache entry automatically.
         fs::remove_file(&exe).unwrap();
         assert!(reg.servers_for_file(&file, Some("sqls")).is_err());
         let exe_recreated = make_exe(&bin, "sqls");
@@ -2048,7 +2015,6 @@ mod tests {
         assert_eq!(ra.workspace_root(&file_a, &repo), Some(repo.clone()));
         assert_eq!(ra.workspace_root(&file_b, &repo), Some(repo.clone()));
 
-        // `[workspace.package]` without bare `[workspace]` also marks a workspace root.
         fs::write(
             repo.join("Cargo.toml"),
             "[workspace.package]\nedition = \"2024\"\n",
@@ -2056,7 +2022,6 @@ mod tests {
         .unwrap();
         assert_eq!(ra.workspace_root(&file_a, &repo), Some(repo.clone()));
 
-        // Standalone nested Cargo crate without an enclosing workspace resolves to its own crate dir.
         let standalone_repo = tmp.0.join("standalone-repo");
         let nested_crate = standalone_repo.join("a");
         let nested_src = nested_crate.join("src");
@@ -2090,11 +2055,9 @@ mod tests {
         let gopls = &catalog["gopls"];
         assert_eq!(gopls.workspace_root(&go_file, &repo), Some(repo.clone()));
 
-        // Without go.work, gopls resolves to the nearest go.mod directory.
         fs::remove_file(repo.join("go.work")).unwrap();
         assert_eq!(gopls.workspace_root(&go_file, &repo), Some(api));
 
-        // pnpm-workspace.yaml at repo root beats nested package.json / tsconfig.json.
         let pkg = repo.join("packages").join("web");
         fs::create_dir_all(&pkg).unwrap();
         fs::write(

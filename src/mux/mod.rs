@@ -1,5 +1,3 @@
-//! One router owns the language servers, open buffers, and request IDs for
-//! both protocols. I/O tasks exchange frames with it over bounded channels.
 mod agent;
 mod group;
 use crate::{
@@ -82,8 +80,6 @@ pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
         let _ = io::copy(&mut io::stdin().lock(), &mut tx);
         let _ = tx.shutdown(Shutdown::Write);
     });
-    // Forward server stderr on a dedicated bounded channel so a slow or unread stderr
-    // pipe never blocks LSP frames on stdout.
     let (err_tx, err_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
     let (err_done_tx, err_done_rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
@@ -95,7 +91,6 @@ pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
         }
         let _ = err_done_tx.send(());
     });
-    // Stdout may be line-buffered. Flush even when a frame ends without LF.
     let mut output = io::stdout().lock();
     let mut header = [0u8; 5];
     let mut lsp_buf = Vec::new();
@@ -396,8 +391,6 @@ impl Router {
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| self.root.clone());
 
-        // An IDE may require different initialize options. Retire the matching
-        // headless index for the same workspace root and re-negotiate once.
         match self.start(
             command.clone(),
             params.take(),
@@ -484,8 +477,6 @@ impl Router {
                     if msg["id"] == "mux/shutdown" && msg.get("method").is_none() {
                         return ("language server shut down".to_owned(), true);
                     }
-                    // If the router is already shutting down, keep draining frames
-                    // until the server replies to `mux/shutdown` (or writer's timeout fires).
                     let _ = events.send(Event::Server(gid, msg)).await;
                 }
             });
