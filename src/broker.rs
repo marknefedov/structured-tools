@@ -1,8 +1,10 @@
-//! One broker per canonical project root. Only tool calls cross this boundary.
-use crate::{VERSION, lsp::Pool, tools};
+//! One authenticated endpoint per project. A length-prefixed command after
+//! the handshake distinguishes editor connections from MCP (empty command).
+use crate::{VERSION, mux::Pool, tools};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -38,7 +40,7 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
     #[cfg(not(unix))]
     builder.recursive(true).create(&dir)?;
     let mut hash = DefaultHasher::new();
-    (root, VERSION).hash(&mut hash);
+    (root, VERSION, 3).hash(&mut hash);
     Ok(dir.join(format!("{:016x}.addr", hash.finish())))
 }
 
@@ -104,6 +106,17 @@ fn start(root: &Path, path: &Path) -> Result<TcpStream> {
     }
 }
 
+pub fn socket(root: &Path, command: &[OsString]) -> Result<TcpStream> {
+    let path = endpoint(root)?;
+    sweep(path.parent().unwrap());
+    let mut socket = connect(&path).or_else(|_| start(root, &path))?;
+    let header = serde_json::to_vec(command)?;
+    ensure!(header.len() <= 65536, "command exceeds 64 KiB");
+    socket.write_all(&(header.len() as u32).to_be_bytes())?;
+    socket.write_all(&header)?;
+    Ok(socket)
+}
+
 pub struct Client {
     root: PathBuf,
     socket: BufReader<TcpStream>,
@@ -111,9 +124,7 @@ pub struct Client {
 
 impl Client {
     pub fn open(root: PathBuf) -> Result<Self> {
-        let path = endpoint(&root)?;
-        sweep(path.parent().unwrap());
-        let socket = connect(&path).or_else(|_| start(&root, &path))?;
+        let socket = socket(&root, &[])?;
         Ok(Self {
             root,
             socket: BufReader::new(socket),
@@ -121,10 +132,12 @@ impl Client {
     }
 
     pub fn call(&mut self, params: &Value) -> Result<Value> {
-        // All current tools are read-only. Retry a lost transport once,
-        // never retry an error returned by a live server.
-        let mut reply = self.exchange(params).or_else(|_| {
+        // A lost response does not imply a failed write.
+        let mut reply = self.exchange(params).or_else(|err| {
             *self = Self::open(self.root.clone())?;
+            if tools::mutating(params["name"].as_str().unwrap_or_default()) {
+                return Err(err).context("outcome unknown, check state before retrying");
+            }
             self.exchange(params)
         })?;
         if let Some(message) = reply["error"].as_str() {
@@ -209,7 +222,8 @@ async fn listen(root: PathBuf, path: &Path) -> Result<()> {
     fs::write(&staging, record)?;
     fs::rename(staging, path)?;
 
-    let pool = Pool::new(root);
+    let hub = crate::mux::Hub::new(root.clone());
+    let pool = Pool::new(root, hub.handle());
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
@@ -225,7 +239,7 @@ async fn listen(root: PathBuf, path: &Path) -> Result<()> {
     }
     let _ = fs::remove_file(path);
     drop(listener);
-    pool.shutdown().await;
+    hub.shutdown().await;
     Ok(())
 }
 
@@ -235,10 +249,27 @@ async fn session(mut conn: tokio::net::TcpStream, pool: Pool, record: [u8; 34]) 
     let mut proof = [0; 16];
     timeout(HELLO, conn.read_exact(&mut proof)).await??;
     ensure!(proof == record[18..], "unauthorized");
+    let size = timeout(HELLO, conn.read_u32()).await?? as usize;
+    ensure!(size <= 65536, "oversized command");
+    let mut header = vec![0; size];
+    timeout(HELLO, conn.read_exact(&mut header)).await??;
+    let command: Vec<OsString> = serde_json::from_slice(&header)?;
+    if let Some(program) = command.first() {
+        ensure!(
+            Path::new(program).is_absolute(),
+            "expected absolute server executable"
+        );
+        return pool.hub.clone().session(conn, command).await;
+    }
     let mut stream = tokio::io::BufReader::new(conn);
     loop {
         let mut line = String::new();
-        if (&mut stream).take(65536).read_line(&mut line).await? == 0 {
+        if (&mut stream)
+            .take(16 * 1024 * 1024)
+            .read_line(&mut line)
+            .await?
+            == 0
+        {
             return Ok(());
         }
         ensure!(line.ends_with('\n'), "invalid call");

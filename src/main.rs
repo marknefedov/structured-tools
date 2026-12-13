@@ -1,5 +1,8 @@
 mod broker;
+mod edits;
 mod lsp;
+mod mux;
+mod symbols;
 mod tools;
 
 use anyhow::{Context, Result, ensure};
@@ -15,18 +18,31 @@ fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let mut root: Option<PathBuf> = None;
     let mut serve = false;
+    let mut lsp_mode = false;
+    let mut command = vec![];
     while let Some(arg) = args.next() {
         if arg == "--root" {
             root = Some(args.next().context("--root needs a directory")?.into());
+        } else if arg == "lsp" {
+            lsp_mode = true;
+        } else if lsp_mode && arg == "--" {
+            command.extend(args);
+            break;
         } else if arg == "--broker" {
             serve = true;
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "structured-tools [--root DIRECTORY]\nRun the MCP server over stdio. Defaults to the nearest Git root or current directory."
+                "structured-tools [--root DIRECTORY]\nRun the MCP server over stdio. Defaults to the nearest Git root or current directory.\n\nstructured-tools lsp [--root DIRECTORY] -- SERVER [ARGS...]\nShare a language server over standard LSP stdio."
             );
             return Ok(());
         } else {
             anyhow::bail!("unknown argument {arg:?}");
+        }
+    }
+    if lsp_mode {
+        ensure!(!command.is_empty(), "expected lsp -- SERVER [ARGS...]");
+        if !serve {
+            return mux::proxy(root, command);
         }
     }
     let root = match root {
