@@ -54,6 +54,15 @@ fn request_limit() -> Duration {
 }
 
 impl Group {
+    pub fn stopped(&mut self, reason: &str) {
+        for (_, reply) in self.agent.waiting.drain(..) {
+            let _ = reply.send(Err(anyhow!("{reason}")));
+        }
+        for (_, read) in self.agent.pending.drain() {
+            let _ = read.reply.send(Err(anyhow!("{reason}")));
+        }
+    }
+
     pub fn headless(&self) -> bool {
         self.peers.is_empty()
     }

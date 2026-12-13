@@ -101,7 +101,7 @@ enum Event {
     Client(Id, Value),
     Disconnect(Id),
     Server(Id, Value),
-    Stopped(Id),
+    Stopped(Id, String),
     Shutdown,
 }
 
@@ -180,7 +180,7 @@ impl Hub {
                         Some(Event::Disconnect(id))=>router.disconnect(id),
                         Some(Event::Client(id,msg))=>router.client(id,msg),
                         Some(Event::Server(gid,msg))=>if let Some(group)=router.groups.get_mut(&gid){group.server(msg);group.flush();},
-                        Some(Event::Stopped(gid))=>{router.groups.remove(&gid);},
+                        Some(Event::Stopped(gid,reason))=>if let Some(mut group)=router.groups.remove(&gid){group.stopped(&reason);},
                         Some(Event::Shutdown)|None=>break,
                     },
                     _=timer.tick()=>for group in router.groups.values_mut(){group.expire();},
@@ -268,29 +268,33 @@ impl Router {
             });
             let events = tx.clone();
             let mut reader = tokio::spawn(async move {
-                while let Ok(msg) = lsp::read_frame(&mut input).await {
+                loop {
+                    let msg = match lsp::read_frame(&mut input).await {
+                        Ok(msg) => msg,
+                        Err(err) => return format!("{err:#}"),
+                    };
                     if msg["id"] == "mux/shutdown" && msg.get("method").is_none() {
-                        break;
+                        return "language server shut down".to_owned();
                     }
                     if events.send(Event::Server(gid, msg)).await.is_err() {
-                        break;
+                        return "router stopped".to_owned();
                     }
                 }
             });
 
-            tokio::select! {
-                _=&mut reader=>(),
+            let reason = tokio::select! {
+                result=&mut reader=>result.unwrap_or_else(|e|e.to_string()),
                 _=async{
                     while let Some(msg)=rx.recv().await{
                         if write_frame(&mut output,msg).await.is_err(){return;}
                     }
                     let _=write_frame(&mut output,json!({"jsonrpc":"2.0","id":"mux/shutdown","method":"shutdown","params":null})).await;
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                }=>(),
-            }
+                }=>"language server stopped reading".to_owned(),
+            };
             reader.abort();
             drop(rx);
-            let _ = tx.send(Event::Stopped(gid)).await;
+            let _ = tx.send(Event::Stopped(gid, reason)).await;
             let _ = write_frame(&mut output, json!({"jsonrpc":"2.0","method":"exit"})).await;
             drop(output);
             if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
