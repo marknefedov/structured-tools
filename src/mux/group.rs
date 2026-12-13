@@ -6,7 +6,7 @@ use crate::{
 };
 use agent::Agent;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -18,6 +18,8 @@ pub(super) struct Peer {
     shutdown: bool,
     open: BTreeMap<String, Value>,
     queued: Vec<Value>,
+    pending_warnings: Vec<String>,
+    sent_warnings: HashSet<String>,
     stalled: bool,
 }
 
@@ -30,6 +32,8 @@ impl Peer {
             shutdown: false,
             open: BTreeMap::new(),
             queued: vec![],
+            pending_warnings: vec![],
+            sent_warnings: HashSet::new(),
             stalled: false,
         }
     }
@@ -149,6 +153,26 @@ impl Group {
 
     pub fn has(&self, id: Id) -> bool {
         self.peers.contains_key(&id)
+    }
+
+    pub fn has_result(&self) -> bool {
+        self.result.is_some()
+    }
+
+    pub fn warn(&mut self, msg: String) {
+        for peer in self.peers.values_mut() {
+            if peer.shutdown || !peer.sent_warnings.insert(msg.clone()) {
+                continue;
+            }
+            if peer.ready {
+                peer.send(notification(
+                    "window/showMessage",
+                    json!({"type": 2, "message": msg}),
+                ));
+            } else {
+                peer.pending_warnings.push(msg.clone());
+            }
+        }
     }
 
     pub fn attach(&mut self, id: Id, mut peer: Peer) {
@@ -350,6 +374,14 @@ impl Group {
                         json!({"registrations":registrations}),
                     );
                     self.notify_request(id, replay);
+                }
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    for msg in std::mem::take(&mut peer.pending_warnings) {
+                        peer.send(notification(
+                            "window/showMessage",
+                            json!({"type": 2, "message": msg}),
+                        ));
+                    }
                 }
                 return;
             }

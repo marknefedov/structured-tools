@@ -142,6 +142,7 @@ impl Group {
         json!({
             "pid": self.pid,
             "server": self.server_name(),
+            "executable": simplified(Path::new(&self.command[0])),
             "root": simplified(&self.workspace_root),
             "editors": self.peers.len(),
             "encoding": self.encoding().as_str(),
