@@ -294,7 +294,7 @@ impl Router {
             .clone()
             .or_else(|| {
                 self.registry
-                    .spec_by_executable(Path::new(&g.command[0]))
+                    .spec_by_command(&g.command)
                     .map(|s| s.name.clone())
             })
             .or_else(|| g.server_name().map(str::to_owned))
@@ -481,7 +481,7 @@ impl Router {
                 if g.private {
                     continue;
                 }
-                let spec = self.registry.spec_by_executable(Path::new(&g.command[0]));
+                let spec = self.registry.spec_by_command(&g.command);
                 let role = g
                     .agent
                     .role
@@ -548,7 +548,7 @@ impl Router {
                         "editor buffer exceeds 4 MiB"
                     );
                     let language_id = doc["languageId"].as_str().map(str::to_owned);
-                    let spec = self.registry.spec_by_executable(Path::new(&g.command[0]));
+                    let spec = self.registry.spec_by_command(&g.command);
                     let name = g
                         .agent
                         .name

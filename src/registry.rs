@@ -11,7 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-mod generated;
+mod catalog;
+use catalog::SERVERS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -84,7 +85,7 @@ impl ServerSpec {
     }
 
     pub fn language_id_for(&self, path: &Path) -> Option<&str> {
-        // Generated entries distinguish exact filenames from extensions. The
+        // Built-ins distinguish exact filenames from extensions. The
         // original user configuration format uses one map for both.
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
             if let Some(filenames) = self.filenames {
@@ -500,29 +501,36 @@ impl Registry {
             .map(|s| s.name.as_str())
     }
 
-    pub fn spec_by_executable(&self, executable: &Path) -> Option<&ServerSpec> {
-        let stem = executable
-            .file_stem()
-            .and_then(|s| s.to_str())?
-            .to_ascii_lowercase();
-        let full = executable
-            .file_name()
-            .and_then(|s| s.to_str())?
-            .to_ascii_lowercase();
-        self.servers.values().find(|s| {
-            s.enabled
-                && s.command.first().is_some_and(|c| {
-                    let c_low = Path::new(c)
-                        .file_stem()
-                        .and_then(|x| x.to_str())
-                        .unwrap_or(c)
-                        .to_ascii_lowercase();
-                    c_low == stem
-                        || c_low == full
-                        || s.name.eq_ignore_ascii_case(&stem)
-                        || s.fallback == Some(&stem)
-                })
-        })
+    pub fn spec_by_command(&self, command: &[OsString]) -> Option<&ServerSpec> {
+        let executable = Path::new(command.first()?);
+        let stem = executable.file_stem()?.to_str()?;
+        let full = executable.file_name()?.to_str()?;
+        // A launcher can serve more than one language mode (Ada and GPR).
+        // Prefer matching arguments, but allow editors to pass extra flags.
+        self.servers
+            .values()
+            .filter(|s| {
+                s.enabled
+                    && s.command.first().is_some_and(|c| {
+                        let program = Path::new(c)
+                            .file_stem()
+                            .and_then(|x| x.to_str())
+                            .unwrap_or(c);
+                        program.eq_ignore_ascii_case(stem)
+                            || program.eq_ignore_ascii_case(full)
+                            || s.name.eq_ignore_ascii_case(stem)
+                            || s.fallback.is_some_and(|f| f.eq_ignore_ascii_case(stem))
+                    })
+            })
+            .min_by_key(|s| {
+                (
+                    s.command[1..]
+                        .iter()
+                        .map(std::ffi::OsStr::new)
+                        .ne(command[1..].iter().map(OsString::as_os_str)),
+                    !s.name.eq_ignore_ascii_case(stem),
+                )
+            })
     }
 
     pub fn servers_for_file(&self, file: &Path, requested: Option<&str>) -> Result<FileServers> {
@@ -539,7 +547,10 @@ impl Registry {
                 }
             })?;
             let spec = &self.servers[key];
-            ensure!(spec.enabled, "language server {key:?} is disabled");
+            ensure!(
+                spec.enabled,
+                "language server {key:?} is disabled; set servers.{key}.enabled to true in config"
+            );
             let language_id = spec
                 .language_id_for(file)
                 .map(str::to_owned)
@@ -632,7 +643,10 @@ impl Registry {
             .canonical_name(name)
             .ok_or_else(|| format!("unknown language server {name:?}"))?;
         let spec = &self.servers[key];
-        ensure!(spec.enabled, "language server {key:?} is disabled");
+        ensure!(
+            spec.enabled,
+            "language server {key:?} is disabled; set servers.{key}.enabled to true in config"
+        );
         let target_dir = dir.unwrap_or(&self.root);
         let workspace_root = spec
             .workspace_root(target_dir, &self.root)
@@ -680,10 +694,15 @@ impl Registry {
     }
 
     pub fn fallback_language_id(&self, path: &Path) -> String {
-        for spec in self.servers.values() {
-            if let Some(id) = spec.language_id_for(path) {
-                return id.to_owned();
-            }
+        if let Some((_, id)) = self
+            .servers
+            .values()
+            .filter(|s| s.enabled)
+            .filter_map(|s| Some((s, s.language_id_for(path)?)))
+            .filter(|(s, _)| !s.require_marker || s.workspace_root(path, &self.root).is_some())
+            .min_by_key(|(s, _)| (s.role == Role::Auxiliary, std::cmp::Reverse(s.priority)))
+        {
+            return id.to_owned();
         }
         path.extension()
             .or_else(|| path.file_name())
@@ -932,7 +951,7 @@ pub fn find_executable(key: &str) -> Result<PathBuf> {
         .and_then(|s| s.to_str())
         .unwrap_or(key)
         .to_ascii_lowercase();
-    let builtin = builtins().find(|b| {
+    let builtin = SERVERS.iter().find(|b| {
         b.name == key_stem || b.aliases.iter().any(|a| a.eq_ignore_ascii_case(&key_stem))
     });
 
@@ -1229,166 +1248,9 @@ fn string_list(val: &Value, label: &str) -> Result<Vec<String>> {
         .collect()
 }
 
-struct Builtin {
-    name: &'static str,
-    command: &'static [&'static str],
-    fallback: Option<&'static str>,
-    filenames: Option<&'static [(&'static str, &'static str)]>,
-    languages: &'static [(&'static str, &'static str)],
-    markers: &'static [&'static str],
-    require_marker: bool,
-    role: Role,
-    priority: i32,
-    aliases: &'static [&'static str],
-}
-
-impl Builtin {
-    const fn generated(
-        name: &'static str,
-        command: &'static [&'static str],
-        extensions: &'static [(&'static str, &'static str)],
-        filenames: &'static [(&'static str, &'static str)],
-        roots: &'static [&'static str],
-        priority: i32,
-    ) -> Self {
-        Self {
-            filenames: Some(filenames),
-            ..b(
-                name,
-                command,
-                extensions,
-                roots,
-                false,
-                Role::Primary,
-                priority,
-                &[],
-            )
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-const fn b(
-    name: &'static str,
-    command: &'static [&'static str],
-    languages: &'static [(&'static str, &'static str)],
-    markers: &'static [&'static str],
-    require_marker: bool,
-    role: Role,
-    priority: i32,
-    aliases: &'static [&'static str],
-) -> Builtin {
-    Builtin {
-        name,
-        command,
-        fallback: None,
-        filenames: None,
-        languages,
-        markers,
-        require_marker,
-        role,
-        priority,
-        aliases,
-    }
-}
-
-const JS_TS: &[(&str, &str)] = &[
-    ("ts", "typescript"),
-    ("cts", "typescript"),
-    ("mts", "typescript"),
-    ("tsx", "typescriptreact"),
-    ("js", "javascript"),
-    ("cjs", "javascript"),
-    ("mjs", "javascript"),
-    ("jsx", "javascriptreact"),
-];
-const PYTHON: &[(&str, &str)] = &[("py", "python"), ("pyi", "python")];
-const C_CPP: &[(&str, &str)] = &[
-    ("c", "c"),
-    ("cc", "cpp"),
-    ("cpp", "cpp"),
-    ("cxx", "cpp"),
-    ("h", "cpp"),
-    ("hh", "cpp"),
-    ("hpp", "cpp"),
-    ("hxx", "cpp"),
-];
-const BIOME_LANGS: &[(&str, &str)] = &[
-    ("ts", "typescript"),
-    ("cts", "typescript"),
-    ("mts", "typescript"),
-    ("tsx", "typescriptreact"),
-    ("js", "javascript"),
-    ("cjs", "javascript"),
-    ("mjs", "javascript"),
-    ("jsx", "javascriptreact"),
-    ("json", "json"),
-    ("jsonc", "jsonc"),
-    ("css", "css"),
-];
-
-#[rustfmt::skip]
-const CURATED: &[Builtin] = &[
-    b("rust-analyzer", &["rust-analyzer"], &[("rs", "rust")], &["Cargo.toml"], false, Role::Primary, 100, &[]),
-    b("gopls", &["gopls"], &[("go", "go")], &["go.work", "go.mod"], false, Role::Primary, 100, &[]),
-    b("basedpyright-langserver", &["basedpyright-langserver", "--stdio"], PYTHON, &["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"], false, Role::Primary, 100, &["basedpyright"]),
-    b("pyright-langserver", &["pyright-langserver", "--stdio"], PYTHON, &["pyrightconfig.json", "pyproject.toml", "setup.py", "requirements.txt"], false, Role::Primary, 90, &["pyright"]),
-    b("ty", &["ty", "server"], PYTHON, &["ty.toml", "pyproject.toml"], false, Role::Primary, 85, &[]),
-    b("pylsp", &["pylsp"], PYTHON, &["pyproject.toml", "setup.py"], false, Role::Primary, 70, &[]),
-    b("jedi-language-server", &["jedi-language-server"], PYTHON, &["pyproject.toml", "setup.py"], false, Role::Primary, 60, &[]),
-    b("ruff", &["ruff", "server"], PYTHON, &["ruff.toml", ".ruff.toml", "pyproject.toml"], false, Role::Auxiliary, 50, &[]),
-    b("vtsls", &["vtsls", "--stdio"], JS_TS, &["pnpm-workspace.yaml", "tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 100, &[]),
-    b("typescript-language-server", &["typescript-language-server", "--stdio"], JS_TS, &["pnpm-workspace.yaml", "tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 90, &["tsserver"]),
-    b("biome", &["biome", "lsp-proxy"], BIOME_LANGS, &["biome.json", "biome.jsonc"], true, Role::Auxiliary, 50, &[]),
-    b("vscode-eslint-language-server", &["vscode-eslint-language-server", "--stdio"], JS_TS, &["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml"], true, Role::Auxiliary, 40, &["eslint"]),
-    b("clangd", &["clangd"], C_CPP, &["compile_commands.json", "CMakeLists.txt", ".clangd"], false, Role::Primary, 100, &[]),
-    b("postgres-language-server", &["postgres-language-server", "lsp-proxy"], &[("sql", "sql")], &["postgres-language-server.jsonc"], false, Role::Primary, 100, &["postgres"]),
-    b("sqls", &["sqls"], &[("sql", "sql")], &[], false, Role::Primary, 90, &[]),
-    b("sql-language-server", &["sql-language-server", "up", "--method", "stdio"], &[("sql", "sql")], &[], false, Role::Primary, 80, &[]),
-    b("zls", &["zls"], &[("zig", "zig")], &["build.zig"], false, Role::Primary, 100, &[]),
-    b("lua-language-server", &["lua-language-server"], &[("lua", "lua")], &[".luarc.json", ".luarc.jsonc"], false, Role::Primary, 100, &["lua"]),
-    b("csharp-ls", &["csharp-ls"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 90, &[]),
-    b("omnisharp", &["omnisharp", "--languageserver"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 80, &[]),
-    b("jdtls", &["jdtls"], &[("java", "java")], &["settings.gradle.kts", "settings.gradle", "pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 100, &[]),
-    // Zed and mise use kotlin-lsp. Mason exposes JetBrains' upstream executable.
-    Builtin {
-        fallback: Some("intellij-server"),
-        ..b("kotlin-lsp", &["kotlin-lsp", "--stdio"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 105, &["intellij-server"])
-    },
-    b("kotlin-language-server", &["kotlin-language-server"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "build.gradle.kts"], false, Role::Primary, 100, &[]),
-    b("sourcekit-lsp", &["sourcekit-lsp"], &[("swift", "swift")], &["Package.swift"], false, Role::Primary, 100, &[]),
-    b("ruby-lsp", &["ruby-lsp"], &[("rb", "ruby")], &["Gemfile"], false, Role::Primary, 100, &[]),
-    b("solargraph", &["solargraph", "stdio"], &[("rb", "ruby")], &["Gemfile"], false, Role::Primary, 80, &[]),
-    b("intelephense", &["intelephense", "--stdio"], &[("php", "php")], &["composer.json"], false, Role::Primary, 100, &[]),
-    b("phpactor", &["phpactor", "language-server"], &[("php", "php")], &["composer.json"], false, Role::Primary, 80, &[]),
-    b("elixir-ls", &["elixir-ls"], &[("ex", "elixir"), ("exs", "elixir")], &["mix.exs"], false, Role::Primary, 90, &[]),
-    b("nextls", &["nextls", "--stdio"], &[("ex", "elixir"), ("exs", "elixir")], &["mix.exs"], false, Role::Primary, 80, &[]),
-    b("svelteserver", &["svelteserver", "--stdio"], &[("svelte", "svelte")], &["svelte.config.js", "svelte.config.ts", "package.json"], false, Role::Primary, 100, &[]),
-    b("vue-language-server", &["vue-language-server", "--stdio"], &[("vue", "vue")], &["tsconfig.json", "package.json"], false, Role::Primary, 100, &[]),
-    b("vscode-html-language-server", &["vscode-html-language-server", "--stdio"], &[("html", "html"), ("htm", "html")], &[], false, Role::Primary, 100, &["html"]),
-    b("vscode-css-language-server", &["vscode-css-language-server", "--stdio"], &[("css", "css"), ("scss", "scss"), ("less", "less")], &[], false, Role::Primary, 100, &["css"]),
-    b("vscode-json-language-server", &["vscode-json-language-server", "--stdio"], &[("json", "json"), ("jsonc", "jsonc")], &[], false, Role::Primary, 100, &["json"]),
-    b("yaml-language-server", &["yaml-language-server", "--stdio"], &[("yaml", "yaml"), ("yml", "yaml")], &[], false, Role::Primary, 100, &["yaml"]),
-    b("taplo", &["taplo", "lsp", "stdio"], &[("toml", "toml")], &[], false, Role::Primary, 100, &[]),
-    b("bash-language-server", &["bash-language-server", "start"], &[("sh", "shellscript"), ("bash", "shellscript")], &[], false, Role::Primary, 100, &[]),
-    b("terraform-ls", &["terraform-ls", "serve"], &[("tf", "terraform"), ("tfvars", "terraform")], &[".terraform.lock.hcl"], false, Role::Primary, 100, &[]),
-    b("nil", &["nil"], &[("nix", "nix")], &["flake.nix"], false, Role::Primary, 100, &[]),
-    b("nixd", &["nixd"], &[("nix", "nix")], &["flake.nix"], false, Role::Primary, 90, &[]),
-    b("docker-langserver", &["docker-langserver", "--stdio"], &[("dockerfile", "dockerfile")], &[], false, Role::Primary, 100, &[]),
-    b("graphql-lsp", &["graphql-lsp", "server", "-m", "stream"], &[("graphql", "graphql"), ("gql", "graphql")], &[], false, Role::Primary, 100, &[]),
-    b("protols", &["protols"], &[("proto", "proto")], &[], false, Role::Primary, 100, &[]),
-    b("marksman", &["marksman", "server"], &[("md", "markdown")], &[], false, Role::Primary, 100, &[]),
-    b("ocamllsp", &["ocamllsp"], &[("ml", "ocaml"), ("mli", "ocaml")], &["dune-project"], false, Role::Primary, 100, &[]),
-    b("haskell-language-server-wrapper", &["haskell-language-server-wrapper", "--lsp"], &[("hs", "haskell")], &["stack.yaml", "cabal.project"], false, Role::Primary, 100, &["hls"]),
-    b("dart", &["dart", "language-server", "--protocol=lsp"], &[("dart", "dart")], &["pubspec.yaml"], false, Role::Primary, 100, &[]),
-];
-
-fn builtins() -> impl Iterator<Item = &'static Builtin> {
-    CURATED.iter().chain(generated::SERVERS)
-}
-
 fn builtin_catalog() -> BTreeMap<String, ServerSpec> {
-    builtins()
+    SERVERS
+        .iter()
         .map(|b| {
             (
                 b.name.to_owned(),
@@ -1396,7 +1258,7 @@ fn builtin_catalog() -> BTreeMap<String, ServerSpec> {
                     name: b.name.to_owned(),
                     command: b.command.iter().map(|s| (*s).to_owned()).collect(),
                     fallback: b.fallback,
-                    filenames: b.filenames,
+                    filenames: Some(b.filenames),
                     languages: b
                         .languages
                         .iter()
@@ -1407,7 +1269,7 @@ fn builtin_catalog() -> BTreeMap<String, ServerSpec> {
                     role: b.role,
                     priority: b.priority,
                     initialization_options: None,
-                    enabled: true,
+                    enabled: b.enabled,
                     aliases: b.aliases,
                 },
             )
@@ -1465,30 +1327,208 @@ mod tests {
     #[test]
     fn catalog_has_unique_ids_aliases_and_direct_launchers() {
         let mut names = BTreeSet::new();
-        for server in builtins() {
+        let mut priorities = BTreeSet::new();
+        for server in SERVERS {
             for name in std::iter::once(server.name).chain(server.aliases.iter().copied()) {
-                assert!(names.insert(name.to_ascii_lowercase()), "duplicate {name}");
+                assert_eq!(name, name.to_ascii_lowercase());
+                assert!(names.insert(name), "duplicate {name}");
             }
-            assert_eq!(server.command[0].to_ascii_lowercase(), server.name);
+            assert!(server.priority < 110, "must yield to custom servers");
+            assert!(server.markers.iter().all(|m| !m.is_empty()
+                && *m != ".git"
+                && !m.contains(['*', '?', '[', '/', '\\'])
+                && !m.contains("..")));
+            assert!(!server.command.is_empty());
             assert!(
-                !server.languages.is_empty() || server.filenames.is_some_and(|f| !f.is_empty())
+                !server.languages.is_empty() || !server.filenames.is_empty(),
+                "{}",
+                server.name
+            );
+            assert!(
+                !server.require_marker || !server.markers.is_empty(),
+                "{}",
+                server.name
+            );
+            for (exact, pairs) in [(false, server.languages), (true, server.filenames)] {
+                let mut keys = BTreeSet::new();
+                for &(key, id) in pairs {
+                    assert!(!key.is_empty() && !id.is_empty());
+                    assert_eq!(key.to_ascii_lowercase(), key);
+                    assert!(keys.insert(key), "duplicate {key} in {}", server.name);
+                    if server.enabled && server.role == Role::Primary {
+                        assert!(
+                            priorities.insert((exact, key, server.priority)),
+                            "ambiguous priority for {key} in {}",
+                            server.name
+                        );
+                    }
+                }
+            }
+            for exe in std::iter::once(server.command[0]).chain(server.fallback) {
+                assert!(
+                    !exe.is_empty()
+                        && exe
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
+                    "{exe}"
+                );
+                assert!(!matches!(
+                    exe,
+                    "sh" | "cmd"
+                        | "bash"
+                        | "powershell"
+                        | "pwsh"
+                        | "python"
+                        | "python3"
+                        | "node"
+                        | "env"
+                        | "npx"
+                        | "uvx"
+                        | "ncat"
+                        | "pixi"
+                        | "java"
+                        | "dotnet"
+                        | "julia"
+                        | "npm"
+                        | "cargo"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn preferred_servers_route_by_language_with_competing_binaries_installed() {
+        let tmp = TempDir::new("preferred");
+        let bin = tmp.0.join("bin");
+        let root = tmp.0.join("repo");
+        fs::create_dir(&root).unwrap();
+        for server in SERVERS {
+            make_exe(&bin, server.command[0]);
+        }
+        let reg = Registry::load_with_env(
+            &root,
+            Env {
+                path: Some(env::join_paths([bin]).unwrap()),
+                ..Env::default()
+            },
+        )
+        .unwrap();
+        for (file, id, launcher) in [
+            ("Package.swift", "swift", "sourcekit-lsp"),
+            ("server.ex", "elixir", "expert --stdio"),
+            ("mix.exs", "elixir", "expert --stdio"),
+            ("app.erl", "erlang", "elp server"),
+            ("app.hrl", "erlang", "elp server"),
+            ("main.gleam", "gleam", "gleam lsp"),
+            ("main.zig", "zig", "zls"),
+            ("build.zig.zon", "zig", "zls"),
+            ("main.go", "go", "gopls"),
+            ("go.mod", "go.mod", "gopls"),
+            ("go.work", "go.work", "gopls"),
+            ("go.sum", "go.sum", "gopls"),
+            ("index.ts", "typescript", "vtsls --stdio"),
+            ("index.tsx", "typescriptreact", "vtsls --stdio"),
+            ("index.js", "javascript", "vtsls --stdio"),
+            ("index.jsx", "javascriptreact", "vtsls --stdio"),
+            ("Main.java", "java", "jdtls"),
+            ("Main.kt", "kotlin", "kotlin-lsp --stdio"),
+            ("build.gradle.kts", "kotlin", "kotlin-lsp --stdio"),
+            ("main.cpp", "cpp", "clangd"),
+            ("main.hpp", "cpp", "clangd"),
+            ("main.c", "c", "clangd"),
+            (
+                "Dockerfile",
+                "dockerfile",
+                "docker-language-server start --stdio",
+            ),
+            (
+                "compose.yaml",
+                "dockercompose",
+                "docker-language-server start --stdio",
+            ),
+            ("workflow.yml", "yaml", "yaml-language-server --stdio"),
+            ("index.html", "html", "vscode-html-language-server --stdio"),
+        ] {
+            let path = root.join(file);
+            let server = reg.servers_for_file(&path, None).unwrap().primary;
+            let mut command = launcher.split_whitespace();
+            assert_eq!(server.name, command.next().unwrap(), "{file}");
+            assert_eq!(server.command[1..], command.collect::<Vec<_>>(), "{file}");
+            assert_eq!(server.language_id, id, "{file}");
+            assert_eq!(reg.fallback_language_id(&path), id, "{file}");
+            assert_eq!(
+                reg.spec_by_command(&server.command).unwrap().name,
+                server.name
             );
         }
-        for server in generated::SERVERS {
-            assert!(!matches!(
-                server.name,
-                "sh" | "cmd"
-                    | "bash"
-                    | "powershell"
-                    | "pwsh"
-                    | "python"
-                    | "python3"
-                    | "node"
-                    | "env"
-                    | "npx"
-                    | "uvx"
-            ));
+        for (file, name) in [
+            ("main.adb", "ada_language_server"),
+            ("project.gpr", "ada-gpr-language-server"),
+        ] {
+            let server = reg
+                .servers_for_file(&root.join(file), None)
+                .unwrap()
+                .primary;
+            assert_eq!(reg.spec_by_command(&server.command).unwrap().name, name);
         }
+        for file in ["go", "py", "ts", "other.mod"] {
+            assert!(
+                reg.servers_for_file(&root.join(file), None).is_err(),
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_typescript_opt_in_and_project_specific_servers() {
+        let tmp = TempDir::new("js");
+        let bin = tmp.0.join("bin");
+        let root = tmp.0.join("repo");
+        let sub = root.join("app");
+        fs::create_dir_all(&sub).unwrap();
+        let path = sub.join("main.mts");
+        let config = tmp.0.join("user.json");
+        let load = || {
+            Registry::load_with_env(
+                &root,
+                Env {
+                    path: Some(env::join_paths([&bin]).unwrap()),
+                    user_config: Some(config.clone()),
+                    ..Env::default()
+                },
+            )
+            .unwrap()
+        };
+        for name in ["tsc", "deno", "oxlint", "typescript-language-server"] {
+            make_exe(&bin, name);
+        }
+        let reg = load();
+        let servers = reg.servers_for_file(&path, None).unwrap();
+        assert_eq!(servers.primary.name, "typescript-language-server");
+        assert!(servers.auxiliaries.is_empty());
+        assert!(reg.resolve_by_name("tsc", None).is_err());
+        make_exe(&bin, "tsgo");
+        let preview = load().servers_for_file(&path, None).unwrap().primary;
+        assert_eq!(preview.name, "tsgo");
+        assert_eq!(preview.command[1..], ["--lsp", "--stdio"]);
+        make_exe(&bin, "vtsls");
+        fs::write(&config, r#"{"servers":{"tsc":{"enabled":true}}}"#).unwrap();
+        let reg = load();
+        let stable = reg.servers_for_file(&path, None).unwrap().primary;
+        assert_eq!(stable.name, "tsc");
+        assert_eq!(stable.command[1..], ["--lsp", "--stdio"]);
+        fs::write(sub.join("deno.jsonc"), "{}").unwrap();
+        fs::write(sub.join(".oxlintrc.json"), "{}").unwrap();
+        let servers = reg.servers_for_file(&path, None).unwrap();
+        assert_eq!(servers.primary.name, "deno");
+        assert_eq!(servers.primary.workspace_root, sub);
+        assert_eq!(servers.primary.command[1..], ["lsp"]);
+        assert_eq!(servers.auxiliaries.len(), 1);
+        assert_eq!(servers.auxiliaries[0].name, "oxlint");
+        assert_eq!(servers.auxiliaries[0].command[1..], ["--lsp"]);
+        let outside = reg.servers_for_file(&root.join("main.cjs"), None).unwrap();
+        assert_eq!(outside.primary.name, "tsc");
+        assert!(outside.auxiliaries.is_empty());
     }
 
     #[test]
@@ -1516,7 +1556,10 @@ mod tests {
             assert_eq!(server.language_id, "kotlin");
             assert_eq!(server.command[0], normalize_abs(&exe).unwrap());
             assert_eq!(server.command[1..], ["--stdio"]);
-            assert_eq!(reg.spec_by_executable(&exe).unwrap().name, server.name);
+            assert_eq!(
+                reg.spec_by_command(&server.command).unwrap().name,
+                server.name
+            );
             assert_eq!(reg.canonical_name(launcher), Some("kotlin-lsp"));
         }
 
@@ -1538,7 +1581,7 @@ mod tests {
     }
 
     #[test]
-    fn generated_server_uses_helix_arguments_filenames_and_roots() {
+    fn catalog_matches_arguments_exact_filenames_and_roots() {
         let tmp = TempDir::new("catalog");
         let root = tmp.0.join("repo");
         let bin = tmp.0.join("bin");

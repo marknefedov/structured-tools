@@ -147,11 +147,13 @@ fn fake() {
             }
             "workspace/didChangeWatchedFiles" => {
                 if Path::new("record_watched").exists() {
+                    // The reader treats the final filename as a ready signal.
                     fs::write(
-                        "watched.json",
+                        "watched.tmp",
                         serde_json::to_string(&params["changes"]).unwrap(),
                     )
                     .unwrap();
+                    fs::rename("watched.tmp", "watched.json").unwrap();
                 }
                 continue;
             }

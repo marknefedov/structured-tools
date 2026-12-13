@@ -77,7 +77,28 @@ Configure `structured-tools` **once** as an MCP server—it automatically discov
 6. **Live proxied editor sessions:** Any custom language server launched by an editor through `structured-tools lsp -- <server>` is automatically adopted for its open files and sibling files of the same extension—even with zero config.
 
 #### Built-in catalog & multi-LSP support
-`structured-tools` embeds a [generated catalog](src/registry/generated.rs) alongside [curated entries](src/registry.rs). It discovers installed servers offline. Run the MCP `status` tool to see which executables it found. Your editor or package manager handles installation and updates.
+The [built-in registry](src/registry/catalog.rs) ships with `structured-tools`. Discovery is offline. The MCP `status` tool lists enabled servers whose executables it can find. Your editor or package manager handles installation and updates.
+
+| Language | Preferred command | Alternatives |
+|---|---|---|
+| Swift | `sourcekit-lsp` | |
+| Elixir | [`expert --stdio`](https://github.com/expert-lsp/expert) | `elixir-ls`, `nextls --stdio` |
+| Erlang | [`elp server`](https://whatsapp.github.io/erlang-language-platform/docs/get-started/cli/) | `erlang_ls --transport stdio` |
+| Gleam | `gleam lsp` | |
+| Zig | `zls` | |
+| Go | `gopls` | |
+| JavaScript and TypeScript | `vtsls --stdio` | `tsgo --lsp --stdio`, `typescript-language-server --stdio` |
+| Java | `jdtls` | |
+| Kotlin | `kotlin-lsp --stdio` | `intellij-server --stdio`, `kotlin-language-server` |
+| C and C++ | `clangd` | |
+
+**Native TypeScript.** [TypeScript 7](https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/) ships `tsc --lsp --stdio`. Older compilers use the same executable name and lack LSP support. If your `tsc` is version 7 or newer, enable it in `config.json` to prefer it over `vtsls` for both JavaScript and TypeScript.
+
+```json
+{ "servers": { "tsc": { "enabled": true } } }
+```
+
+Inside a project with `deno.json` or `deno.jsonc`, an installed `deno lsp` takes precedence. Oxlint joins diagnostics and code actions only when an Oxlint config is present. Entries marked `enabled: false` in the registry require the same opt-in as `tsc` before selecting them by name. Some require extra setup, such as a TypeScript SDK path in `initialization_options.typescript.tsdk` for Astro.
 
 For Kotlin, the broker prefers JetBrains' `kotlin-lsp --stdio` and also recognizes Mason's `intellij-server --stdio` under the same server name. It falls back to the community `kotlin-language-server`. To select that server explicitly, pass `"server": "kotlin-language-server"`. When configuring the editor proxy, pass the actual installed executable and its arguments, e.g. `structured-tools lsp -- kotlin-lsp --stdio`.
 
@@ -303,20 +324,19 @@ Every mutation is serialized inside the broker and fully validated before anythi
 
 Create a `feature/<name>` branch from `master` and open a pull request back to `master`.
 
-### Updating the language server catalog
+### Maintaining the language server registry
 
-Run `python3 scripts/sync_catalog.py` with Python 3.11+ to refresh the generated Rust file. The [weekly workflow](.github/workflows/update-catalog.yml) opens or updates a PR only when that file changes. It dispatches the full CI matrix on the update branch. After all four platforms pass, CI merges the tested commit if the PR head still matches and branch protection allows it. GitHub Actions must be allowed to create pull requests in the repository settings.
+Edit [`src/registry/catalog.rs`](src/registry/catalog.rs) directly. The initial review covered [Mason’s LSP packages](https://github.com/mason-org/mason-registry/releases/tag/2026-12-13-sleepy-rule) ([Apache-2.0](https://github.com/mason-org/mason-registry/blob/main/LICENSE)) and [Helix’s full language server configuration](https://github.com/helix-editor/helix/blob/ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4/languages.toml) ([MPL-2.0](https://github.com/helix-editor/helix/blob/ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4/LICENSE)), including unbound launchers. These were one-time sources. No build, CI job or runtime process fetches or refreshes the registry.
 
-The generator matches executables from [Mason's LSP packages](https://github.com/mason-org/mason-registry) ([Apache-2.0](https://github.com/mason-org/mason-registry/blob/main/LICENSE)) to commands in [Helix's languages.toml](https://github.com/helix-editor/helix/blob/master/languages.toml) ([MPL-2.0](https://github.com/helix-editor/helix/blob/master/LICENSE)). It imports arguments, language IDs, literal filenames, extensions and root markers. It skips wildcard patterns, installation recipes and editor-specific settings. A few explicit mappings cover launchers that Helix leaves disabled by default.
-
-The generator excludes server IDs in the curated table. Use that table for alternate executable names such as Kotlin's, auxiliary roles and required markers. Regenerate after adding a curated entry. User and trusted project overrides apply after both tables.
+1. Check the upstream project's current stdio command and document the source in the PR. Prefer maintained first-party servers when they work headlessly. Use direct launchers for installed servers. Leave installation recipes, shell snippets and socket bridges such as Godot's `ncat` connection to explicit user configuration.
+2. Add an alphabetical `server(command, extensions, root_markers, priority)` entry. Use lowercase keys for extensions and exact `filenames`. Keep root markers literal and built-in priorities below the default user priority of 110.
+3. Set `role: Role::Auxiliary` for complementary tools. Use `require_marker: true` for project-specific tools or `enabled: false` for explicit opt-ins. Test competing executables, fallback behavior and ambiguous filename matches with `cargo test --locked registry::tests`.
 
 ### Running checks
 
 Run the full check suite locally:
 
 ```sh
-python3 -B -m unittest discover -s scripts
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
