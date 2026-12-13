@@ -81,12 +81,16 @@ pub fn selection(s: &Value) -> Result<Value> {
 }
 
 pub fn with_source(text: &str, encoding: PositionEncoding, mut symbol: Value) -> Result<Value> {
+    let start_pos = &symbol["range"]["start"];
+    let end_pos = &symbol["range"]["end"];
     let start = encoding
-        .offset(text, &symbol["range"]["start"])
+        .offset(text, start_pos)
         .ok_or("invalid symbol start")?;
-    let end = encoding
-        .offset(text, &symbol["range"]["end"])
-        .ok_or("invalid symbol end")?;
+    let end = encoding.offset(text, end_pos).ok_or("invalid symbol end")?;
+    ensure!(
+        start <= end && coord(start_pos) <= coord(end_pos),
+        "invalid symbol range"
+    );
     symbol["source"] = json!(text.get(start..end).ok_or("invalid symbol range")?);
     Ok(symbol)
 }
@@ -109,9 +113,19 @@ pub fn contains(range: &Value, inner: &Value) -> bool {
 }
 
 pub fn intersects(range: &Value, inner: &Value) -> bool {
-    contains(range, inner)
-        || (coord(&range["start"]) < coord(&inner["end"])
-            && coord(&inner["start"]) < coord(&range["end"]))
+    if let (Some(rs), Some(re), Some(is), Some(ie)) = (
+        coord(&range["start"]),
+        coord(&range["end"]),
+        coord(&inner["start"]),
+        coord(&inner["end"]),
+    ) {
+        if rs > re || is > ie {
+            return false;
+        }
+        (rs <= is && ie <= re) || (rs < ie && is < re)
+    } else {
+        false
+    }
 }
 
 fn enrich(src: &Source, rows: &[Value], mut row: Value, depth: u64, body: bool) -> Result<Value> {
@@ -370,5 +384,85 @@ mod tests {
         assert_eq!(parsed, vec![12, 23, 5]);
         assert!(parse_kinds(Some(&json!([0]))).is_err());
         assert!(parse_kinds(Some(&json!(["nonsense"]))).is_err());
+    }
+
+    #[test]
+    fn with_source_clamps_past_eol_accepts_exclusive_eof_and_rejects_invalid() {
+        let sym = |start_l: u32, start_c: u32, end_l: u32, end_c: u32| {
+            json!({
+                "name": "f",
+                "range": {
+                    "start": {"line": start_l, "character": start_c},
+                    "end": {"line": end_l, "character": end_c}
+                }
+            })
+        };
+        // Past-EOL character clamps before \r\n and at EOF.
+        assert_eq!(
+            with_source(
+                "fn f() {}\r\nfn g() {}",
+                PositionEncoding::Utf16,
+                sym(0, 0, 0, u32::MAX)
+            )
+            .unwrap()["source"],
+            "fn f() {}"
+        );
+        assert_eq!(
+            with_source(
+                "fn f() {}\nfn g() {}",
+                PositionEncoding::Utf16,
+                sym(1, 0, 1, u32::MAX)
+            )
+            .unwrap()["source"],
+            "fn g() {}"
+        );
+        // Exclusive EOF {line: line_count, character: 0} without trailing \n.
+        assert_eq!(
+            with_source(
+                "fn f() {}\nfn g() {}",
+                PositionEncoding::Utf16,
+                sym(1, 0, 2, 0)
+            )
+            .unwrap()["source"],
+            "fn g() {}"
+        );
+        // Reject mid-surrogate-pair (UTF-16), mid-UTF-8-char (UTF-8), inverted, and out-of-range lines.
+        assert!(with_source("🦀 fn", PositionEncoding::Utf16, sym(0, 1, 0, 4)).is_err());
+        assert!(with_source("🦀 fn", PositionEncoding::Utf8, sym(0, 2, 0, 4)).is_err());
+        assert!(with_source("abc", PositionEncoding::Utf16, sym(0, 2, 0, 1)).is_err());
+        assert!(with_source("abc", PositionEncoding::Utf16, sym(0, 10, 0, 5)).is_err());
+        assert!(with_source("abc", PositionEncoding::Utf16, sym(1, 0, 0, 3)).is_err());
+        assert!(with_source("abc", PositionEncoding::Utf16, sym(5, 0, 5, 1)).is_err());
+    }
+
+    #[test]
+    fn intersects_handles_valid_and_malformed_ranges() {
+        let r = |sl: u32, sc: u32, el: u32, ec: u32| json!({"start":{"line":sl,"character":sc},"end":{"line":el,"character":ec}});
+        // Overlapping and contained ranges.
+        assert!(intersects(&r(0, 0, 0, 5), &r(0, 3, 0, 8)));
+        assert!(intersects(&r(0, 3, 0, 8), &r(0, 0, 0, 5)));
+        assert!(intersects(&r(0, 0, 2, 0), &r(0, 5, 1, 2)));
+        assert!(intersects(&r(0, 0, 0, 5), &r(0, 5, 0, 5)));
+        assert!(intersects(&r(0, 5, 0, 5), &r(0, 5, 0, 5)));
+        // Touching half-open and disjoint ranges do not intersect.
+        assert!(!intersects(&r(0, 0, 0, 5), &r(0, 5, 0, 10)));
+        assert!(!intersects(&r(0, 5, 0, 10), &r(0, 0, 0, 5)));
+        assert!(!intersects(&r(0, 0, 0, 3), &r(0, 5, 0, 8)));
+        assert!(!intersects(&r(0, 5, 0, 8), &r(0, 0, 0, 3)));
+        // Reversed ranges must return false.
+        assert!(!intersects(&r(0, 5, 0, 2), &r(0, 3, 0, 4)));
+        assert!(!intersects(&r(0, 2, 0, 8), &r(0, 7, 0, 3)));
+        // Missing or malformed start/end coordinates must return false (never None < Some(_)).
+        let missing_start = json!({"end":{"line":0,"character":5}});
+        let missing_end = json!({"start":{"line":0,"character":0}});
+        let bad_types = json!({"start":{"line":"0","character":0},"end":{"line":0,"character":5}});
+        let negative = json!({"start":{"line":-1,"character":0},"end":{"line":0,"character":5}});
+        assert!(!intersects(&missing_start, &r(0, 0, 0, 5)));
+        assert!(!intersects(&r(0, 0, 0, 5), &missing_start));
+        assert!(!intersects(&missing_start, &missing_start));
+        assert!(!intersects(&missing_end, &r(0, 0, 0, 5)));
+        assert!(!intersects(&bad_types, &r(0, 0, 0, 5)));
+        assert!(!intersects(&negative, &r(0, 0, 0, 5)));
+        assert!(!intersects(&Value::Null, &r(0, 0, 0, 5)));
     }
 }

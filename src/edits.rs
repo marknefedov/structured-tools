@@ -84,16 +84,18 @@ fn transform(text: &str, edits: &Value, encoding: PositionEncoding) -> Result<St
     let mut changes = vec![];
     for edit in edits.as_array().ok_or("expected text edits")? {
         ensure!(
-            edit.get("annotationId").is_none(),
+            edit.get("annotationId").is_none_or(Value::is_null),
             "annotated edits require review"
         );
+        let start_pos = &edit["range"]["start"];
+        let end_pos = &edit["range"]["end"];
         let start = encoding
-            .offset(text, &edit["range"]["start"])
+            .offset(text, start_pos)
             .ok_or("invalid edit start")?;
-        let end = encoding
-            .offset(text, &edit["range"]["end"])
-            .ok_or("invalid edit end")?;
-        ensure!(start <= end, "reversed edit");
+        let end = encoding.offset(text, end_pos).ok_or("invalid edit end")?;
+        let start_coord = (start_pos["line"].as_u64(), start_pos["character"].as_u64());
+        let end_coord = (end_pos["line"].as_u64(), end_pos["character"].as_u64());
+        ensure!(start <= end && start_coord <= end_coord, "reversed edit");
         let replacement = edit["newText"].as_str().ok_or("missing newText")?;
         changes.push((start, end, replacement));
     }
@@ -199,28 +201,15 @@ pub async fn apply(
     apply_with_preview(pool, src, edit, preview, started, version, guard).await
 }
 
-pub async fn apply_with_preview(
-    pool: &Pool,
-    src: &Source,
-    edit: Value,
-    preview: bool,
-    started: SystemTime,
-    version: i64,
-    guard: Option<OwnedMutexGuard<()>>,
-) -> Result<Value> {
+fn collect_changes(root: &Path, src: &Source, edit: &Value, version: i64) -> Result<Vec<Change>> {
     let mut files = vec![];
-    ensure!(
-        edit.get("changes").is_none() || edit.get("documentChanges").is_none(),
-        "ambiguous edit"
-    );
-    if let Some(changes) = edit["changes"].as_object() {
-        for (uri, edits) in changes {
-            files.push((uri.as_str(), edits, Value::Null));
-        }
-    } else if let Some(changes) = edit["documentChanges"].as_array() {
+    let doc_changes = edit.get("documentChanges").filter(|v| !v.is_null());
+    let plain_changes = edit.get("changes").filter(|v| !v.is_null());
+    if let Some(raw) = doc_changes {
+        let changes = raw.as_array().ok_or("expected documentChanges array")?;
         for change in changes {
             ensure!(
-                change.get("kind").is_none(),
+                change.get("kind").is_none_or(Value::is_null),
                 "resource operations are unsupported"
             );
             let doc = &change["textDocument"];
@@ -231,6 +220,11 @@ pub async fn apply_with_preview(
             );
             files.push((uri, &change["edits"], doc["version"].clone()));
         }
+    } else if let Some(raw) = plain_changes {
+        let changes = raw.as_object().ok_or("expected changes object")?;
+        for (uri, edits) in changes {
+            files.push((uri.as_str(), edits, Value::Null));
+        }
     } else {
         return Err("no workspace edit returned".into());
     }
@@ -238,7 +232,7 @@ pub async fn apply_with_preview(
     let mut paths = HashSet::new();
     let mut changes = vec![];
     for (uri, edits, doc_version) in files {
-        let path = uri_path(&pool.root, uri)?;
+        let path = uri_path(root, uri)?;
         ensure!(
             paths.insert(path.clone()),
             "multiple edits for the same file"
@@ -252,6 +246,19 @@ pub async fn apply_with_preview(
             after: String::new(),
         });
     }
+    Ok(changes)
+}
+
+pub async fn apply_with_preview(
+    pool: &Pool,
+    src: &Source,
+    edit: Value,
+    preview: bool,
+    started: SystemTime,
+    version: i64,
+    guard: Option<OwnedMutexGuard<()>>,
+) -> Result<Value> {
+    let changes = collect_changes(&pool.root, src, &edit, version)?;
     pool.apply(Plan {
         source: src.clone(),
         changes,
@@ -373,6 +380,124 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn transform_clamps_past_eol_accepts_exclusive_eof_and_rejects_invalid() {
+        // Past-EOL character: u32::MAX clamps before \r\n and at EOF without trailing \n.
+        assert_eq!(
+            transform(
+                "abc\r\ndef",
+                &json!([{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":u32::MAX}},"newText":"Z"}]),
+                PositionEncoding::Utf16
+            )
+            .unwrap(),
+            "aZ\r\ndef"
+        );
+        assert_eq!(
+            transform(
+                "abc\ndef",
+                &json!([{"range":{"start":{"line":1,"character":1},"end":{"line":1,"character":u32::MAX}},"newText":"W"}]),
+                PositionEncoding::Utf16
+            )
+            .unwrap(),
+            "abc\ndW"
+        );
+        // Exclusive EOF {line: line_count, character: 0} without trailing \n.
+        assert_eq!(
+            transform(
+                "abc\ndef",
+                &json!([{"range":{"start":{"line":0,"character":0},"end":{"line":2,"character":0}},"newText":"replaced"}]),
+                PositionEncoding::Utf16
+            )
+            .unwrap(),
+            "replaced"
+        );
+        // Mid-surrogate-pair (UTF-16) and mid-UTF-8-char offsets must be rejected.
+        assert!(
+            transform(
+                "🦀a",
+                &json!([{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"newText":"x"}]),
+                PositionEncoding::Utf16
+            )
+            .is_err()
+        );
+        assert!(
+            transform(
+                "🦀a",
+                &json!([{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":4}},"newText":"x"}]),
+                PositionEncoding::Utf8
+            )
+            .is_err()
+        );
+        // Inverted ranges must be rejected, including past-EOL and EOF-to-EOL inversions.
+        for bad_range in [
+            json!({"start":{"line":0,"character":2},"end":{"line":0,"character":1}}),
+            json!({"start":{"line":0,"character":10},"end":{"line":0,"character":5}}),
+            json!({"start":{"line":1,"character":0},"end":{"line":0,"character":3}}),
+            json!({"start":{"line":5,"character":0},"end":{"line":5,"character":1}}),
+        ] {
+            assert!(
+                transform(
+                    "abc",
+                    &json!([{"range":bad_range,"newText":"x"}]),
+                    PositionEncoding::Utf16
+                )
+                .is_err(),
+                "{bad_range}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_edit_handles_null_and_prefers_document_changes() {
+        let temp = std::env::temp_dir().join(format!(
+            "structured-tools-edit-fields-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp).unwrap();
+        let root = temp.canonicalize().unwrap();
+        let file = root.join("lib.rs");
+        fs::write(&file, "abc").unwrap();
+        let src = Source::load(&file.canonicalize().unwrap()).unwrap();
+        let r = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":3}});
+
+        // {"changes": null, "documentChanges": [...]}
+        let with_null_changes = json!({
+            "changes": null,
+            "documentChanges": [{"textDocument": {"uri": src.uri, "version": 1}, "edits": [{"range": r, "newText": "from_doc"}]}]
+        });
+        let changes = collect_changes(&root, &src, &with_null_changes, 1).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].edits[0]["newText"], "from_doc");
+
+        // {"documentChanges": null, "changes": {...}}
+        let with_null_doc_changes = json!({
+            "documentChanges": null,
+            "changes": {(src.uri.clone()): [{"range": r, "newText": "from_changes"}]}
+        });
+        let changes = collect_changes(&root, &src, &with_null_doc_changes, 1).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].edits[0]["newText"], "from_changes");
+
+        // Both populated: prefer documentChanges per LSP 3.17.
+        let both = json!({
+            "changes": {(src.uri.clone()): [{"range": r, "newText": "from_changes"}]},
+            "documentChanges": [{"textDocument": {"uri": src.uri, "version": 1}, "edits": [{"range": r, "newText": "from_doc"}]}]
+        });
+        let changes = collect_changes(&root, &src, &both, 1).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].edits[0]["newText"], "from_doc");
+
+        // Both null: rejected as no workspace edit returned.
+        let both_null = json!({"changes": null, "documentChanges": null});
+        assert!(collect_changes(&root, &src, &both_null, 1).is_err());
+
+        let _ = fs::remove_dir_all(&temp);
     }
 
     #[test]

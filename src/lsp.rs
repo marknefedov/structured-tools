@@ -53,20 +53,30 @@ impl PositionEncoding {
         self.offset_inner(text, pos, true)
     }
 
-    fn offset_inner(self, text: &str, pos: &Value, clamp: bool) -> Option<usize> {
+    fn offset_inner(self, text: &str, pos: &Value, clamp_line: bool) -> Option<usize> {
         let line = usize::try_from(pos["line"].as_u64()?).ok()?;
         let mut units = usize::try_from(pos["character"].as_u64()?).ok()?;
         let mut offset = if line == 0 {
             0
+        } else if let Some((idx, _)) = text.match_indices('\n').nth(line - 1) {
+            idx + 1
         } else {
-            text.match_indices('\n').nth(line - 1)?.0 + 1
+            if clamp_line {
+                return Some(text.len());
+            }
+            let nl_count = text.bytes().filter(|&b| b == b'\n').count();
+            return (!text.is_empty()
+                && !text.ends_with('\n')
+                && line == nl_count + 1
+                && units == 0)
+                .then_some(text.len());
         };
         for ch in text[offset..].chars() {
             if units == 0 {
                 break;
             }
             if ch == '\r' || ch == '\n' {
-                return clamp.then_some(offset);
+                return Some(offset);
             }
             let step = match self {
                 Self::Utf8 => ch.len_utf8(),
@@ -76,7 +86,7 @@ impl PositionEncoding {
             units = units.checked_sub(step)?;
             offset += ch.len_utf8();
         }
-        (units == 0 || clamp).then_some(offset)
+        Some(offset)
     }
 
     /// Convert a byte offset into a line/character JSON position.
@@ -373,7 +383,11 @@ pub fn initialize(root: &Path, init_options: Option<&Value>) -> Result<Value> {
         "workspaceFolders": [folder],
         "capabilities": {
             "experimental": {"serverStatusNotification": true},
-            "workspace": {"workspaceFolders": true, "configuration": true},
+            "workspace": {
+                "workspaceFolders": true,
+                "configuration": true,
+                "didChangeWatchedFiles": {"dynamicRegistration": false}
+            },
             "textDocument": {
                 "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
                 "diagnostic": {},
@@ -635,13 +649,114 @@ mod tests {
             None
         );
         assert_eq!(
-            PositionEncoding::Utf16.offset("🦀 fn", &json!({"line": 0, "character": u32::MAX})),
+            PositionEncoding::Utf16.offset_clamped("🦀", &json!({"line": 0, "character": 1})),
             None
+        );
+        assert_eq!(
+            PositionEncoding::Utf8.offset("🦀", &json!({"line": 0, "character": 1})),
+            None
+        );
+        assert_eq!(
+            PositionEncoding::Utf8.offset_clamped("🦀", &json!({"line": 0, "character": 2})),
+            None
+        );
+        // Past-EOL character clamps to line end before \r/\n or EOF per LSP 3.17.
+        assert_eq!(
+            PositionEncoding::Utf16.offset("🦀 fn", &json!({"line": 0, "character": u32::MAX})),
+            Some("🦀 fn".len())
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset(text, &json!({"line": 0, "character": u32::MAX})),
+            Some(1)
         );
         assert_eq!(
             PositionEncoding::Utf16
                 .offset_clamped("🦀 fn", &json!({"line": 0, "character": u32::MAX})),
             Some("🦀 fn".len())
+        );
+    }
+
+    #[test]
+    fn exclusive_eof_and_line_clamping_without_trailing_newline() {
+        // Single-line file without trailing \n: line 1, char 0 is exclusive EOF.
+        let one = "fn f() {}";
+        assert_eq!(
+            PositionEncoding::Utf16.offset(one, &json!({"line": 1, "character": 0})),
+            Some(one.len())
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset(one, &json!({"line": 1, "character": 1})),
+            None
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset(one, &json!({"line": 2, "character": 0})),
+            None
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset_clamped(one, &json!({"line": 1, "character": 5})),
+            Some(one.len())
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset_clamped(one, &json!({"line": 99, "character": 0})),
+            Some(one.len())
+        );
+
+        // Multi-line file without trailing \n: line_count == 2 -> {line: 2, character: 0} is EOF.
+        let two = "a\r\n🦀b";
+        assert_eq!(
+            PositionEncoding::Utf16.offset(two, &json!({"line": 0, "character": u32::MAX})),
+            Some(1)
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset(two, &json!({"line": 2, "character": 0})),
+            Some(two.len())
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset(two, &json!({"line": 2, "character": 1})),
+            None
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset_clamped(two, &json!({"line": 2, "character": 1})),
+            Some(two.len())
+        );
+
+        // File WITH trailing \n: line 1 char 0 is EOF; line 2 char 0 is out of range for offset().
+        let trailing = "a\n";
+        assert_eq!(
+            PositionEncoding::Utf16.offset(trailing, &json!({"line": 1, "character": 0})),
+            Some(trailing.len())
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset(trailing, &json!({"line": 2, "character": 0})),
+            None
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset_clamped(trailing, &json!({"line": 2, "character": 0})),
+            Some(trailing.len())
+        );
+
+        // Empty file: line 0 is valid, line 1 is out of range for offset() and clamped for offset_clamped().
+        assert_eq!(
+            PositionEncoding::Utf16.offset("", &json!({"line": 0, "character": 0})),
+            Some(0)
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset("", &json!({"line": 1, "character": 0})),
+            None
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset_clamped("", &json!({"line": 1, "character": 0})),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn initialize_advertises_static_watched_files_capability() {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let params = initialize(&root, None).unwrap();
+        assert_eq!(
+            params["capabilities"]["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"],
+            false
         );
     }
 
