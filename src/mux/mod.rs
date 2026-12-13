@@ -1,14 +1,18 @@
-//! One router owns the language servers, open buffers and request IDs for
+//! One router owns the language servers, open buffers, and request IDs for
 //! both protocols. I/O tasks exchange frames with it over bounded channels.
 mod agent;
 mod group;
-use crate::{Result, broker, lsp, tools::file_path};
+use crate::{
+    Result, broker,
+    lsp::{self, discover_project_root, file_path, read_frame_bytes_sync},
+    registry::{Registry, find_executable, resolve_command_path, user_home},
+};
 pub use agent::Pool;
 use group::{Group, Peer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,50 +23,32 @@ use tokio::sync::mpsc::{self, Sender};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{interval, timeout};
 
-fn first_frame(input: &mut impl BufRead) -> Result<Vec<u8>> {
-    let mut headers = input.by_ref().take(8192);
-    let mut length = None;
-    loop {
-        let mut line = String::new();
-        ensure!(
-            headers.read_line(&mut line)? > 0,
-            "missing initialize frame"
-        );
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((key, n)) = line.split_once(':')
-            && key.eq_ignore_ascii_case("Content-Length")
-        {
-            length = Some(n.trim().parse::<usize>()?);
-        }
-    }
-    let n = length.ok_or("missing Content-Length")?;
-    ensure!(n <= 16 * 1024 * 1024, "initialize exceeds 16 MiB");
-    let mut body = vec![0; n];
-    input.read_exact(&mut body)?;
-    Ok(body)
-}
-
 pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
     let program = Path::new(&command[0]);
     command[0] = if program.components().count() > 1 {
-        std::path::absolute(program)?
+        resolve_command_path(&std::env::current_dir()?, program)?
     } else {
-        lsp::executable(program.to_str().ok_or("invalid command name")?)?
+        find_executable(program.to_str().ok_or("invalid command name")?)?
     }
     .into_os_string();
-    let body = first_frame(&mut io::stdin().lock())?;
+    let body = read_frame_bytes_sync(&mut io::stdin().lock())?;
     let init: Value = serde_json::from_slice(&body)?;
     ensure!(init["method"] == "initialize", "expected initialize");
     let params = &init["params"];
     let folder = |uri: &Value| uri.as_str().and_then(file_path).filter(|p| p.is_dir());
-    let root = root
-        .or_else(|| folder(&params["workspaceFolders"][0]["uri"]))
-        .or_else(|| folder(&params["rootUri"]))
-        .unwrap_or(std::env::current_dir()?)
-        .canonicalize()?;
-    ensure!(root.is_dir(), "invalid workspace directory");
+    let root = match root {
+        Some(dir) => {
+            let canon = dir.canonicalize()?;
+            ensure!(canon.is_dir(), "invalid workspace directory");
+            canon
+        }
+        None => {
+            let start = folder(&params["workspaceFolders"][0]["uri"])
+                .or_else(|| folder(&params["rootUri"]))
+                .unwrap_or(std::env::current_dir()?);
+            discover_project_root(&start, &[], user_home().as_deref())?
+        }
+    };
     let mut conn = broker::socket(&root, &command)?;
     conn.set_read_timeout(None)?;
     conn.set_write_timeout(None)?;
@@ -146,19 +132,20 @@ impl Handle {
             }
             Ok(())
         };
-        let result = tokio::select! {r=read=>r,r=write=>r};
+        let result = tokio::select! { r = read => r, r = write => r };
         let _ = self.0.send(Event::Disconnect(id)).await;
         result
     }
 }
 
 impl Hub {
-    pub fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf, registry: Registry) -> Self {
         let (tx, mut rx) = mpsc::channel(128);
         let handle = Handle(tx.clone());
         let task = tokio::spawn(async move {
             let mut router = Router {
                 root,
+                registry,
                 tx,
                 groups: BTreeMap::new(),
                 tasks: JoinSet::new(),
@@ -167,17 +154,24 @@ impl Hub {
             let mut timer = interval(Duration::from_millis(100));
             loop {
                 tokio::select! {
-                    event=rx.recv()=>match event{
-                        Some(Event::Connect(id,out,init,command))=>router.connect(id,out,init,command),
-                        Some(Event::Action(f))=>f(&mut router),
-                        Some(Event::Disconnect(id))=>router.disconnect(id),
-                        Some(Event::Client(id,msg))=>router.client(id,msg),
-                        Some(Event::Server(gid,msg))=>if let Some(group)=router.groups.get_mut(&gid){group.server(msg);group.flush();},
-                        Some(Event::Stopped(gid,reason))=>if let Some(mut group)=router.groups.remove(&gid){group.stopped(&reason);},
-                        Some(Event::Shutdown)|None=>break,
+                    event = rx.recv() => match event {
+                        Some(Event::Connect(id, out, init, command)) => router.connect(id, out, init, command),
+                        Some(Event::Action(f)) => f(&mut router),
+                        Some(Event::Disconnect(id)) => router.disconnect(id),
+                        Some(Event::Client(id, msg)) => router.client(id, msg),
+                        Some(Event::Server(gid, msg)) => if let Some(group) = router.groups.get_mut(&gid) {
+                            group.server(msg);
+                            group.flush();
+                        },
+                        Some(Event::Stopped(gid, reason)) => if let Some(mut group) = router.groups.remove(&gid) {
+                            group.stopped(&reason);
+                        },
+                        Some(Event::Shutdown) | None => break,
                     },
-                    _=timer.tick()=>for group in router.groups.values_mut(){group.expire();},
-                    _=router.tasks.join_next(),if !router.tasks.is_empty()=>(),
+                    _ = timer.tick() => for group in router.groups.values_mut() {
+                        group.expire();
+                    },
+                    _ = router.tasks.join_next(), if !router.tasks.is_empty() => (),
                 }
                 router.groups.retain(|_, g| g.alive());
             }
@@ -198,6 +192,7 @@ impl Hub {
 
 struct Router {
     root: PathBuf,
+    registry: Registry,
     tx: Sender<Event>,
     groups: BTreeMap<Id, Group>,
     tasks: JoinSet<()>,
@@ -214,39 +209,79 @@ impl Router {
         if let Some(group) = self
             .groups
             .values_mut()
-            .find(|g| g.command == command && g.compatible(params, &self.root))
+            .find(|g| g.command == command && g.compatible(params))
         {
             group.params = params.take();
             group.attach(id, peer);
             return;
         }
-        // An IDE may require different initialize options. Retire the
-        // headless index and negotiate once with the editor's capabilities.
-        match self.start(command.clone(), params.take(), false) {
+        let workspace_root = params["workspaceFolders"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|f| f["uri"].as_str())
+            .or_else(|| params["rootUri"].as_str())
+            .and_then(file_path)
+            .and_then(|p| p.canonicalize().ok())
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.root.clone());
+
+        // An IDE may require different initialize options. Retire the matching
+        // headless index for the same workspace root and re-negotiate once.
+        match self.start(
+            command.clone(),
+            params.take(),
+            false,
+            workspace_root.clone(),
+        ) {
             Ok(gid) => {
-                let mut language = None;
+                let mut name = None;
+                let mut role = None;
+                let mut keep_warm = false;
                 self.groups.retain(|&key, g| {
-                    if key != gid && g.command[0] == command[0] && g.headless() {
-                        language = g.agent.language;
+                    if key != gid
+                        && g.headless()
+                        && g.workspace_root == workspace_root
+                        && g.command.first() == command.first()
+                        && (command.starts_with(&g.command) || g.command.starts_with(&command))
+                    {
+                        if let Some(n) = &g.agent.name {
+                            name = Some(n.clone());
+                        }
+                        if g.agent.role.is_some() {
+                            role = g.agent.role;
+                        }
+                        keep_warm |= g.agent.keep_warm;
                         return false;
                     }
                     true
                 });
                 let group = self.groups.get_mut(&gid).unwrap();
-                group.agent.language = language;
+                if let Some(name) = name {
+                    group.agent.name = Some(name);
+                }
+                if role.is_some() {
+                    group.agent.role = role;
+                }
+                group.agent.keep_warm |= keep_warm;
                 group.attach(id, peer);
             }
             Err(e) => peer.send(crate::error(peer.init_id.clone(), -32603, &e.to_string())),
         }
     }
 
-    fn start(&mut self, command: Vec<OsString>, params: Value, private: bool) -> Result<Id> {
+    fn start(
+        &mut self,
+        command: Vec<OsString>,
+        params: Value,
+        private: bool,
+        workspace_root: PathBuf,
+    ) -> Result<Id> {
         self.next += 1;
         let gid = self.next;
         let (out, mut rx) = mpsc::channel(256);
         let tx = self.tx.clone();
         let program = Path::new(&command[0]);
-        let mut child = lsp::spawn(&self.root, program, &command[1..])?;
+        let mut child = lsp::spawn(&workspace_root, program, &command[1..])?;
         let pid = child.inner.id().ok_or("missing child PID")?;
         let task = async move {
             let mut input = BufReader::new(child.inner.stdout.take().unwrap());
@@ -268,14 +303,14 @@ impl Router {
             });
 
             let reason = tokio::select! {
-                result=&mut reader=>result.unwrap_or_else(|e|e.to_string()),
-                _=async{
-                    while let Some(msg)=rx.recv().await{
-                        if write_frame(&mut output,msg).await.is_err(){return;}
+                result = &mut reader => result.unwrap_or_else(|e| e.to_string()),
+                _ = async {
+                    while let Some(msg) = rx.recv().await {
+                        if write_frame(&mut output, msg).await.is_err() { return; }
                     }
-                    let _=write_frame(&mut output,json!({"jsonrpc":"2.0","id":"mux/shutdown","method":"shutdown","params":null})).await;
+                    let _ = write_frame(&mut output, json!({"jsonrpc":"2.0","id":"mux/shutdown","method":"shutdown","params":null})).await;
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                }=>"language server stopped reading".to_owned(),
+                } => "language server stopped reading".to_owned(),
             };
             reader.abort();
             drop(rx);
@@ -291,18 +326,23 @@ impl Router {
             }
         };
         self.tasks.spawn(task);
-        self.groups
-            .insert(gid, Group::new(gid, out, command, pid, params, private));
+        self.groups.insert(
+            gid,
+            Group::new(gid, out, command, pid, params, private, workspace_root),
+        );
         Ok(gid)
     }
+
     fn group(&mut self, id: Id) -> Option<&mut Group> {
         self.groups.values_mut().find(|g| g.has(id))
     }
+
     fn disconnect(&mut self, id: Id) {
         if let Some(group) = self.group(id) {
             group.detach(id);
         }
     }
+
     fn client(&mut self, id: Id, msg: Value) {
         let Some(group) = self.group(id) else { return };
         if msg["method"] == "exit" {
@@ -311,9 +351,10 @@ impl Router {
         }
         if group.must_split(id, &msg) {
             let params = group.params.clone();
+            let workspace_root = group.workspace_root.clone();
             let peer = group.migrate(id, msg);
             let command = group.command.clone();
-            if let Ok(gid) = self.start(command, params, true) {
+            if let Ok(gid) = self.start(command, params, true, workspace_root) {
                 self.groups.get_mut(&gid).unwrap().attach(id, peer);
             }
         } else {

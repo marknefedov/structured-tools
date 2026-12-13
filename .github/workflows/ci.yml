@@ -60,9 +60,9 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match $version"
             exit 1
           fi
-      - name: Verify the release binary with the broker regression suite
+      - name: Verify the release binary with the integration suites
         timeout-minutes: 5
-        run: mbx test --release --locked --test multiplex
+        run: mbx test --release --locked --test multiplex --test features
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh

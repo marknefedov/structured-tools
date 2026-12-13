@@ -2,12 +2,13 @@ mod agent;
 use super::{Id, Out};
 use crate::{
     error,
-    tools::{encoded_offset, uri_key},
+    lsp::{PositionEncoding, file_path, uri_key},
 };
 use agent::Agent;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 pub(super) struct Peer {
@@ -15,7 +16,6 @@ pub(super) struct Peer {
     pub init_id: Value,
     ready: bool,
     shutdown: bool,
-    // Keep didOpen snapshots current for replay on a workspace or buffer fork.
     open: BTreeMap<String, Value>,
     queued: Vec<Value>,
     stalled: bool,
@@ -64,11 +64,13 @@ pub(super) struct Group {
     pub gid: Id,
     pub command: Vec<OsString>,
     pub pid: u32,
+    pub workspace_root: PathBuf,
+    pub private: bool,
+    pub seen_languages: BTreeMap<String, String>,
     pub agent: Agent,
     pub params: Value,
     out: Out,
     peers: BTreeMap<Id, Peer>,
-    private: bool,
     initialized: bool,
     result: Option<Value>,
     configuration: Option<Value>,
@@ -97,11 +99,14 @@ impl Group {
         pid: u32,
         params: Value,
         private: bool,
+        workspace_root: PathBuf,
     ) -> Self {
         let mut group = Self {
             gid,
             command,
             pid,
+            workspace_root,
+            seen_languages: BTreeMap::new(),
             agent: Agent::default(),
             params,
             out,
@@ -122,11 +127,13 @@ impl Group {
         group.upstream(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":group.params}));
         group
     }
+
     fn upstream(&mut self, msg: Value) {
         if self.out.try_send(msg).is_err() {
             self.failed = true;
         }
     }
+
     pub fn alive(&mut self) -> bool {
         let stale: Vec<_> = self
             .peers
@@ -137,11 +144,13 @@ impl Group {
         for id in stale {
             self.detach(id);
         }
-        !self.failed && (!self.peers.is_empty() || self.agent.language.is_some())
+        !self.failed && (!self.peers.is_empty() || (self.agent.keep_warm && !self.private))
     }
+
     pub fn has(&self, id: Id) -> bool {
         self.peers.contains_key(&id)
     }
+
     pub fn attach(&mut self, id: Id, mut peer: Peer) {
         if let Some(result) = &self.result {
             peer.send(response(peer.init_id.clone(), result.clone()));
@@ -156,8 +165,6 @@ impl Group {
             .find_map(|(_, p)| p.open.get(uri))
     }
 
-    // An editor can change a uniquely held file without losing the index.
-    // Split before two different buffers could occupy one upstream URI.
     pub fn must_split(&mut self, id: Id, msg: &Value) -> bool {
         if self.private || !self.peers[&id].ready {
             return false;
@@ -197,6 +204,7 @@ impl Group {
             json!({"textDocument":{"uri":uri}}),
         ));
     }
+
     pub fn migrate(&mut self, id: Id, msg: Value) -> Peer {
         if !self.registrations.is_empty() {
             let removed: Vec<_> = self
@@ -216,6 +224,7 @@ impl Group {
         peer.replay(self.configuration.clone(), msg);
         peer
     }
+
     pub fn detach(&mut self, id: Id) -> Peer {
         self.agent.revision += 1;
         for (_, edit) in self.agent.edits.extract_if(|_, e| e.client == id) {
@@ -240,6 +249,7 @@ impl Group {
         self.fail_callbacks(|c| c.client == id);
         peer
     }
+
     pub fn expire(&mut self) {
         if !self.initialized && self.started.elapsed() > Duration::from_secs(90) {
             self.failed = true;
@@ -247,6 +257,7 @@ impl Group {
         self.fail_callbacks(|c| Instant::now() >= c.deadline);
         self.tick();
     }
+
     fn fail_callbacks(&mut self, predicate: impl Fn(&Callback) -> bool) {
         let expired: Vec<_> = self.callbacks.extract_if(|_, c| predicate(c)).collect();
         for (key, c) in expired {
@@ -256,6 +267,7 @@ impl Group {
             self.unavailable(c.original, &c.method);
         }
     }
+
     fn unavailable(&mut self, id: Value, method: &str) {
         let reply = match method {
             "workspace/applyEdit" => response(
@@ -273,6 +285,7 @@ impl Group {
         self.initialized = true;
         self.upstream(notification("initialized", json!({})));
     }
+
     pub fn client(&mut self, id: Id, mut msg: Value) {
         let method = msg["method"].as_str().unwrap_or_default().to_owned();
         if method.is_empty() {
@@ -387,6 +400,16 @@ impl Group {
                 let Some(uri) = doc["uri"].as_str() else {
                     return;
                 };
+                if let Some(lang) = doc["languageId"].as_str().filter(|s| !s.is_empty())
+                    && let Some(ext) = file_path(uri).and_then(|p| {
+                        p.extension()
+                            .or_else(|| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .map(str::to_ascii_lowercase)
+                    })
+                {
+                    self.seen_languages.insert(ext, lang.to_owned());
+                }
                 let uri = uri_key(uri);
                 peer.open.insert(uri.clone(), msg.clone());
                 if self.versions.contains_key(&uri) {
@@ -415,9 +438,7 @@ impl Group {
                     peer.stalled = true;
                     return;
                 };
-                let encoding = self.result.as_ref().unwrap()["capabilities"]["positionEncoding"]
-                    .as_str()
-                    .unwrap_or("utf-16");
+                let encoding = PositionEncoding::from_capabilities(self.result.as_ref());
                 if update(
                     &mut open["params"]["textDocument"]["text"],
                     &msg["params"]["contentChanges"],
@@ -425,7 +446,6 @@ impl Group {
                 )
                 .is_none()
                 {
-                    // A broken range invalidates this editor's replay state only.
                     peer.stalled = true;
                     return;
                 }
@@ -516,18 +536,26 @@ impl Group {
                 && let Some(pending) = self.requests.remove(&id)
                 && let Some(peer) = self.peers.get_mut(&pending.client)
             {
-                msg["id"] = pending.original;
-                if let Some(result) = msg.get_mut("result") {
-                    Self::translate_edits(peer, &self.versions, result);
-                }
-                if let Some(actions) = msg.get_mut("result").and_then(Value::as_array_mut)
-                    && pending.method == "textDocument/codeAction"
+                let reply_id = pending.original;
+                msg["id"] = reply_id.clone();
+                if pending.method == "textDocument/codeAction"
+                    && let Some(actions) = msg.get_mut("result").and_then(Value::as_array_mut)
                 {
-                    for action in actions {
-                        if let Some(edit) = action.get_mut("edit") {
-                            Self::translate_edits(peer, &self.versions, edit);
-                        }
+                    actions.retain_mut(|action| {
+                        action
+                            .get_mut("edit")
+                            .is_none_or(|edit| Self::translate_edits(peer, &self.versions, edit))
+                    });
+                } else if pending.method == "codeAction/resolve"
+                    && let Some(edit) = msg.get_mut("result").and_then(|r| r.get_mut("edit"))
+                {
+                    if !Self::translate_edits(peer, &self.versions, edit) {
+                        msg = error(reply_id, -32801, "document version changed");
                     }
+                } else if let Some(result) = msg.get_mut("result")
+                    && !Self::translate_edits(peer, &self.versions, result)
+                {
+                    msg = error(reply_id, -32801, "document version changed");
                 }
                 peer.send(msg);
             }
@@ -597,39 +625,53 @@ impl Group {
         }
     }
 
-    fn translate_edits(peer: &Peer, versions: &HashMap<String, Value>, edit: &mut Value) {
-        if let Some(changes) = edit
+    /// Translate upstream edit versions to the target peer's local versions.
+    /// Returns false (without mutating `edit`) if a non-null upstream version is stale for an open document.
+    fn translate_edits(peer: &Peer, versions: &HashMap<String, Value>, edit: &mut Value) -> bool {
+        let Some(changes) = edit
             .get_mut("documentChanges")
             .and_then(Value::as_array_mut)
-        {
-            for change in changes {
-                if let Some(doc) = change.get_mut("textDocument")
-                    && let Some(uri) = doc["uri"].as_str()
-                    && let Some(open) = peer.open.get(&uri_key(uri))
-                    && versions.get(&uri_key(uri)) == Some(&doc["version"])
-                {
-                    doc["version"] = open["params"]["textDocument"]["version"].clone();
-                }
+        else {
+            return true;
+        };
+        for change in changes.iter() {
+            let Some(doc) = change.get("textDocument") else {
+                continue;
+            };
+            let Some(uri) = doc["uri"].as_str() else {
+                continue;
+            };
+            let key = uri_key(uri);
+            if peer.open.contains_key(&key)
+                && !doc["version"].is_null()
+                && versions.get(&key) != Some(&doc["version"])
+            {
+                return false;
             }
         }
+        for change in changes {
+            let Some(doc) = change.get_mut("textDocument") else {
+                continue;
+            };
+            let Some(uri) = doc["uri"].as_str() else {
+                continue;
+            };
+            if let Some(open) = peer.open.get(&uri_key(uri)) {
+                doc["version"] = open["params"]["textDocument"]["version"].clone();
+            }
+        }
+        true
     }
+
     fn notify_request(&mut self, id: Id, mut msg: Value) {
         self.next += 1;
         msg["id"] = json!(format!("notice/{}/{}", self.gid, self.next));
         self.peers.get_mut(&id).unwrap().send(msg);
     }
+
     fn apply_target(&self, msg: &Value) -> Option<Id> {
-        let mut commands = self
-            .requests
-            .values()
-            .filter(|r| r.method == "workspace/executeCommand")
-            .map(|r| r.client);
-        if let Some(id) = commands.next() {
-            return commands.all(|other| other == id).then_some(id);
-        }
-        if self.peers.len() == 1 {
-            return self.peers.keys().next().copied();
-        }
+        let active = |id: Id| self.peers.get(&id).is_some_and(|p| p.ready && !p.shutdown);
+
         let edit = &msg["params"]["edit"];
         let uris = edit["changes"]
             .as_object()
@@ -642,19 +684,48 @@ impl Group {
                     .flatten()
                     .filter_map(|c| c["textDocument"]["uri"].as_str()),
             );
-        let mut target = None;
+
+        let mut owner: Option<Id> = None;
+        let mut saw_open = false;
         for uri in uris {
+            let key = uri_key(uri);
             for (&id, p) in &self.peers {
-                if p.open.contains_key(&uri_key(uri)) {
-                    if target.is_some_and(|other| other != id) {
+                if p.open.contains_key(&key) {
+                    saw_open = true;
+                    if owner.is_some_and(|other| other != id) {
                         return None;
                     }
-                    target = Some(id);
+                    owner = Some(id);
                 }
             }
         }
-        target
+
+        let mut commands = self
+            .requests
+            .values()
+            .filter(|r| r.method == "workspace/executeCommand")
+            .map(|r| r.client);
+        if let Some(cmd_id) = commands.next()
+            && commands.all(|other| other == cmd_id)
+            && active(cmd_id)
+            && (!saw_open || owner == Some(cmd_id))
+        {
+            return Some(cmd_id);
+        }
+
+        if let Some(id) = owner {
+            return active(id).then_some(id);
+        }
+
+        let mut ready = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.ready && !p.shutdown)
+            .map(|(&id, _)| id);
+        let first = ready.next()?;
+        ready.next().is_none().then_some(first)
     }
+
     fn callback(&mut self, mut msg: Value) {
         let method = msg["method"].as_str().unwrap().to_owned();
         let original = msg["id"].take();
@@ -693,8 +764,6 @@ impl Group {
                 .filter(|(_, p)| !p.shutdown && (p.ready || self.result.is_none()))
                 .map(|(&id, _)| id)
                 .collect();
-            // Mirror to the other editors, but let the primary editor's
-            // actual response (including errors) complete the server request.
             for id in ids.into_iter().skip(1) {
                 self.notify_request(id, msg.clone());
             }
@@ -715,8 +784,11 @@ impl Group {
         let key = format!("callback/{}/{}", self.gid, self.next);
         msg["id"] = json!(key);
         let peer = self.peers.get_mut(&id).unwrap();
-        if method == "workspace/applyEdit" {
-            Self::translate_edits(peer, &self.versions, &mut msg["params"]["edit"]);
+        if method == "workspace/applyEdit"
+            && !Self::translate_edits(peer, &self.versions, &mut msg["params"]["edit"])
+        {
+            self.unavailable(original, &method);
+            return;
         }
         peer.send(msg);
         self.callbacks.insert(
@@ -730,16 +802,16 @@ impl Group {
         );
     }
 }
-// LSP change ranges address the result of the preceding change in the batch.
-fn update(buffer: &mut Value, changes: &Value, encoding: &str) -> Option<()> {
+
+fn update(buffer: &mut Value, changes: &Value, encoding: PositionEncoding) -> Option<()> {
     let Value::String(text) = buffer else {
         return None;
     };
     for change in changes.as_array()? {
         let replacement = change["text"].as_str()?;
         if let Some(range) = change.get("range") {
-            let start = encoded_offset(text, &range["start"], encoding)?;
-            let end = encoded_offset(text, &range["end"], encoding)?;
+            let start = encoding.offset(text, &range["start"])?;
+            let end = encoding.offset(text, &range["end"])?;
             text.get(start..end)?;
             text.replace_range(start..end, replacement);
         } else {
@@ -753,14 +825,104 @@ fn update(buffer: &mut Value, changes: &Value, encoding: &str) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn replay_incremental_edits() {
-        for (encoding, column) in [("utf-8", 4), ("utf-16", 2), ("utf-32", 1)] {
+        for (encoding, column) in [
+            (PositionEncoding::Utf8, 4),
+            (PositionEncoding::Utf16, 2),
+            (PositionEncoding::Utf32, 1),
+        ] {
             let mut buffer = json!("old");
             let changes = json!([{"text":"start\r\n🦀!"},
                 {"range":{"start":{"line":1,"character":column},"end":{"line":1,"character":column+1}},"text":"?"}]);
             update(&mut buffer, &changes, encoding).unwrap();
             assert_eq!(buffer, "start\r\n🦀?");
         }
+    }
+
+    #[test]
+    fn rejects_stale_upstream_edit_matching_local_version() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut peer = Peer::new(tx.clone(), json!(1));
+        peer.open.insert(
+            "file:///x.rs".into(),
+            json!({"params":{"textDocument":{"uri":"file:///x.rs","version":2}}}),
+        );
+        peer.open.insert(
+            "file:///y.rs".into(),
+            json!({"params":{"textDocument":{"uri":"file:///y.rs","version":1}}}),
+        );
+        let mut versions = HashMap::new();
+        versions.insert("file:///x.rs".into(), json!(3)); // Upstream is at v3.
+        versions.insert("file:///y.rs".into(), json!(9)); // Upstream is at v9.
+
+        // Atomic validation: even if the first entry is fresh, a stale second entry leaves both unmutated.
+        let mut atomic = json!({
+            "documentChanges": [
+                {"textDocument": {"uri": "file:///y.rs", "version": 9}, "edits": []},
+                {"textDocument": {"uri": "file:///x.rs", "version": 2}, "edits": []}
+            ]
+        });
+        assert!(!Group::translate_edits(&peer, &versions, &mut atomic));
+        assert_eq!(atomic["documentChanges"][0]["textDocument"]["version"], 9);
+
+        // Group::server rejects stale rename, drops stale codeAction edits, and rejects stale codeAction/resolve.
+        let (up_tx, _up_rx) = tokio::sync::mpsc::channel(8);
+        let mut group = Group::new(
+            1,
+            up_tx,
+            vec!["lsp".into()],
+            1,
+            json!({}),
+            false,
+            PathBuf::from("."),
+        );
+        group.versions = versions;
+        group.attach(7, peer);
+
+        for (req_id, method, result) in [
+            (
+                10,
+                "textDocument/rename",
+                json!({"documentChanges": [{"textDocument": {"uri": "file:///x.rs", "version": 2}, "edits": []}]}),
+            ),
+            (
+                11,
+                "textDocument/codeAction",
+                json!([
+                    {"title": "stale", "edit": {"documentChanges": [{"textDocument": {"uri": "file:///x.rs", "version": 2}, "edits": []}]}},
+                    {"title": "fresh", "edit": {"documentChanges": [{"textDocument": {"uri": "file:///y.rs", "version": 9}, "edits": []}]}}
+                ]),
+            ),
+            (
+                12,
+                "codeAction/resolve",
+                json!({"title": "stale", "edit": {"documentChanges": [{"textDocument": {"uri": "file:///x.rs", "version": 2}, "edits": []}]}}),
+            ),
+        ] {
+            group.requests.insert(
+                req_id,
+                Pending {
+                    client: 7,
+                    original: json!(req_id),
+                    method: method.into(),
+                    tokens: vec![],
+                },
+            );
+            group.server(json!({"id": req_id, "result": result}));
+        }
+
+        let r_rename = rx.try_recv().unwrap();
+        assert_eq!(r_rename["error"]["code"], -32801);
+        let r_ca = rx.try_recv().unwrap();
+        assert_eq!(r_ca["result"].as_array().unwrap().len(), 1);
+        assert_eq!(r_ca["result"][0]["title"], "fresh");
+        assert_eq!(
+            r_ca["result"][0]["edit"]["documentChanges"][0]["textDocument"]["version"],
+            1
+        );
+        let r_resolve = rx.try_recv().unwrap();
+        assert_eq!(r_resolve["error"]["code"], -32801);
     }
 }

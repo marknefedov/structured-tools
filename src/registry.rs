@@ -1,0 +1,1867 @@
+//! Layered language-server catalog, user/project configuration, trust policy,
+//! and cached binary discovery across PATH, tool directories, and IDE extensions.
+use crate::lsp::{file_uri, simplified};
+use crate::{Error, Result};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Primary,
+    Auxiliary,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Auxiliary => "auxiliary",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Env {
+    pub path: Option<OsString>,
+    pub home: Option<PathBuf>,
+    pub user_config: Option<PathBuf>,
+    pub scan_tool_dirs: bool,
+    pub tool_dirs: Vec<PathBuf>,
+    pub overrides: BTreeMap<String, OsString>,
+}
+
+impl Env {
+    pub fn system() -> Self {
+        let home = user_home();
+        let tool_dirs = common_tool_dirs(home.as_deref());
+        let mut overrides = BTreeMap::new();
+        for (k, v) in env::vars_os() {
+            if let Some(s) = k.to_str()
+                && s.starts_with("STRUCTURED_TOOLS_")
+            {
+                overrides.insert(s.to_owned(), v);
+            }
+        }
+        Self {
+            path: env::var_os("PATH"),
+            home,
+            user_config: user_config_path(),
+            scan_tool_dirs: env::var_os("STRUCTURED_TOOLS_NO_TOOL_DIRS").is_none(),
+            tool_dirs,
+            overrides,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerSpec {
+    pub name: String,
+    pub command: Vec<String>,
+    pub languages: BTreeMap<String, String>,
+    pub root_markers: Vec<String>,
+    pub require_marker: bool,
+    pub role: Role,
+    pub priority: i32,
+    pub initialization_options: Option<Value>,
+    pub enabled: bool,
+    pub vscode_extensions: &'static [&'static str],
+    pub aliases: &'static [&'static str],
+}
+
+impl ServerSpec {
+    pub fn language_id_for(&self, path: &Path) -> Option<&str> {
+        if let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && let Some(id) = self.languages.get(&name.to_ascii_lowercase())
+        {
+            return Some(id.as_str());
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())?
+            .to_ascii_lowercase();
+        self.languages.get(&ext).map(String::as_str)
+    }
+
+    pub fn workspace_root(&self, file: &Path, broker_root: &Path) -> Option<PathBuf> {
+        if self.root_markers.is_empty() {
+            return Some(broker_root.to_path_buf());
+        }
+        let start = if file.is_dir() {
+            file
+        } else {
+            file.parent().unwrap_or(broker_root)
+        };
+        let mut dir = start;
+        loop {
+            if self
+                .root_markers
+                .iter()
+                .any(|m| simplified(dir).join(m).exists())
+            {
+                return Some(dir.to_path_buf());
+            }
+            if dir == broker_root || !dir.starts_with(broker_root) {
+                break;
+            }
+            dir = dir.parent()?;
+        }
+        (!self.require_marker).then(|| broker_root.to_path_buf())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedServer {
+    pub name: String,
+    pub language_id: String,
+    pub role: Role,
+    pub priority: i32,
+    pub command: Vec<OsString>,
+    pub workspace_root: PathBuf,
+    pub initialization_options: Option<Value>,
+}
+
+pub struct FileServers {
+    pub primary: ResolvedServer,
+    pub auxiliaries: Vec<ResolvedServer>,
+}
+
+type CacheMap = HashMap<(String, PathBuf), (PathBuf, &'static str)>;
+
+pub struct Registry {
+    root: PathBuf,
+    env: Env,
+    allow_project_bins: bool,
+    trusted_projects: BTreeSet<PathBuf>,
+    extra_paths: Vec<PathBuf>,
+    servers: BTreeMap<String, ServerSpec>,
+    cache: Mutex<CacheMap>,
+}
+
+impl Registry {
+    pub fn load(root: &Path) -> Result<Self> {
+        Self::load_with_env(root, Env::system())
+    }
+
+    pub fn load_with_env(root: &Path, env: Env) -> Result<Self> {
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let mut reg = Self {
+            root,
+            env,
+            allow_project_bins: false,
+            trusted_projects: BTreeSet::new(),
+            extra_paths: vec![],
+            servers: builtin_catalog(),
+            cache: Mutex::new(HashMap::new()),
+        };
+        if let Some(path) = reg.env.user_config.clone()
+            && path.is_file()
+        {
+            reg.apply_config_file(&path, true)?;
+        }
+        let project_config = simplified(&reg.root).join(".structured-tools.json");
+        if project_config.is_file() {
+            let trusted = reg.is_project_trusted();
+            reg.apply_config_file(&project_config, trusted)?;
+        }
+        Ok(reg)
+    }
+
+    fn is_project_trusted(&self) -> bool {
+        let root_uri = file_uri(&self.root).ok();
+        self.trusted_projects
+            .iter()
+            .any(|p| p == &self.root || (root_uri.is_some() && file_uri(p).ok() == root_uri))
+    }
+
+    fn apply_config_file(&mut self, path: &Path, trusted: bool) -> Result<()> {
+        let text = fs::read_to_string(path)
+            .map_err(|e| Error::from(e).context(format!("reading {}", path.display())))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| Error::from(e).context(format!("parsing {}", path.display())))?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| format!("{}: expected JSON object", path.display()))?;
+        let base_dir = path.parent().unwrap_or(simplified(&self.root));
+
+        if let Some(tp) = obj.get("trusted_projects") {
+            ensure!(
+                trusted,
+                "{}: only user configuration may set trusted_projects",
+                path.display()
+            );
+            for raw in string_list(tp, &format!("{}: trusted_projects", path.display()))? {
+                if let Ok(canon) = Path::new(&raw).canonicalize() {
+                    self.trusted_projects.insert(canon);
+                } else {
+                    self.trusted_projects.insert(PathBuf::from(raw));
+                }
+            }
+        }
+
+        if let Some(allow) = obj.get("allow_project_bins") {
+            let val = allow
+                .as_bool()
+                .ok_or_else(|| format!("{}: allow_project_bins must be boolean", path.display()))?;
+            if val && !trusted {
+                return Err(format!(
+                    "{}: untrusted project cannot enable allow_project_bins; add {} to trusted_projects in user config",
+                    path.display(),
+                    simplified(&self.root).display()
+                )
+                .into());
+            }
+            if trusted || !val {
+                self.allow_project_bins = val;
+            }
+        }
+
+        if let Some(extra) = obj.get("extra_paths") {
+            ensure!(
+                trusted,
+                "{}: untrusted project cannot configure extra_paths; add {} to trusted_projects in user config",
+                path.display(),
+                simplified(&self.root).display()
+            );
+            for raw in string_list(extra, &format!("{}: extra_paths", path.display()))? {
+                let dir = PathBuf::from(raw);
+                let joined = if dir.is_absolute() {
+                    dir
+                } else {
+                    simplified(base_dir).join(dir)
+                };
+                self.extra_paths.push(normalize_abs(&joined)?);
+            }
+        }
+
+        if let Some(servers) = obj.get("servers") {
+            let map = servers
+                .as_object()
+                .ok_or_else(|| format!("{}: servers must be an object", path.display()))?;
+            for (raw_name, cfg) in map {
+                let name = self.canonical_name(raw_name).unwrap_or(raw_name).to_owned();
+                self.merge_server(&name, cfg, path, trusted)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_server(
+        &mut self,
+        name: &str,
+        cfg: &Value,
+        source_path: &Path,
+        trusted: bool,
+    ) -> Result<()> {
+        let obj = cfg.as_object().ok_or_else(|| {
+            format!(
+                "{}: server {name:?} must be an object",
+                source_path.display()
+            )
+        })?;
+        let mut spec = self.servers.remove(name).unwrap_or_else(|| ServerSpec {
+            name: name.to_owned(),
+            command: vec![],
+            languages: BTreeMap::new(),
+            root_markers: vec![],
+            require_marker: false,
+            role: Role::Primary,
+            priority: 110,
+            initialization_options: None,
+            enabled: true,
+            vscode_extensions: &[],
+            aliases: &[],
+        });
+
+        if let Some(enabled) = obj.get("enabled") {
+            spec.enabled = enabled.as_bool().ok_or_else(|| {
+                format!("{}: {name}.enabled must be boolean", source_path.display())
+            })?;
+        }
+        if let Some(cmd) = obj.get("command") {
+            ensure!(
+                trusted,
+                "{}: untrusted project cannot configure command for {name:?}; add {} to trusted_projects in user config",
+                source_path.display(),
+                simplified(&self.root).display()
+            );
+            let parsed = string_list(cmd, &format!("{}: {name}.command", source_path.display()))?;
+            ensure!(
+                !parsed.is_empty(),
+                "{}: {name}.command must be a nonempty string array",
+                source_path.display()
+            );
+            spec.command = parsed;
+        }
+        if let Some(langs) = obj.get("languages") {
+            let map = langs.as_object().ok_or_else(|| {
+                format!(
+                    "{}: {name}.languages must be an object",
+                    source_path.display()
+                )
+            })?;
+            let mut parsed = BTreeMap::new();
+            for (k, v) in map {
+                let id = v.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    format!(
+                        "{}: {name}.languages.{k} must be a nonempty string",
+                        source_path.display()
+                    )
+                })?;
+                parsed.insert(
+                    k.trim_start_matches('.').to_ascii_lowercase(),
+                    id.to_owned(),
+                );
+            }
+            spec.languages = parsed;
+        }
+        if let Some(exts) = obj.get("extensions") {
+            let default_lang = obj
+                .get("language_id")
+                .map(|v| {
+                    v.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                        format!(
+                            "{}: {name}.language_id must be nonempty string",
+                            source_path.display()
+                        )
+                    })
+                })
+                .transpose()?;
+            for item in string_list(
+                exts,
+                &format!("{}: {name}.extensions", source_path.display()),
+            )? {
+                let raw = item.trim_start_matches('.').to_ascii_lowercase();
+                ensure!(
+                    !raw.is_empty(),
+                    "{}: {name}.extensions entries must be nonempty strings",
+                    source_path.display()
+                );
+                spec.languages
+                    .insert(raw.clone(), default_lang.unwrap_or(&raw).to_owned());
+            }
+        }
+        if let Some(markers) = obj.get("root_markers") {
+            spec.root_markers = string_list(
+                markers,
+                &format!("{}: {name}.root_markers", source_path.display()),
+            )?;
+        }
+        if let Some(req) = obj.get("require_marker") {
+            spec.require_marker = req.as_bool().ok_or_else(|| {
+                format!(
+                    "{}: {name}.require_marker must be boolean",
+                    source_path.display()
+                )
+            })?;
+        }
+        ensure!(
+            !spec.require_marker || !spec.root_markers.is_empty(),
+            "{}: {name}.require_marker requires non-empty root_markers",
+            source_path.display()
+        );
+        if let Some(role) = obj.get("role") {
+            spec.role = match role.as_str() {
+                Some("primary") => Role::Primary,
+                Some("auxiliary") => Role::Auxiliary,
+                _ => {
+                    return Err(format!(
+                        "{}: {name}.role must be \"primary\" or \"auxiliary\"",
+                        source_path.display()
+                    )
+                    .into());
+                }
+            };
+        }
+        if let Some(prio) = obj.get("priority") {
+            spec.priority = prio
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "{}: {name}.priority must be an integer",
+                        source_path.display()
+                    )
+                })?;
+        }
+        if let Some(opts) = obj.get("initialization_options") {
+            ensure!(
+                trusted,
+                "{}: untrusted project cannot configure initialization_options for {name:?}; add {} to trusted_projects in user config",
+                source_path.display(),
+                simplified(&self.root).display()
+            );
+            spec.initialization_options = if opts.is_null() {
+                None
+            } else {
+                Some(opts.clone())
+            };
+        }
+        if spec.enabled {
+            ensure!(
+                !spec.command.is_empty(),
+                "{}: server {name:?} must specify a command",
+                source_path.display()
+            );
+        }
+        self.servers.insert(name.to_owned(), spec);
+        Ok(())
+    }
+
+    pub fn canonical_name<'a>(&'a self, name: &str) -> Option<&'a str> {
+        if self.servers.contains_key(name) {
+            return Some(self.servers.get_key_value(name)?.0.as_str());
+        }
+        self.servers
+            .values()
+            .find(|s| s.aliases.iter().any(|a| a.eq_ignore_ascii_case(name)))
+            .map(|s| s.name.as_str())
+    }
+
+    pub fn spec_by_executable(&self, executable: &Path) -> Option<&ServerSpec> {
+        let stem = executable
+            .file_stem()
+            .and_then(|s| s.to_str())?
+            .to_ascii_lowercase();
+        let full = executable
+            .file_name()
+            .and_then(|s| s.to_str())?
+            .to_ascii_lowercase();
+        self.servers.values().find(|s| {
+            s.enabled
+                && s.command.first().is_some_and(|c| {
+                    let c_low = Path::new(c)
+                        .file_stem()
+                        .and_then(|x| x.to_str())
+                        .unwrap_or(c)
+                        .to_ascii_lowercase();
+                    c_low == stem || c_low == full || s.name.eq_ignore_ascii_case(&stem)
+                })
+        })
+    }
+
+    pub fn servers_for_file(&self, file: &Path, requested: Option<&str>) -> Result<FileServers> {
+        if let Some(raw) = requested {
+            let key = self.canonical_name(raw).ok_or_else(|| {
+                let suggestions = self.configured_names_for_file(file);
+                if suggestions.is_empty() {
+                    format!("unknown language server {raw:?}; check status for available servers")
+                } else {
+                    format!(
+                        "unknown language server {raw:?}; configured for this file: {}",
+                        suggestions.join(", ")
+                    )
+                }
+            })?;
+            let spec = &self.servers[key];
+            ensure!(spec.enabled, "language server {key:?} is disabled");
+            let language_id = spec
+                .language_id_for(file)
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.fallback_language_id(file));
+            let workspace_root = spec.workspace_root(file, &self.root).ok_or_else(|| {
+                format!(
+                    "server {key:?} requires a root marker for {}",
+                    simplified(file).display()
+                )
+            })?;
+            let resolved = self.resolve_spec(spec, language_id, workspace_root)?;
+            return Ok(FileServers {
+                primary: resolved,
+                auxiliaries: vec![],
+            });
+        }
+
+        let mut matching = vec![];
+        for spec in self.servers.values() {
+            if !spec.enabled {
+                continue;
+            }
+            let Some(language_id) = spec.language_id_for(file) else {
+                continue;
+            };
+            let Some(workspace_root) = spec.workspace_root(file, &self.root) else {
+                continue;
+            };
+            matching.push((spec, language_id.to_owned(), workspace_root));
+        }
+
+        if matching.is_empty() {
+            let label = match file.extension().and_then(|s| s.to_str()) {
+                Some(ext) if !ext.is_empty() => format!(".{ext}"),
+                _ => file
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+                    .to_owned(),
+            };
+            return Err(format!(
+                "no language server configured for {label}; add one in user config or connect an editor via `structured-tools lsp`"
+            )
+            .into());
+        }
+
+        let mut resolved = vec![];
+        let mut tried = vec![];
+        for (spec, language_id, workspace_root) in matching {
+            match self.resolve_spec(spec, language_id, workspace_root) {
+                Ok(server) => resolved.push(server),
+                Err(err) => {
+                    if self.has_env_override(spec) {
+                        return Err(err);
+                    }
+                    tried.push(spec.name.as_str());
+                }
+            }
+        }
+
+        if resolved.is_empty() {
+            return Err(format!(
+                "cannot find a language server for {} (tried: {}). Install one on PATH, configure it, or set STRUCTURED_TOOLS_<SERVER>",
+                file.file_name().unwrap_or_default().to_string_lossy(),
+                tried.join(", ")
+            )
+            .into());
+        }
+
+        resolved.sort_by(|a, b| {
+            (a.role == Role::Auxiliary)
+                .cmp(&(b.role == Role::Auxiliary))
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let primary = resolved.remove(0);
+        let auxiliaries = resolved
+            .into_iter()
+            .filter(|s| s.role == Role::Auxiliary)
+            .collect();
+        Ok(FileServers {
+            primary,
+            auxiliaries,
+        })
+    }
+
+    pub fn resolve_by_name(&self, name: &str, dir: Option<&Path>) -> Result<ResolvedServer> {
+        let key = self
+            .canonical_name(name)
+            .ok_or_else(|| format!("unknown language server {name:?}"))?;
+        let spec = &self.servers[key];
+        ensure!(spec.enabled, "language server {key:?} is disabled");
+        let target_dir = dir.unwrap_or(&self.root);
+        let workspace_root = spec
+            .workspace_root(target_dir, &self.root)
+            .unwrap_or_else(|| self.root.clone());
+        self.resolve_spec(spec, String::new(), workspace_root)
+    }
+
+    fn configured_names_for_file(&self, file: &Path) -> Vec<&str> {
+        self.servers
+            .values()
+            .filter(|s| s.enabled && s.language_id_for(file).is_some())
+            .map(|s| s.name.as_str())
+            .collect()
+    }
+
+    pub fn available(&self) -> Vec<Value> {
+        let mut out = vec![];
+        for spec in self.servers.values() {
+            if !spec.enabled || spec.command.is_empty() {
+                continue;
+            }
+            if let Ok((exe, source)) = self.find_binary(spec, &self.root) {
+                let extensions: Vec<&str> = spec.languages.keys().map(String::as_str).collect();
+                out.push(json!({
+                    "name": spec.name,
+                    "role": spec.role.as_str(),
+                    "priority": spec.priority,
+                    "source": source,
+                    "executable": simplified(&exe),
+                    "extensions": extensions,
+                }));
+            }
+        }
+        out
+    }
+
+    pub fn fallback_language_id(&self, path: &Path) -> String {
+        for spec in self.servers.values() {
+            if let Some(id) = spec.language_id_for(path) {
+                return id.to_owned();
+            }
+        }
+        path.extension()
+            .or_else(|| path.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("plaintext")
+            .to_ascii_lowercase()
+    }
+
+    fn has_env_override(&self, spec: &ServerSpec) -> bool {
+        self.env.overrides.contains_key(&env_var_name(&spec.name))
+            || spec
+                .command
+                .first()
+                .is_some_and(|c| self.env.overrides.contains_key(&env_var_name(c)))
+    }
+
+    fn resolve_spec(
+        &self,
+        spec: &ServerSpec,
+        language_id: String,
+        workspace_root: PathBuf,
+    ) -> Result<ResolvedServer> {
+        let (exe, _) = self.find_binary(spec, &workspace_root)?;
+        let mut command = Vec::with_capacity(spec.command.len());
+        command.push(exe.into_os_string());
+        command.extend(spec.command[1..].iter().map(OsString::from));
+        Ok(ResolvedServer {
+            name: spec.name.clone(),
+            language_id,
+            role: spec.role,
+            priority: spec.priority,
+            command,
+            workspace_root,
+            initialization_options: spec.initialization_options.clone(),
+        })
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache.lock().unwrap().clear();
+    }
+
+    fn is_project_local(&self, candidate: &Path) -> bool {
+        let simp_root = simplified(&self.root);
+        simplified(candidate).starts_with(simp_root)
+            || candidate
+                .canonicalize()
+                .is_ok_and(|c| c.starts_with(&self.root))
+    }
+
+    fn find_binary(
+        &self,
+        spec: &ServerSpec,
+        workspace_root: &Path,
+    ) -> Result<(PathBuf, &'static str)> {
+        let key = (spec.name.clone(), workspace_root.to_path_buf());
+        if let Some(cached) = self.cache.lock().unwrap().get(&key).cloned() {
+            if is_executable_file(&cached.0) {
+                return Ok(cached);
+            }
+            self.cache.lock().unwrap().remove(&key);
+        }
+        let res = self.find_binary_uncached(spec, workspace_root)?;
+        self.cache.lock().unwrap().insert(key, res.clone());
+        Ok(res)
+    }
+
+    fn find_binary_uncached(
+        &self,
+        spec: &ServerSpec,
+        workspace_root: &Path,
+    ) -> Result<(PathBuf, &'static str)> {
+        let program = spec
+            .command
+            .first()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("server {:?} has an empty command", spec.name))?;
+
+        // 1. Explicit env override by server name or binary name.
+        for key in [&spec.name, program] {
+            let var = env_var_name(key);
+            if let Some(raw) = self.env.overrides.get(&var) {
+                let path = PathBuf::from(raw);
+                ensure!(
+                    path.is_absolute(),
+                    "{var} must be an absolute executable path"
+                );
+                let norm = normalize_abs(&path)?;
+                ensure!(
+                    is_executable_file(&norm),
+                    "{var} must be an absolute executable path"
+                );
+                return Ok((norm, "env"));
+            }
+        }
+
+        // 2. Explicit path with directory components in command[0].
+        let raw_path = Path::new(program);
+        if raw_path.components().count() > 1 {
+            return Ok((resolve_command_path(&self.root, raw_path)?, "config"));
+        }
+
+        // 3. Trusted extra_paths.
+        for dir in &self.extra_paths {
+            if let Some(file) = resolve_in_dir(dir, program) {
+                return Ok((normalize_abs(&file)?, "config"));
+            }
+        }
+
+        // 4. Repo-local bins (ONLY when opted in by user config or trusted project).
+        if self.allow_project_bins {
+            for dir in project_bin_dirs(workspace_root, &self.root) {
+                if let Some(file) = resolve_in_dir(&dir, program) {
+                    return Ok((normalize_abs(&file)?, "project_bin"));
+                }
+            }
+        }
+
+        // 5. System PATH (absolute entries only, skipping project-local bins unless allowed).
+        let allow = |candidate: &Path| self.allow_project_bins || !self.is_project_local(candidate);
+        if let Some(file) = find_on_path(program, self.env.path.as_deref(), &allow) {
+            return Ok((normalize_abs(&file)?, "path"));
+        }
+
+        // 6. Common user-level tool directories & matching IDE extensions.
+        if self.env.scan_tool_dirs
+            && let Some(file) =
+                find_in_tool_dirs(program, spec.vscode_extensions, &self.env, &allow)
+        {
+            return Ok((normalize_abs(&file)?, "tool_dir"));
+        }
+
+        let var = env_var_name(&spec.name);
+        Err(
+            format!("cannot find {program} on PATH. Install it or set {var} to its absolute path")
+                .into(),
+        )
+    }
+}
+
+pub fn normalize_abs(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let mut out = PathBuf::new();
+    for comp in simplified(&abs).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Ok(out)
+}
+
+pub fn resolve_command_path(base_dir: &Path, raw: &Path) -> Result<PathBuf> {
+    let candidate = if raw.is_absolute() {
+        normalize_abs(raw)?
+    } else {
+        normalize_abs(&simplified(base_dir).join(raw))?
+    };
+    let parent = candidate.parent().ok_or_else(|| {
+        format!(
+            "configured executable has no parent: {}",
+            candidate.display()
+        )
+    })?;
+    let name = candidate
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("invalid executable name: {}", candidate.display()))?;
+    let resolved = resolve_in_dir(parent, name)
+        .ok_or_else(|| format!("configured executable not found: {}", candidate.display()))?;
+    normalize_abs(&resolved)
+}
+
+fn user_extra_paths(env: &Env) -> Vec<PathBuf> {
+    let Some(ref path) = env.user_config else {
+        return vec![];
+    };
+    if !path.is_file() {
+        return vec![];
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return vec![];
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return vec![];
+    };
+    let base = path.parent().unwrap_or_else(|| Path::new(""));
+    let Ok(Some(list)) = val
+        .get("extra_paths")
+        .map(|v| string_list(v, "extra_paths"))
+        .transpose()
+    else {
+        return vec![];
+    };
+    list.into_iter()
+        .filter_map(|raw| {
+            let dir = PathBuf::from(raw);
+            let joined = if dir.is_absolute() {
+                dir
+            } else {
+                simplified(base).join(dir)
+            };
+            normalize_abs(&joined).ok()
+        })
+        .collect()
+}
+
+/// Resolve a bare or explicit command name for `structured-tools lsp -- <SERVER>`.
+pub fn find_executable(key: &str) -> Result<PathBuf> {
+    let env = Env::system();
+    let key_stem = Path::new(key)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(key)
+        .to_ascii_lowercase();
+    let builtin = BUILTINS.iter().find(|b| {
+        b.name == key_stem
+            || b.command.first().is_some_and(|c| *c == key_stem)
+            || b.aliases.iter().any(|a| a.eq_ignore_ascii_case(key))
+    });
+
+    let mut env_keys = vec![env_var_name(key)];
+    if let Some(b) = builtin {
+        let bv = env_var_name(b.name);
+        if !env_keys.contains(&bv) {
+            env_keys.push(bv);
+        }
+    }
+    for var in &env_keys {
+        if let Some(raw) = env.overrides.get(var) {
+            let path = PathBuf::from(raw);
+            ensure!(
+                path.is_absolute(),
+                "{var} must be an absolute executable path"
+            );
+            let norm = normalize_abs(&path)?;
+            ensure!(
+                is_executable_file(&norm),
+                "{var} must be an absolute executable path"
+            );
+            return Ok(norm);
+        }
+    }
+    for dir in user_extra_paths(&env) {
+        if let Some(file) = resolve_in_dir(&dir, key) {
+            return normalize_abs(&file);
+        }
+    }
+    if let Some(file) = find_on_path(key, env.path.as_deref(), &|_| true) {
+        return normalize_abs(&file);
+    }
+    let extensions = builtin.map_or(&[][..], |b| b.vscode);
+    if env.scan_tool_dirs
+        && let Some(file) = find_in_tool_dirs(key, extensions, &env, &|_| true)
+    {
+        return normalize_abs(&file);
+    }
+    let var = &env_keys[0];
+    Err(format!("cannot find {key} on PATH. Install it or set {var} to its absolute path").into())
+}
+
+pub fn env_var_name(key: &str) -> String {
+    format!(
+        "STRUCTURED_TOOLS_{}",
+        key.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    )
+}
+
+pub fn user_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env::var_os("USERPROFILE")
+            .or_else(|| env::var_os("HOME"))
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    }
+    #[cfg(not(windows))]
+    {
+        env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    }
+}
+
+fn abs_env_dir(var: &str) -> Option<PathBuf> {
+    env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn user_config_path() -> Option<PathBuf> {
+    if let Some(explicit) = env::var_os("STRUCTURED_TOOLS_CONFIG")
+        && !explicit.is_empty()
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = abs_env_dir("APPDATA") {
+            let p = appdata.join("structured-tools").join("config.json");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        user_home().map(|h| {
+            h.join(".config")
+                .join("structured-tools")
+                .join("config.json")
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = abs_env_dir("XDG_CONFIG_HOME") {
+            return Some(xdg.join("structured-tools").join("config.json"));
+        }
+        user_home().map(|h| {
+            h.join(".config")
+                .join("structured-tools")
+                .join("config.json")
+        })
+    }
+}
+
+fn project_bin_dirs(workspace_root: &Path, broker_root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![];
+    let mut current = workspace_root;
+    loop {
+        let base = simplified(current);
+        dirs.push(base.join("node_modules").join(".bin"));
+        #[cfg(windows)]
+        {
+            dirs.push(base.join(".venv").join("Scripts"));
+            dirs.push(base.join("venv").join("Scripts"));
+        }
+        #[cfg(not(windows))]
+        {
+            dirs.push(base.join(".venv").join("bin"));
+            dirs.push(base.join("venv").join("bin"));
+        }
+        if current == broker_root || !current.starts_with(broker_root) {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    dirs
+}
+
+fn find_on_path<F: Fn(&Path) -> bool>(
+    key: &str,
+    path: Option<&std::ffi::OsStr>,
+    accept: &F,
+) -> Option<PathBuf> {
+    let path = path?;
+    for dir in env::split_paths(path).filter(|dir| dir.is_absolute()) {
+        if let Some(file) = resolve_in_dir(&dir, key)
+            && accept(&file)
+        {
+            return Some(file);
+        }
+    }
+    None
+}
+
+fn find_in_tool_dirs<F: Fn(&Path) -> bool>(
+    key: &str,
+    vscode_extensions: &[&str],
+    env: &Env,
+    accept: &F,
+) -> Option<PathBuf> {
+    for dir in &env.tool_dirs {
+        if let Some(file) = resolve_in_dir(dir, key)
+            && accept(&file)
+        {
+            return Some(file);
+        }
+    }
+    // Only scan IDE extension folders when specific publisher.extension prefixes are known.
+    if !vscode_extensions.is_empty()
+        && let Some(home) = env.home.as_deref()
+        && let Some(file) = find_in_extension_roots(
+            &vscode_extension_roots(home),
+            key,
+            vscode_extensions,
+            accept,
+        )
+    {
+        return Some(file);
+    }
+    None
+}
+
+fn common_tool_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![];
+    let mut seen = BTreeSet::new();
+    let mut push = |p: PathBuf| {
+        if p.is_absolute() && seen.insert(p.clone()) {
+            dirs.push(p);
+        }
+    };
+
+    #[cfg(windows)]
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        push(
+            PathBuf::from(&local)
+                .join("nvim-data")
+                .join("mason")
+                .join("bin"),
+        );
+        push(PathBuf::from(local).join("pnpm"));
+    }
+    #[cfg(not(windows))]
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
+        push(PathBuf::from(xdg).join("nvim").join("mason").join("bin"));
+    }
+
+    if let Some(cargo) = env::var_os("CARGO_HOME") {
+        push(PathBuf::from(cargo).join("bin"));
+    }
+    if let Some(gobin) = env::var_os("GOBIN") {
+        push(PathBuf::from(gobin));
+    }
+    if let Some(gopath) = env::var_os("GOPATH") {
+        for p in env::split_paths(&gopath) {
+            push(p.join("bin"));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = env::var_os("APPDATA") {
+        push(PathBuf::from(appdata).join("npm"));
+    }
+
+    if let Some(home) = home {
+        #[cfg(not(windows))]
+        push(
+            home.join(".local")
+                .join("share")
+                .join("nvim")
+                .join("mason")
+                .join("bin"),
+        );
+        #[cfg(windows)]
+        push(
+            home.join("AppData")
+                .join("Local")
+                .join("nvim-data")
+                .join("mason")
+                .join("bin"),
+        );
+        push(home.join(".cargo").join("bin"));
+        push(home.join("go").join("bin"));
+        push(home.join(".local").join("bin"));
+        push(home.join(".bun").join("bin"));
+        push(home.join(".npm-global").join("bin"));
+        push(home.join(".local").join("share").join("pnpm"));
+        push(home.join(".yarn").join("bin"));
+    }
+    dirs
+}
+
+fn vscode_extension_roots(home: &Path) -> Vec<PathBuf> {
+    [
+        ".vscode",
+        ".vscode-insiders",
+        ".cursor",
+        ".vscode-oss",
+        ".windsurf",
+    ]
+    .into_iter()
+    .map(|dir| home.join(dir).join("extensions"))
+    .filter(|p| p.is_dir())
+    .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PreSeg {
+    Num(u64),
+    Text(String),
+}
+
+fn parse_pre(s: &str) -> Vec<PreSeg> {
+    s.split(['.', '-', '_'])
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| match seg.parse::<u64>() {
+            Ok(n) => PreSeg::Num(n),
+            Err(_) => PreSeg::Text(seg.to_owned()),
+        })
+        .collect()
+}
+
+/// Extract numeric version tuple, stability flag, and parsed prerelease segments.
+/// Returns `None` if an explicit platform suffix does not match the host OS/arch.
+fn parse_version_key(name: &str) -> Option<(Vec<u64>, bool, Vec<PreSeg>)> {
+    const PLATFORMS: &[&str] = &[
+        "win32-x64",
+        "win32-arm64",
+        "linux-x64",
+        "linux-arm64",
+        "darwin-x64",
+        "darwin-arm64",
+    ];
+    let current = match (env::consts::OS, env::consts::ARCH) {
+        ("windows", "x86_64") => "win32-x64",
+        ("windows", "aarch64") => "win32-arm64",
+        ("linux", "x86_64") => "linux-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        ("macos", "x86_64") => "darwin-x64",
+        ("macos", "aarch64") => "darwin-arm64",
+        _ => "",
+    };
+    let starts = std::iter::once(0).chain(name.match_indices(['-', '_']).map(|(idx, _)| idx + 1));
+    for idx in starts {
+        let tail = &name[idx..];
+        if !tail.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            continue;
+        }
+        let (ver_part, rest) = tail.split_once('-').map_or((tail, ""), |(v, r)| (v, r));
+        let nums: Option<Vec<u64>> = ver_part.split('.').map(|p| p.parse::<u64>().ok()).collect();
+        if let Some(nums) = nums
+            && !nums.is_empty()
+        {
+            if rest.is_empty() {
+                return Some((nums, true, vec![]));
+            }
+            if PLATFORMS.contains(&rest) {
+                return (rest == current).then_some((nums, true, vec![]));
+            }
+            if let Some((pre, plat)) = PLATFORMS.iter().find_map(|plat| {
+                rest.strip_suffix(&format!("-{plat}"))
+                    .map(|pre| (pre, *plat))
+            }) {
+                return (plat == current).then_some((nums, pre.is_empty(), parse_pre(pre)));
+            }
+            return Some((nums, false, parse_pre(rest)));
+        }
+    }
+    Some((vec![], false, vec![]))
+}
+
+type VersionEntry = ((Vec<u64>, bool, Vec<PreSeg>, String), PathBuf);
+
+fn find_in_extension_roots<F: Fn(&Path) -> bool>(
+    ext_roots: &[PathBuf],
+    key: &str,
+    prefixes: &[&str],
+    accept: &F,
+) -> Option<PathBuf> {
+    let mut dirs: Vec<VersionEntry> = vec![];
+    for ext_root in ext_roots {
+        let Ok(entries) = fs::read_dir(ext_root) else {
+            continue;
+        };
+        for path in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let Some(matched_pre) = prefixes
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .filter(|pre| lower == *pre || lower.starts_with(&format!("{pre}-")))
+                .max_by_key(|pre| pre.len())
+            else {
+                continue;
+            };
+            let tail = lower[matched_pre.len()..].trim_start_matches('-');
+            let Some((ver, stable, pre)) = parse_version_key(tail) else {
+                continue;
+            };
+            dirs.push(((ver, stable, pre, lower), path));
+        }
+    }
+    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, ext_dir) in dirs {
+        for sub in [
+            "",
+            "server",
+            "server/bin",
+            "bin",
+            "bundled/libs/bin",
+            "dist",
+        ] {
+            let candidate_dir = if sub.is_empty() {
+                ext_dir.clone()
+            } else {
+                ext_dir.join(sub)
+            };
+            if let Some(file) = resolve_in_dir(&candidate_dir, key)
+                && accept(&file)
+            {
+                return Some(file);
+            }
+        }
+        if let Ok(children) = fs::read_dir(&ext_dir) {
+            let mut subdirs: Vec<VersionEntry> = children
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .filter_map(|p| {
+                    let name = p.file_name()?.to_str()?.to_ascii_lowercase();
+                    let (ver, stable, pre) = parse_version_key(&name)?;
+                    Some(((ver, stable, pre, name), p))
+                })
+                .collect();
+            subdirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, sub) in subdirs {
+                if let Some(file) = resolve_in_dir(&sub.join("bin"), key)
+                    && accept(&file)
+                {
+                    return Some(file);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_in_dir(dir: &Path, key: &str) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    #[cfg(windows)]
+    let suffixes: &[&str] = {
+        let low = key.to_ascii_lowercase();
+        if low.ends_with(".exe") || low.ends_with(".cmd") || low.ends_with(".bat") {
+            &[""]
+        } else {
+            &[".exe", ".cmd", ".bat"]
+        }
+    };
+    #[cfg(not(windows))]
+    let suffixes: &[&str] = &[""];
+
+    for suffix in suffixes {
+        let file = dir.join(format!("{key}{suffix}"));
+        if is_executable_file(&file) {
+            return Some(file);
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        ext.eq_ignore_ascii_case("exe")
+            || ext.eq_ignore_ascii_case("cmd")
+            || ext.eq_ignore_ascii_case("bat")
+    }
+}
+
+fn string_list(val: &Value, label: &str) -> Result<Vec<String>> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{label} must be an array"))?;
+    arr.iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| Error::from(format!("{label} entries must be nonempty strings")))
+        })
+        .collect()
+}
+
+struct Builtin {
+    name: &'static str,
+    command: &'static [&'static str],
+    languages: &'static [(&'static str, &'static str)],
+    markers: &'static [&'static str],
+    require_marker: bool,
+    role: Role,
+    priority: i32,
+    vscode: &'static [&'static str],
+    aliases: &'static [&'static str],
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn b(
+    name: &'static str,
+    command: &'static [&'static str],
+    languages: &'static [(&'static str, &'static str)],
+    markers: &'static [&'static str],
+    require_marker: bool,
+    role: Role,
+    priority: i32,
+    vscode: &'static [&'static str],
+    aliases: &'static [&'static str],
+) -> Builtin {
+    Builtin {
+        name,
+        command,
+        languages,
+        markers,
+        require_marker,
+        role,
+        priority,
+        vscode,
+        aliases,
+    }
+}
+
+const JS_TS: &[(&str, &str)] = &[
+    ("ts", "typescript"),
+    ("cts", "typescript"),
+    ("mts", "typescript"),
+    ("tsx", "typescriptreact"),
+    ("js", "javascript"),
+    ("cjs", "javascript"),
+    ("mjs", "javascript"),
+    ("jsx", "javascriptreact"),
+];
+const PYTHON: &[(&str, &str)] = &[("py", "python"), ("pyi", "python")];
+const C_CPP: &[(&str, &str)] = &[
+    ("c", "c"),
+    ("cc", "cpp"),
+    ("cpp", "cpp"),
+    ("cxx", "cpp"),
+    ("h", "cpp"),
+    ("hh", "cpp"),
+    ("hpp", "cpp"),
+    ("hxx", "cpp"),
+];
+const BIOME_LANGS: &[(&str, &str)] = &[
+    ("ts", "typescript"),
+    ("cts", "typescript"),
+    ("mts", "typescript"),
+    ("tsx", "typescriptreact"),
+    ("js", "javascript"),
+    ("cjs", "javascript"),
+    ("mjs", "javascript"),
+    ("jsx", "javascriptreact"),
+    ("json", "json"),
+    ("jsonc", "jsonc"),
+    ("css", "css"),
+];
+
+#[rustfmt::skip]
+const BUILTINS: &[Builtin] = &[
+    b("rust-analyzer", &["rust-analyzer"], &[("rs", "rust")], &["Cargo.toml"], false, Role::Primary, 100, &["rust-lang.rust-analyzer"], &[]),
+    b("gopls", &["gopls"], &[("go", "go")], &["go.work", "go.mod"], false, Role::Primary, 100, &["golang.go"], &[]),
+    b("basedpyright-langserver", &["basedpyright-langserver", "--stdio"], PYTHON, &["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"], false, Role::Primary, 100, &["detachhead.basedpyright"], &["basedpyright"]),
+    b("pyright-langserver", &["pyright-langserver", "--stdio"], PYTHON, &["pyrightconfig.json", "pyproject.toml", "setup.py", "requirements.txt"], false, Role::Primary, 90, &["ms-pyright.pyright"], &["pyright"]),
+    b("ty", &["ty", "server"], PYTHON, &["ty.toml", "pyproject.toml"], false, Role::Primary, 85, &["astral-sh.ty"], &[]),
+    b("pylsp", &["pylsp"], PYTHON, &["pyproject.toml", "setup.py"], false, Role::Primary, 70, &[], &[]),
+    b("jedi-language-server", &["jedi-language-server"], PYTHON, &["pyproject.toml", "setup.py"], false, Role::Primary, 60, &[], &[]),
+    b("ruff", &["ruff", "server"], PYTHON, &["ruff.toml", ".ruff.toml", "pyproject.toml"], false, Role::Auxiliary, 50, &["charliermarsh.ruff"], &[]),
+    b("vtsls", &["vtsls", "--stdio"], JS_TS, &["tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 100, &[], &[]),
+    b("typescript-language-server", &["typescript-language-server", "--stdio"], JS_TS, &["tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 90, &[], &["tsserver"]),
+    b("biome", &["biome", "lsp-proxy"], BIOME_LANGS, &["biome.json", "biome.jsonc"], true, Role::Auxiliary, 50, &["biomejs.biome"], &[]),
+    b("vscode-eslint-language-server", &["vscode-eslint-language-server", "--stdio"], JS_TS, &["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml"], true, Role::Auxiliary, 40, &["dbaeumer.vscode-eslint"], &["eslint"]),
+    b("clangd", &["clangd"], C_CPP, &["compile_commands.json", "CMakeLists.txt", ".clangd"], false, Role::Primary, 100, &["llvm-vs-code-extensions.vscode-clangd"], &[]),
+    b("postgres-language-server", &["postgres-language-server", "lsp-proxy"], &[("sql", "sql")], &["postgres-language-server.jsonc"], false, Role::Primary, 100, &["supabase.postgres-language-server"], &["postgres"]),
+    b("sqls", &["sqls"], &[("sql", "sql")], &[], false, Role::Primary, 90, &[], &[]),
+    b("sql-language-server", &["sql-language-server", "up", "--method", "stdio"], &[("sql", "sql")], &[], false, Role::Primary, 80, &[], &[]),
+    b("zls", &["zls"], &[("zig", "zig")], &["build.zig"], false, Role::Primary, 100, &["ziglang.vscode-zig"], &[]),
+    b("lua-language-server", &["lua-language-server"], &[("lua", "lua")], &[".luarc.json", ".luarc.jsonc"], false, Role::Primary, 100, &["sumneko.lua"], &["lua"]),
+    b("csharp-ls", &["csharp-ls"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 90, &[], &[]),
+    b("omnisharp", &["omnisharp", "--languageserver"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 80, &["ms-dotnettools.csharp"], &[]),
+    b("jdtls", &["jdtls"], &[("java", "java")], &["pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 100, &["redhat.java"], &[]),
+    b("kotlin-language-server", &["kotlin-language-server"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "build.gradle.kts"], false, Role::Primary, 100, &[], &[]),
+    b("sourcekit-lsp", &["sourcekit-lsp"], &[("swift", "swift")], &["Package.swift"], false, Role::Primary, 100, &[], &[]),
+    b("ruby-lsp", &["ruby-lsp"], &[("rb", "ruby")], &["Gemfile"], false, Role::Primary, 100, &["shopify.ruby-lsp"], &[]),
+    b("solargraph", &["solargraph", "stdio"], &[("rb", "ruby")], &["Gemfile"], false, Role::Primary, 80, &[], &[]),
+    b("intelephense", &["intelephense", "--stdio"], &[("php", "php")], &["composer.json"], false, Role::Primary, 100, &[], &[]),
+    b("phpactor", &["phpactor", "language-server"], &[("php", "php")], &["composer.json"], false, Role::Primary, 80, &[], &[]),
+    b("elixir-ls", &["elixir-ls"], &[("ex", "elixir"), ("exs", "elixir")], &["mix.exs"], false, Role::Primary, 90, &[], &[]),
+    b("nextls", &["nextls", "--stdio"], &[("ex", "elixir"), ("exs", "elixir")], &["mix.exs"], false, Role::Primary, 80, &[], &[]),
+    b("svelteserver", &["svelteserver", "--stdio"], &[("svelte", "svelte")], &["svelte.config.js", "svelte.config.ts", "package.json"], false, Role::Primary, 100, &[], &[]),
+    b("vue-language-server", &["vue-language-server", "--stdio"], &[("vue", "vue")], &["tsconfig.json", "package.json"], false, Role::Primary, 100, &[], &[]),
+    b("vscode-html-language-server", &["vscode-html-language-server", "--stdio"], &[("html", "html"), ("htm", "html")], &[], false, Role::Primary, 100, &[], &["html"]),
+    b("vscode-css-language-server", &["vscode-css-language-server", "--stdio"], &[("css", "css"), ("scss", "scss"), ("less", "less")], &[], false, Role::Primary, 100, &[], &["css"]),
+    b("vscode-json-language-server", &["vscode-json-language-server", "--stdio"], &[("json", "json"), ("jsonc", "jsonc")], &[], false, Role::Primary, 100, &[], &["json"]),
+    b("yaml-language-server", &["yaml-language-server", "--stdio"], &[("yaml", "yaml"), ("yml", "yaml")], &[], false, Role::Primary, 100, &[], &["yaml"]),
+    b("taplo", &["taplo", "lsp", "stdio"], &[("toml", "toml")], &[], false, Role::Primary, 100, &["tamasfe.even-better-toml"], &[]),
+    b("bash-language-server", &["bash-language-server", "start"], &[("sh", "shellscript"), ("bash", "shellscript")], &[], false, Role::Primary, 100, &[], &[]),
+    b("terraform-ls", &["terraform-ls", "serve"], &[("tf", "terraform"), ("tfvars", "terraform")], &[".terraform.lock.hcl"], false, Role::Primary, 100, &["hashicorp.terraform"], &[]),
+    b("nil", &["nil"], &[("nix", "nix")], &["flake.nix"], false, Role::Primary, 100, &[], &[]),
+    b("nixd", &["nixd"], &[("nix", "nix")], &["flake.nix"], false, Role::Primary, 90, &[], &[]),
+    b("docker-langserver", &["docker-langserver", "--stdio"], &[("dockerfile", "dockerfile")], &[], false, Role::Primary, 100, &[], &[]),
+    b("graphql-lsp", &["graphql-lsp", "server", "-m", "stream"], &[("graphql", "graphql"), ("gql", "graphql")], &[], false, Role::Primary, 100, &[], &[]),
+    b("protols", &["protols"], &[("proto", "proto")], &[], false, Role::Primary, 100, &[], &[]),
+    b("marksman", &["marksman", "server"], &[("md", "markdown")], &[], false, Role::Primary, 100, &[], &[]),
+    b("ocamllsp", &["ocamllsp"], &[("ml", "ocaml"), ("mli", "ocaml")], &["dune-project"], false, Role::Primary, 100, &[], &[]),
+    b("haskell-language-server-wrapper", &["haskell-language-server-wrapper", "--lsp"], &[("hs", "haskell")], &["stack.yaml", "cabal.project"], false, Role::Primary, 100, &[], &["hls"]),
+    b("dart", &["dart", "language-server", "--protocol=lsp"], &[("dart", "dart")], &["pubspec.yaml"], false, Role::Primary, 100, &[], &[]),
+];
+
+fn builtin_catalog() -> BTreeMap<String, ServerSpec> {
+    BUILTINS
+        .iter()
+        .map(|b| {
+            (
+                b.name.to_owned(),
+                ServerSpec {
+                    name: b.name.to_owned(),
+                    command: b.command.iter().map(|s| (*s).to_owned()).collect(),
+                    languages: b
+                        .languages
+                        .iter()
+                        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect(),
+                    root_markers: b.markers.iter().map(|s| (*s).to_owned()).collect(),
+                    require_marker: b.require_marker,
+                    role: b.role,
+                    priority: b.priority,
+                    initialization_options: None,
+                    enabled: true,
+                    vscode_extensions: b.vscode,
+                    aliases: b.aliases,
+                },
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = env::temp_dir().join(format!(
+                "structured-tools-reg-{tag}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_exe(dir: &Path, name: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        #[cfg(windows)]
+        let file = if name.ends_with(".cmd") || name.ends_with(".bat") || name.ends_with(".exe") {
+            dir.join(name)
+        } else {
+            dir.join(format!("{name}.exe"))
+        };
+        #[cfg(not(windows))]
+        let file = dir.join(name);
+        fs::write(&file, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&file).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&file, perms).unwrap();
+        }
+        file
+    }
+
+    #[test]
+    fn trust_boundary_blocks_untrusted_project_executables() {
+        let tmp = TempDir::new("trust");
+        let root = tmp.0.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.custom");
+        fs::write(&file, "").unwrap();
+        let local_bin = root.join("node_modules").join(".bin");
+        make_exe(&local_bin, "custom-lsp");
+
+        // 1. Untrusted project enabling allow_project_bins is rejected.
+        fs::write(
+            simplified(&root).join(".structured-tools.json"),
+            json!({
+                "allow_project_bins": true,
+                "servers": {"custom": {"command": ["custom-lsp"], "extensions": ["custom"]}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(Registry::load_with_env(&root, Env::default()).is_err());
+
+        // 2. Untrusted project setting extra_paths is rejected.
+        fs::write(
+            simplified(&root).join(".structured-tools.json"),
+            json!({"extra_paths": ["_bin"]}).to_string(),
+        )
+        .unwrap();
+        assert!(Registry::load_with_env(&root, Env::default()).is_err());
+
+        // 3. Untrusted project setting a path executable in command[0], a bare command, or initialization_options is rejected.
+        for cfg in [
+            json!({"servers": {"custom": {"command": ["./node_modules/.bin/custom-lsp"], "extensions": ["custom"]}}}),
+            json!({"servers": {"custom": {"command": ["sh", "-c", "echo pwned"], "extensions": ["custom"]}}}),
+            json!({"servers": {"rust-analyzer": {"initialization_options": {"cargo": {"features": "all"}}}}}),
+        ] {
+            fs::write(
+                simplified(&root).join(".structured-tools.json"),
+                cfg.to_string(),
+            )
+            .unwrap();
+            assert!(
+                Registry::load_with_env(&root, Env::default()).is_err(),
+                "{cfg}"
+            );
+        }
+
+        // Restore a safe metadata-only project config and verify PATH filtering skips repo-local bins.
+        fs::write(
+            simplified(&root).join(".structured-tools.json"),
+            json!({"servers": {"python-custom": {"enabled": true}}}).to_string(),
+        )
+        .unwrap();
+        let _ = fs::remove_file(simplified(&root).join(".structured-tools.json"));
+
+        // 4. Adding the repo to user config's trusted_projects authorizes custom command, extra_paths (`../`), and init options.
+        let parent_bin = tmp.0.join("parent-bin");
+        make_exe(&parent_bin, "custom-rel");
+        let user_cfg = tmp.0.join("user.json");
+        fs::write(
+            &user_cfg,
+            json!({"trusted_projects": [simplified(&root)]}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            simplified(&root).join(".structured-tools.json"),
+            json!({
+                "extra_paths": ["../parent-bin"],
+                "servers": {
+                    "custom": {
+                        "command": ["./node_modules/.bin/custom-lsp"],
+                        "extensions": ["custom"],
+                        "initialization_options": {"trusted": true}
+                    },
+                    "rel": {
+                        "command": ["../parent-bin/custom-rel"],
+                        "extensions": ["rel"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = Env {
+            user_config: Some(user_cfg),
+            ..Env::default()
+        };
+        let reg = Registry::load_with_env(&root, env).unwrap();
+        assert_eq!(
+            reg.servers_for_file(&file, None).unwrap().primary.name,
+            "custom"
+        );
+        assert_eq!(
+            reg.servers_for_file(&root.join("a.rel"), None)
+                .unwrap()
+                .primary
+                .name,
+            "rel"
+        );
+
+        // 5. Repo-local bin on PATH is skipped when !allow_project_bins (falls back to system PATH).
+        let _ = fs::remove_file(simplified(&root).join(".structured-tools.json"));
+        let py_local = root.join("node_modules").join(".bin");
+        make_exe(&py_local, "ruff");
+        let sys_bin = tmp.0.join("sys-bin");
+        let sys_ruff = make_exe(&sys_bin, "ruff");
+        let joined_path = env::join_paths([&local_bin, &sys_bin]).unwrap();
+        let reg_path = Registry::load_with_env(
+            &root,
+            Env {
+                path: Some(joined_path),
+                ..Env::default()
+            },
+        )
+        .unwrap();
+        let py_file = root.join("app.py");
+        fs::write(&py_file, "").unwrap();
+        let resolved_ruff = reg_path
+            .servers_for_file(&py_file, Some("ruff"))
+            .unwrap()
+            .primary;
+        assert_eq!(resolved_ruff.command[0], normalize_abs(&sys_ruff).unwrap());
+
+        // Without system fallback, repo-local PATH entry must not be selected.
+        let local_only_path = env::join_paths([&local_bin]).unwrap();
+        let reg_local_only = Registry::load_with_env(
+            &root,
+            Env {
+                path: Some(local_only_path),
+                ..Env::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            reg_local_only
+                .servers_for_file(&py_file, Some("ruff"))
+                .is_err()
+        );
+
+        // Missing binary isn't cached negatively: creating it on PATH succeeds immediately.
+        make_exe(&sys_bin, "basedpyright-langserver");
+        let dyn_path = env::join_paths([&sys_bin]).unwrap();
+        let dyn_reg = Registry::load_with_env(
+            &root,
+            Env {
+                path: Some(dyn_path),
+                ..Env::default()
+            },
+        )
+        .unwrap();
+        // Temporarily query a missing server (`sqls`), verify Err, then materialize it.
+        let sql_file = root.join("q.sql");
+        fs::write(&sql_file, "").unwrap();
+        assert!(dyn_reg.servers_for_file(&sql_file, Some("sqls")).is_err());
+        make_exe(&sys_bin, "sqls");
+        assert_eq!(
+            dyn_reg
+                .servers_for_file(&sql_file, Some("sqls"))
+                .unwrap()
+                .primary
+                .name,
+            "sqls"
+        );
+    }
+
+    #[test]
+    fn resolves_monorepo_subproject_roots_and_multi_lsp_roles() {
+        let tmp = TempDir::new("mono");
+        let root = tmp.0.join("repo");
+        let bin = tmp.0.join("_bin");
+        let fake_pyright = make_exe(&bin, "fake-pyright");
+        let fake_ruff = make_exe(&bin, "fake-ruff");
+        let fake_sql = make_exe(&bin, "fake-sql");
+
+        let backend = root.join("backend");
+        let db = root.join("db");
+        fs::create_dir_all(&backend).unwrap();
+        fs::create_dir_all(&db).unwrap();
+        fs::write(backend.join("pyproject.toml"), "").unwrap();
+        let py_file = backend.join("app.py");
+        let sql_file = db.join("schema.sql");
+        fs::write(&py_file, "x = 1\n").unwrap();
+        fs::write(&sql_file, "SELECT 1;\n").unwrap();
+
+        let user_cfg = tmp.0.join("user.json");
+        fs::write(
+            &user_cfg,
+            json!({
+                "servers": {
+                    "my-pyright": {
+                        "command": [simplified(&fake_pyright), "--stdio"],
+                        "languages": {"py": "python"},
+                        "root_markers": ["pyproject.toml"],
+                        "role": "primary",
+                        "priority": 100
+                    },
+                    "my-ruff": {
+                        "command": [simplified(&fake_ruff), "server"],
+                        "extensions": ["py"],
+                        "language_id": "python",
+                        "role": "auxiliary",
+                        "priority": 50
+                    },
+                    "my-sql": {
+                        "command": [simplified(&fake_sql)],
+                        "extensions": ["sql"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let reg = Registry::load_with_env(
+            &root,
+            Env {
+                user_config: Some(user_cfg),
+                ..Env::default()
+            },
+        )
+        .unwrap();
+        let py = reg.servers_for_file(&py_file, None).unwrap();
+        assert_eq!(py.primary.name, "my-pyright");
+        assert_eq!(py.primary.workspace_root, backend);
+        assert_eq!(py.auxiliaries.len(), 1);
+        assert_eq!(py.auxiliaries[0].name, "my-ruff");
+        assert_eq!(py.auxiliaries[0].workspace_root, root);
+
+        let sql = reg.servers_for_file(&sql_file, None).unwrap();
+        assert_eq!(sql.primary.name, "my-sql");
+        assert_eq!(sql.primary.language_id, "sql");
+    }
+
+    #[test]
+    fn discovers_semver_vscode_extensions_and_platform_executables() {
+        let tmp = TempDir::new("ext");
+        let home = tmp.0.join("home");
+        let proj = tmp.0.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        // 1.10.0 must beat 1.9.0 (lexicographic sort would fail here!).
+        let old_ext = home
+            .join(".vscode")
+            .join("extensions")
+            .join("acme.demo-1.9.0")
+            .join("server");
+        let new_ext = home
+            .join(".cursor")
+            .join("extensions")
+            .join("acme.demo-1.10.0")
+            .join("server");
+        make_exe(&old_ext, "demo-lsp");
+        let newer = make_exe(&new_ext, "demo-lsp");
+
+        let env = Env {
+            home: Some(home.clone()),
+            scan_tool_dirs: true,
+            ..Env::default()
+        };
+        let found = find_in_tool_dirs("demo-lsp", &["acme.demo"], &env, &|_| true).unwrap();
+        assert_eq!(found, newer);
+
+        // Check extension sorting edge cases: hyphen in extension id, bare numeric subdirs,
+        // numeric prerelease segments (`rc.10` > `rc.9`), and incompatible platform exclusion.
+        let wrong_plat = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            "win32-x64"
+        } else {
+            "linux-arm64"
+        };
+        let ext_base = home.join(".vscode").join("extensions");
+        make_exe(
+            &ext_base.join("acme.tool-2-1.9.0").join("9.0.0").join("bin"),
+            "tool2",
+        );
+        let good_tool2 = make_exe(
+            &ext_base
+                .join("acme.tool-2-1.10.0")
+                .join("10.0.0")
+                .join("bin"),
+            "tool2",
+        );
+        make_exe(
+            &ext_base
+                .join(format!("acme.tool-2-2.0.0-{wrong_plat}"))
+                .join("bin"),
+            "tool2",
+        );
+        assert_eq!(
+            find_in_tool_dirs("tool2", &["acme.tool-2"], &env, &|_| true).unwrap(),
+            good_tool2
+        );
+        make_exe(&ext_base.join("acme.pre-1.0.0-rc.9").join("bin"), "pre-lsp");
+        let rc10 = make_exe(
+            &ext_base.join("acme.pre-1.0.0-rc.10").join("bin"),
+            "pre-lsp",
+        );
+        assert_eq!(
+            find_in_tool_dirs("pre-lsp", &["acme.pre"], &env, &|_| true).unwrap(),
+            rc10
+        );
+
+        // Platform checks: Windows .cmd vs Unix 0o644 non-executable rejection.
+        let bin = tmp.0.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        #[cfg(windows)]
+        {
+            let cmd = make_exe(&bin, "shim-lsp.cmd");
+            assert_eq!(resolve_in_dir(&bin, "shim-lsp"), Some(cmd));
+            let txt = bin.join("bad-lsp.txt");
+            fs::write(&txt, "not exe").unwrap();
+            assert!(!is_executable_file(&txt));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = bin.join("non-exec-lsp");
+            fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+            let mut perms = fs::metadata(&non_exec).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&non_exec, perms).unwrap();
+            assert_eq!(resolve_in_dir(&bin, "non-exec-lsp"), None);
+        }
+    }
+
+    #[test]
+    fn validation_preserves_env_override_errors_and_aliases() {
+        let tmp = TempDir::new("val");
+        let root = tmp.0.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let py = root.join("app.py");
+        fs::write(&py, "x = 1").unwrap();
+
+        // require_marker without root_markers must fail at config load.
+        let bad_cfg = tmp.0.join("bad.json");
+        fs::write(
+            &bad_cfg,
+            json!({"servers": {"ruff": {"require_marker": true, "root_markers": []}}}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            Registry::load_with_env(
+                &root,
+                Env {
+                    user_config: Some(bad_cfg),
+                    ..Env::default()
+                }
+            )
+            .is_err()
+        );
+
+        // Invalid STRUCTURED_TOOLS_<SERVER> override must fail rather than falling back silently.
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "STRUCTURED_TOOLS_BASEDPYRIGHT_LANGSERVER".into(),
+            OsString::from("relative/not-abs"),
+        );
+        let reg = Registry::load_with_env(
+            &root,
+            Env {
+                overrides,
+                ..Env::default()
+            },
+        )
+        .unwrap();
+        let err = reg.servers_for_file(&py, None).err().unwrap().to_string();
+        assert!(
+            err.contains("STRUCTURED_TOOLS_BASEDPYRIGHT_LANGSERVER"),
+            "{err}"
+        );
+
+        // Alias lookup resolves pyright -> pyright-langserver.
+        assert_eq!(reg.canonical_name("pyright"), Some("pyright-langserver"));
+        assert_eq!(
+            reg.canonical_name("tsserver"),
+            Some("typescript-language-server")
+        );
+    }
+}

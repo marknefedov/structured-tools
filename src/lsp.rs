@@ -1,78 +1,403 @@
-//! Language server process and wire primitives shared by the router.
-use crate::tools::{file_uri, simplified};
+//! Core LSP primitives: paths, file URIs, position encodings, framing, and process trees.
+//! Depends only on crate error types — no circular dependencies on registry, mux, or tools.
 use crate::{Error, Result};
 use serde_json::{Value, json};
-use std::env;
-use std::path::{Path, PathBuf};
+use std::fmt::Write as _;
+use std::io::{BufRead, Read};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio::process::Command;
 
-pub fn initialize(root: &Path) -> Result<Value> {
-    let folder = json!({"uri":file_uri(root)?,"name":root.file_name().unwrap_or_default().to_string_lossy()});
-    Ok(json!({
-        "processId":std::process::id(),"rootUri":folder["uri"],
-        "workspaceFolders":[folder],
-        "capabilities":{
-                "experimental":{"serverStatusNotification":true},
-                "workspace":{"workspaceFolders":true,"configuration":true},
-                "textDocument":{
-                    "documentSymbol":{"hierarchicalDocumentSymbolSupport":true},
-                    "diagnostic":{}, "publishDiagnostics":{"versionSupport":true},
-                    "callHierarchy":{}, "typeHierarchy":{}, "typeDefinition":{},
-                    "codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["","quickfix","refactor","source"]}}}
-                },
-                "general":{"positionEncodings":["utf-16"]}
-            }
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
 
-    }))
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PositionEncoding {
+    Utf8,
+    #[default]
+    Utf16,
+    Utf32,
 }
 
-pub fn executable(key: &str) -> Result<PathBuf> {
-    let var = format!(
-        "STRUCTURED_TOOLS_{}",
-        key.replace('-', "_").to_ascii_uppercase()
-    );
-    if let Some(path) = env::var_os(&var) {
-        let path = PathBuf::from(path);
-        ensure!(
-            path.is_absolute() && path.is_file(),
-            "{var} must be an absolute executable path"
-        );
-        return Ok(path);
-    }
-    // Resolve before setting the child's working directory. Don't implicitly
-    // pick up binaries from a repository on Windows.
-    let path = env::var_os("PATH").unwrap_or_default();
-    for dir in env::split_paths(&path).filter(|dir| dir.is_absolute()) {
-        for suffix in if cfg!(windows) {
-            &[".exe", ".cmd", ".bat"][..]
-        } else {
-            &[""][..]
-        } {
-            let file = dir.join(format!("{key}{suffix}"));
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if !file
-                    .metadata()
-                    .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-                {
-                    continue;
-                }
-            }
-            if file.is_file() {
-                return Ok(file);
-            }
+impl PositionEncoding {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "utf-8" => Ok(Self::Utf8),
+            "utf-16" => Ok(Self::Utf16),
+            "utf-32" => Ok(Self::Utf32),
+            _ => Err(format!("unknown position encoding {s:?}").into()),
         }
     }
-    Err(format!("cannot find {key} on PATH. Install it or set {var} to its absolute path").into())
+
+    pub fn from_capabilities(result: Option<&Value>) -> Self {
+        result
+            .and_then(|r| r["capabilities"]["positionEncoding"].as_str())
+            .and_then(|s| Self::parse(s).ok())
+            .unwrap_or(Self::Utf16)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Utf16 => "utf-16",
+            Self::Utf32 => "utf-32",
+        }
+    }
+
+    pub fn offset(self, text: &str, pos: &Value) -> Option<usize> {
+        self.offset_inner(text, pos, false)
+    }
+
+    pub fn offset_clamped(self, text: &str, pos: &Value) -> Option<usize> {
+        self.offset_inner(text, pos, true)
+    }
+
+    fn offset_inner(self, text: &str, pos: &Value, clamp: bool) -> Option<usize> {
+        let line = usize::try_from(pos["line"].as_u64()?).ok()?;
+        let mut units = usize::try_from(pos["character"].as_u64()?).ok()?;
+        let mut offset = if line == 0 {
+            0
+        } else {
+            text.match_indices('\n').nth(line - 1)?.0 + 1
+        };
+        for ch in text[offset..].chars() {
+            if units == 0 {
+                break;
+            }
+            if ch == '\r' || ch == '\n' {
+                return clamp.then_some(offset);
+            }
+            let step = match self {
+                Self::Utf8 => ch.len_utf8(),
+                Self::Utf16 => ch.len_utf16(),
+                Self::Utf32 => 1,
+            };
+            units = units.checked_sub(step)?;
+            offset += ch.len_utf8();
+        }
+        (units == 0 || clamp).then_some(offset)
+    }
+
+    /// Convert a byte offset into a line/character JSON position.
+    /// Returns `None` if `offset` is out of bounds or not on a UTF-8 char boundary.
+    pub fn position(self, text: &str, offset: usize) -> Option<Value> {
+        if offset > text.len() || !text.is_char_boundary(offset) {
+            return None;
+        }
+        let prefix = &text[..offset];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count();
+        let tail = prefix.rsplit('\n').next().unwrap_or("");
+        let character = match self {
+            Self::Utf8 => tail.len(),
+            Self::Utf16 => tail.encode_utf16().count(),
+            Self::Utf32 => tail.chars().count(),
+        };
+        Some(json!({"line": line, "character": character}))
+    }
+
+    pub fn convert_position(self, text: &str, pos: &Value, to: Self) -> Option<Value> {
+        self.convert_position_inner(text, pos, to, false)
+    }
+
+    fn convert_position_inner(
+        self,
+        text: &str,
+        pos: &Value,
+        to: Self,
+        clamp: bool,
+    ) -> Option<Value> {
+        if self == to {
+            return Some(pos.clone());
+        }
+        let off = self.offset_inner(text, pos, clamp)?;
+        to.position(text, off)
+    }
+
+    pub fn convert_range_clamped(self, text: &str, range: &Value, to: Self) -> Option<Value> {
+        if self == to {
+            return Some(range.clone());
+        }
+        let start = self.convert_position_inner(text, &range["start"], to, true)?;
+        let end = self.convert_position_inner(text, &range["end"], to, true)?;
+        Some(json!({"start": start, "end": end}))
+    }
+}
+
+pub fn simplified(path: &Path) -> &Path {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/"))
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Path::new(rest);
+    }
+    path
+}
+
+/// True only for genuine relative paths (excludes Windows drive-rooted `/foo` and `C:foo`).
+pub fn is_truly_relative(path: &Path) -> bool {
+    path.is_relative()
+        && !path.has_root()
+        && !matches!(path.components().next(), Some(Component::Prefix(_)))
+}
+
+fn push_percent_encoded(out: &mut String, bytes: &[u8]) {
+    for &b in bytes {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-'
+                    | b'_'
+                    | b'.'
+                    | b'~'
+                    | b':'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b'@'
+            )
+        {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+}
+
+pub fn file_uri(path: &Path) -> Result<String> {
+    let path = simplified(path);
+    ensure!(path.is_absolute(), "invalid file path: {}", path.display());
+    let mut uri = String::from("file://");
+    #[cfg(windows)]
+    {
+        let s = path
+            .to_str()
+            .ok_or_else(|| format!("invalid file path: {}", path.display()))?;
+        let bytes = s.as_bytes();
+        ensure!(
+            bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':'),
+            "invalid file path: {}",
+            path.display()
+        );
+        uri.push('/');
+        uri.push((bytes[0] as char).to_ascii_lowercase());
+        uri.push(':');
+        push_percent_encoded(&mut uri, s[2..].replace('\\', "/").as_bytes());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        push_percent_encoded(&mut uri, path.as_os_str().as_bytes());
+    }
+    Ok(uri)
+}
+
+pub fn file_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("file://"))
+        .map(|_| &uri[7..])?
+        .split(['?', '#'])
+        .next()?;
+    let (host, raw) = rest.split_once('/')?;
+    if (!host.is_empty() && !host.eq_ignore_ascii_case("localhost")) || raw.starts_with('/') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len() + 1);
+    #[cfg(unix)]
+    decoded.push(b'/');
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = if bytes[i] == b'%' {
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)? as u8;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)? as u8;
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            i += 1;
+            bytes[i - 1]
+        };
+        if b == 0 {
+            return None;
+        }
+        decoded.push(b);
+    }
+    #[cfg(windows)]
+    {
+        let s = String::from_utf8(decoded).ok()?;
+        let b = s.as_bytes();
+        if !b.first().is_some_and(u8::is_ascii_alphabetic) || b.get(1) != Some(&b':') {
+            return None;
+        }
+        if b.len() == 2 {
+            return Some(PathBuf::from(format!("{s}\\")));
+        }
+        if b.get(2) != Some(&b'/') {
+            return None;
+        }
+        Some(PathBuf::from(s.replace('/', "\\")))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+    }
+}
+
+/// Canonicalize existing local paths so symlinks, junctions, and drive-letter spellings
+/// map to the same document key while preserving wire URIs for editors.
+pub fn uri_key(uri: &str) -> String {
+    if let Some(path) = file_path(uri)
+        && let Ok(path) = path.canonicalize()
+        && let Ok(key) = file_uri(&path)
+    {
+        return key;
+    }
+    normalize_drive(uri)
+}
+
+fn normalize_drive(uri: &str) -> String {
+    #[cfg(windows)]
+    if let Some(rest) = uri.strip_prefix("file:///")
+        && let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic)
+        && let Some(path) = rest[1..]
+            .strip_prefix(':')
+            .or_else(|| rest[1..].strip_prefix("%3A"))
+            .or_else(|| rest[1..].strip_prefix("%3a"))
+    {
+        return format!("file:///{}:{path}", drive.to_ascii_lowercase());
+    }
+    uri.to_owned()
+}
+
+pub fn project_file(root: &Path, path: &Path) -> Result<PathBuf> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| Error::from(e).context(format!("resolving {}", simplified(path).display())))?;
+    ensure!(
+        canonical.starts_with(root),
+        "path {} is outside project root {}",
+        simplified(&canonical).display(),
+        simplified(root).display()
+    );
+    ensure!(
+        canonical.is_file(),
+        "expected a file, got directory {}",
+        simplified(&canonical).display()
+    );
+    ensure!(
+        canonical.metadata()?.len() <= MAX_SOURCE_BYTES,
+        "source file exceeds 4 MiB"
+    );
+    Ok(canonical)
+}
+
+pub fn uri_path(root: &Path, uri: &str) -> Result<PathBuf> {
+    let path = file_path(uri).ok_or_else(|| format!("expected local file URI, got {uri:?}"))?;
+    project_file(root, &path)
+}
+
+/// Canonical project root for a starting directory (or file's parent).
+/// Shared between global MCP routing and `structured-tools lsp` so both hit the same broker.
+pub fn discover_project_root(
+    start: &Path,
+    client_roots: &[PathBuf],
+    home: Option<&Path>,
+) -> Result<PathBuf> {
+    let dir = if start.is_file() {
+        start.parent().unwrap_or(start)
+    } else {
+        start
+    };
+    let canonical = dir
+        .canonicalize()
+        .map_err(|e| Error::from(e).context(format!("resolving {}", simplified(dir).display())))?;
+    ensure!(
+        canonical.is_dir(),
+        "project root must be a directory: {}",
+        simplified(&canonical).display()
+    );
+
+    let canonical_home = home.and_then(|h| h.canonicalize().ok());
+    let deepest_client = client_roots
+        .iter()
+        .filter(|r| canonical.starts_with(r))
+        .max_by_key(|r| r.components().count());
+
+    // 1. Nearest `.git` (handles both repos and linked worktrees), avoiding dotfiles-in-$HOME.
+    //    Keep identical behavior with `structured-tools lsp` so both hit the same broker.
+    if let Some(git) = canonical
+        .ancestors()
+        .find(|p| simplified(p).join(".git").exists())
+        && canonical_home.as_deref() != Some(git)
+    {
+        return Ok(git.to_path_buf());
+    }
+
+    // 2. Longest matching MCP client root.
+    if let Some(client) = deepest_client {
+        return Ok(client.clone());
+    }
+
+    // 3. Nearest `.structured-tools.json`.
+    if let Some(cfg) = canonical
+        .ancestors()
+        .find(|p| simplified(p).join(".structured-tools.json").is_file())
+        && canonical_home.as_deref() != Some(cfg)
+    {
+        return Ok(cfg.to_path_buf());
+    }
+
+    // 4. Fallback to the canonical starting directory itself.
+    Ok(canonical)
+}
+
+pub fn initialize(root: &Path, init_options: Option<&Value>) -> Result<Value> {
+    let folder = json!({
+        "uri": file_uri(root)?,
+        "name": root.file_name().unwrap_or_default().to_string_lossy()
+    });
+    let mut params = json!({
+        "processId": std::process::id(),
+        "rootUri": folder["uri"],
+        "workspaceFolders": [folder],
+        "capabilities": {
+            "experimental": {"serverStatusNotification": true},
+            "workspace": {"workspaceFolders": true, "configuration": true},
+            "textDocument": {
+                "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                "diagnostic": {},
+                "publishDiagnostics": {"versionSupport": true},
+                "callHierarchy": {},
+                "typeHierarchy": {},
+                "typeDefinition": {},
+                "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["", "quickfix", "refactor", "source"]}}}
+            },
+            "general": {"positionEncodings": ["utf-16"]}
+        }
+    });
+    if let Some(opts) = init_options {
+        params["initializationOptions"] = opts.clone();
+    }
+    Ok(params)
 }
 
 pub struct Child {
     pub inner: tokio::process::Child,
     #[cfg(windows)]
     job: Option<win_job::Job>,
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
 }
 
 #[cfg(windows)]
@@ -140,8 +465,8 @@ impl Child {
         #[cfg(windows)]
         let _ = self.job.take();
         #[cfg(unix)]
-        if let Some(pid) = self.inner.id() {
-            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+        if let Some(pgid) = self.pgid.take() {
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
         }
         let _ = self.inner.start_kill();
     }
@@ -195,11 +520,25 @@ pub fn spawn(
         .map_err(|e| Error::from(e).context(format!("starting {}", program.display())))?;
     #[cfg(windows)]
     let job = inner.raw_handle().and_then(win_job::attach);
+    #[cfg(unix)]
+    let pgid = inner.id().map(|pid| pid as libc::pid_t);
     Ok(Child {
         inner,
         #[cfg(windows)]
         job,
+        #[cfg(unix)]
+        pgid,
     })
+}
+
+fn parse_content_length(line: &str, length: &mut Option<usize>) -> Result<()> {
+    if let Some((name, n)) = line.split_once(':')
+        && name.eq_ignore_ascii_case("Content-Length")
+    {
+        ensure!(length.is_none(), "duplicate Content-Length header");
+        *length = Some(n.trim().parse::<usize>()?);
+    }
+    Ok(())
 }
 
 pub async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
@@ -214,17 +553,34 @@ pub async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Valu
         if line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((name, n)) = line.split_once(':')
-            && name.eq_ignore_ascii_case("Content-Length")
-        {
-            length = Some(n.trim().parse::<usize>()?);
-        }
+        parse_content_length(&line, &mut length)?;
     }
     let n = length.ok_or("missing Content-Length")?;
-    ensure!(n <= 16 * 1024 * 1024, "LSP frame exceeds 16 MiB");
+    ensure!(n <= MAX_FRAME_BYTES, "LSP frame exceeds 16 MiB");
     let mut body = vec![0; n];
     reader.read_exact(&mut body).await?;
     Ok(serde_json::from_slice(&body)?)
+}
+
+pub fn read_frame_bytes_sync(input: &mut impl BufRead) -> Result<Vec<u8>> {
+    let mut length = None;
+    let mut headers = input.by_ref().take(8192);
+    loop {
+        let mut line = String::new();
+        ensure!(
+            headers.read_line(&mut line)? > 0,
+            "missing initialize frame"
+        );
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        parse_content_length(&line, &mut length)?;
+    }
+    let n = length.ok_or("missing Content-Length")?;
+    ensure!(n <= MAX_FRAME_BYTES, "LSP frame exceeds 16 MiB");
+    let mut body = vec![0; n];
+    input.read_exact(&mut body)?;
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -232,11 +588,14 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn frames_use_byte_lengths_and_leave_the_next_message_intact() {
+    async fn frames_use_byte_lengths_and_reject_duplicates() {
         let mut input = "Content-Type: application/json\r\ncontent-length: 6\r\n\r\n\"🦀\"Content-Length: 2\n\n{}".as_bytes();
         assert_eq!(read_frame(&mut input).await.unwrap(), "🦀");
         assert_eq!(read_frame(&mut input).await.unwrap(), json!({}));
         assert!(input.is_empty());
+
+        let mut dup = b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice();
+        assert!(read_frame(&mut dup).await.is_err());
     }
 
     #[tokio::test]
@@ -257,10 +616,89 @@ mod tests {
         assert!(error.to_string().contains("exceeds"), "{error}");
     }
 
+    #[test]
+    fn position_encoding_conversions_check_char_boundaries() {
+        let text = "x\r\n🦀 fn";
+        let utf16 = json!({"line": 1, "character": 3});
+        assert_eq!(
+            PositionEncoding::Utf16.convert_position(text, &utf16, PositionEncoding::Utf8),
+            Some(json!({"line": 1, "character": 5}))
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.convert_position(text, &utf16, PositionEncoding::Utf32),
+            Some(json!({"line": 1, "character": 2}))
+        );
+        // Mid-emoji byte offset (inside 4-byte 🦀 at byte 3..7) must return None, not panic.
+        assert_eq!(PositionEncoding::Utf16.position(text, 4), None);
+        assert_eq!(
+            PositionEncoding::Utf16.offset("🦀", &json!({"line": 0, "character": 1})),
+            None
+        );
+        assert_eq!(
+            PositionEncoding::Utf16.offset("🦀 fn", &json!({"line": 0, "character": u32::MAX})),
+            None
+        );
+        assert_eq!(
+            PositionEncoding::Utf16
+                .offset_clamped("🦀 fn", &json!({"line": 0, "character": u32::MAX})),
+            Some("🦀 fn".len())
+        );
+    }
+
+    #[test]
+    fn discover_project_root_prefers_enclosing_git_even_with_nested_client_root() {
+        let base =
+            std::env::temp_dir().join(format!("structured-tools-lsp-{}", std::process::id()));
+        let repo = base.join("repo");
+        let sub = repo.join("backend");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let canon_repo = repo.canonicalize().unwrap();
+        let canon_sub = sub.canonicalize().unwrap();
+        assert_eq!(
+            discover_project_root(&canon_sub, std::slice::from_ref(&canon_sub), None).unwrap(),
+            canon_repo
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn file_uri_round_trips_and_rejects_non_local() {
+        let sample = if cfg!(windows) {
+            Path::new(r"C:\my project\🦀\lib.rs")
+        } else {
+            Path::new("/my project/🦀/lib.rs")
+        };
+        let uri = file_uri(sample).unwrap();
+        assert!(uri.contains("my%20project/%F0%9F%A6%80/lib.rs"), "{uri}");
+        assert_eq!(file_path(&uri).unwrap(), sample);
+        assert!(file_path("https://example.com/lib.rs").is_none());
+        assert!(file_path("file://remote/share/lib.rs").is_none());
+        assert!(file_path("file:////remote/share/lib.rs").is_none());
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                file_path("file:///C%3A/my%20project/l%69b.rs").unwrap(),
+                Path::new(r"C:\my project\lib.rs")
+            );
+            assert_eq!(file_path("file:///C:").unwrap(), Path::new(r"C:\"));
+            assert_eq!(simplified(Path::new(r"\\?\C:\foo")), Path::new(r"C:\foo"));
+            assert_eq!(simplified(Path::new("//?/C:/foo")), Path::new("C:/foo"));
+            assert!(!is_truly_relative(Path::new("/src/main.rs")));
+            assert!(!is_truly_relative(Path::new("C:src/main.rs")));
+            assert!(is_truly_relative(Path::new("src/main.rs")));
+        }
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn attaches_windows_job_object() {
-        let mut child = spawn(&env::temp_dir(), Path::new("cmd.exe"), ["/c", "exit", "0"]).unwrap();
+        let mut child = spawn(
+            &std::env::temp_dir(),
+            Path::new("cmd.exe"),
+            ["/c", "exit", "0"],
+        )
+        .unwrap();
         assert!(child.job.is_some());
         let _ = child.inner.wait().await;
     }

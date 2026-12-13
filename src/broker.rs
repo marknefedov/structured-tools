@@ -1,6 +1,6 @@
 //! One authenticated endpoint per project. A length-prefixed command after
 //! the handshake distinguishes editor connections from MCP (empty command).
-use crate::{Result, VERSION, mux::Pool, tools};
+use crate::{Result, VERSION, lsp::MAX_FRAME_BYTES, mux::Pool, registry::Registry, tools};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
@@ -38,7 +38,6 @@ fn fill_random(buf: &mut [u8]) -> Result<()> {
                 flags: u32,
             ) -> i32;
         }
-        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x2
         let status =
             unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 2) };
         ensure!(status == 0, "BCryptGenRandom failed: {status:#x}");
@@ -59,7 +58,6 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         builder.mode(0o700);
         builder.recursive(true).create(&dir)?;
-        // A shared temp directory can contain entries created by other users.
         let meta = dir.symlink_metadata()?;
         ensure!(
             meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
@@ -70,12 +68,10 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
     #[cfg(not(unix))]
     builder.recursive(true).create(&dir)?;
     let mut hash = DefaultHasher::new();
-    (root, VERSION, 3).hash(&mut hash);
+    (root, VERSION, 4).hash(&mut hash);
     Ok(dir.join(format!("{:016x}.addr", hash.finish())))
 }
 
-// Check both halves before exchanging project data. A stale port may have
-// been reassigned to an unrelated service since the broker exited.
 fn connect(path: &Path) -> Result<TcpStream> {
     let record = fs::read(path)?;
     ensure!(record.len() == 34, "incomplete endpoint");
@@ -99,7 +95,7 @@ fn start(root: &Path, path: &Path) -> Result<TcpStream> {
         .arg(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -117,6 +113,7 @@ fn start(root: &Path, path: &Path) -> Result<TcpStream> {
         thread::sleep(Duration::from_millis(40));
         match connect(path) {
             Ok(conn) => {
+                drop(child.stderr.take());
                 thread::spawn(move || child.wait());
                 return Ok(conn);
             }
@@ -125,10 +122,22 @@ fn start(root: &Path, path: &Path) -> Result<TcpStream> {
             }
             Err(_) => (),
         }
-        // A sweeper or draining broker can hold the lock while a stale
-        // address still exists. Retry once that owner has finished.
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "broker startup failed: {status}");
+            if !status.success() {
+                let mut detail = String::new();
+                if let Some(stderr) = child.stderr.take() {
+                    let _ = stderr.take(4096).read_to_string(&mut detail);
+                }
+                let detail = detail.trim();
+                if detail.is_empty() {
+                    return Err(format!("broker startup failed: {status}").into());
+                }
+                return Err(detail
+                    .strip_prefix("error: ")
+                    .unwrap_or(detail)
+                    .to_owned()
+                    .into());
+            }
             if !lock.exists() || claim(&lock, false).is_some() {
                 child = cmd.spawn()?;
             }
@@ -161,34 +170,47 @@ impl Client {
         })
     }
 
-    pub fn call(&mut self, params: &Value) -> Result<Value> {
-        // A lost response does not imply a failed write.
-        let mut reply = self.exchange(params).or_else(|err| {
-            *self = Self::open(self.root.clone())?;
-            if tools::mutating(params["name"].as_str().unwrap_or_default()) {
-                return Err(err.context("outcome unknown, check state before retrying"));
+    /// Perform an RPC call against this project broker, reconnecting and retrying
+    /// once on transport disconnect when the tool is read-only or `dry_run: true`.
+    /// Also returns `Err` when a disconnect occurs without retrying mutations.
+    pub fn call_or_reconnect(&mut self, params: &Value) -> Result<(Value, bool)> {
+        match self.call_existing(params) {
+            Ok(out) => Ok(out),
+            Err(err) => {
+                let name = params["name"].as_str().unwrap_or_default();
+                let safe_retry = !tools::mutating(name) || tools::is_dry_run(params);
+                if !safe_retry {
+                    return Err(err.context("outcome unknown, check state before retrying"));
+                }
+                *self = Self::open(self.root.clone())?;
+                self.call_existing(params)
             }
-            self.exchange(params)
-        })?;
-        if let Some(message) = reply["error"].as_str() {
-            return Err(message.to_owned().into());
         }
-        Ok(reply["result"].take())
     }
 
-    fn exchange(&mut self, params: &Value) -> Result<Value> {
-        self.socket
-            .get_mut()
-            .write_all(format!("{params}\n").as_bytes())?;
+    /// Perform an RPC call using the existing broker socket without reconnecting or spawning.
+    pub fn call_existing(&mut self, params: &Value) -> Result<(Value, bool)> {
+        let reply = self.exchange_transport(params)?;
+        if let Some(message) = reply["error"].as_str() {
+            Ok((Value::String(message.to_owned()), true))
+        } else {
+            Ok((reply["result"].clone(), false))
+        }
+    }
+
+    fn exchange_transport(&mut self, params: &Value) -> Result<Value> {
+        let payload = format!("{params}\n");
+        self.socket.get_mut().write_all(payload.as_bytes())?;
         let mut line = String::new();
-        self.socket.read_line(&mut line)?;
+        (&mut self.socket)
+            .take(MAX_FRAME_BYTES as u64 + 1)
+            .read_line(&mut line)?;
+        ensure!(line.len() <= MAX_FRAME_BYTES, "broker reply exceeds 16 MiB");
         ensure!(line.ends_with('\n'), "broker disconnected");
         Ok(serde_json::from_str(&line)?)
     }
 }
 
-// Only an exclusive owner may remove state. Never reuse an open handle
-// across retries: a previous owner may have unlinked its file in between.
 fn claim(path: &Path, create: bool) -> Option<File> {
     let mut options = File::options();
     #[cfg(windows)]
@@ -238,12 +260,15 @@ pub async fn serve(root: PathBuf) -> Result<()> {
     let Some(_lease) = claim(&path.with_extension("lock"), true) else {
         return Ok(());
     };
-    let result = listen(root, &path).await;
+    let result = match Registry::load(&root) {
+        Ok(registry) => listen(root, &path, registry).await,
+        Err(err) => Err(err),
+    };
     cleanup(&path);
     result
 }
 
-async fn listen(root: PathBuf, path: &Path) -> Result<()> {
+async fn listen(root: PathBuf, path: &Path, registry: Registry) -> Result<()> {
     let listener = TcpListener::bind((LOCAL, 0)).await?;
     let mut record = [0; 34];
     record[..2].copy_from_slice(&listener.local_addr()?.port().to_be_bytes());
@@ -252,7 +277,7 @@ async fn listen(root: PathBuf, path: &Path) -> Result<()> {
     fs::write(&staging, record)?;
     fs::rename(staging, path)?;
 
-    let hub = crate::mux::Hub::new(root.clone());
+    let hub = crate::mux::Hub::new(root.clone(), registry);
     let pool = Pool::new(root, hub.handle());
     let mut clients = JoinSet::new();
     loop {
@@ -299,22 +324,23 @@ async fn session(mut conn: tokio::net::TcpStream, pool: Pool, record: [u8; 34]) 
     loop {
         let mut line = String::new();
         if (&mut stream)
-            .take(16 * 1024 * 1024)
+            .take(MAX_FRAME_BYTES as u64 + 1)
             .read_line(&mut line)
             .await?
             == 0
         {
             return Ok(());
         }
-        ensure!(line.ends_with('\n'), "invalid call");
-        // The proxy sends exactly one request at a time. While an LSP is
-        // working, the only expected input is a disconnect.
+        ensure!(
+            line.len() <= MAX_FRAME_BYTES && line.ends_with('\n'),
+            "invalid call"
+        );
         let call = serde_json::from_str(&line)?;
         let reply = tokio::select! {
             _ = stream.fill_buf() => return Ok(()),
-            result = tools::run(&pool,call) => match result {
-                Ok(data) => json!({"result":data}),
-                Err(err) => json!({"error":err.to_string()}),
+            result = tools::run(&pool, call) => match result {
+                Ok(data) => json!({"result": data}),
+                Err(err) => json!({"error": err.to_string()}),
             }
         };
         timeout(

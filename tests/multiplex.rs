@@ -1,17 +1,14 @@
 //! Run actual stdio clients against a deterministic, deliberately out-of-order LSP.
+mod common;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
-fn send(mut message: Value) {
-    message["jsonrpc"] = json!("2.0");
-    let body = message.to_string();
-    let mut out = io::stdout().lock();
-    write!(out, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-    out.flush().unwrap();
+fn send(message: Value) {
+    common::write_lsp_frame(&mut io::stdout().lock(), message);
 }
 
 fn fake_server() {
@@ -19,21 +16,7 @@ fn fake_server() {
     let mut first: Option<Value> = None;
     let mut document = Value::Null;
     let mut ready = false;
-    loop {
-        let mut line = String::new();
-        input.read_line(&mut line).unwrap();
-        let size = line
-            .trim()
-            .strip_prefix("Content-Length: ")
-            .unwrap()
-            .parse()
-            .unwrap();
-        line.clear();
-        input.read_line(&mut line).unwrap();
-        assert_eq!(line, "\r\n");
-        let mut bytes = vec![0; size];
-        input.read_exact(&mut bytes).unwrap();
-        let msg: Value = serde_json::from_slice(&bytes).unwrap();
+    while let Some(msg) = common::read_lsp_frame(&mut input) {
         let id = &msg["id"];
         match msg["method"].as_str().unwrap_or_default() {
             "initialize" if Path::new("stall").exists() => {
@@ -114,16 +97,10 @@ struct Agent(Child, BufReader<ChildStdout>);
 impl Agent {
     fn command(root: &Path) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
+        let state_root = root.parent().unwrap();
+        common::scrub_command(&mut cmd, state_root, &state_root.join("home"));
         cmd.args(["--root"])
             .arg(root)
-            .env(
-                if cfg!(windows) { "TMP" } else { "TMPDIR" },
-                root.parent().unwrap(),
-            )
-            .env(
-                if cfg!(windows) { "USERPROFILE" } else { "HOME" },
-                root.parent().unwrap().join("home"),
-            )
             .env(
                 "STRUCTURED_TOOLS_RUST_ANALYZER",
                 env::current_exe().unwrap(),
@@ -307,7 +284,7 @@ fn sharing(project: &Path, _: &Path) {
     assert_eq!(status, b.status());
 
     b.call("symbols", json!({"path":"../outside.rs"}));
-    b.expect_error("inside the project");
+    b.expect_error("outside project root");
     for path in ["sub/mod.rs", "./sub/mod.rs", "sub/../sub/mod.rs"] {
         b.call("symbols", json!({"path":path}));
         assert_eq!(b.result()["text"], "// nested");
