@@ -931,9 +931,6 @@ impl Group {
         }
     }
 
-    /// Validate cross-peer ownership and translate upstream edit versions to the target peer's local versions.
-    /// Returns false (without mutating `edit`) if any target URI is open or desynced in another peer,
-    /// or if a non-null upstream version is stale for an open document.
     fn translate_edits(&self, client: Id, edit: &mut Value) -> bool {
         let Some(peer) = self.peers.get(&client) else {
             return false;
@@ -1244,10 +1241,9 @@ mod tests {
             },
         );
         let mut versions = HashMap::new();
-        versions.insert("file:///x.rs".into(), json!(3)); // Upstream is at v3.
-        versions.insert("file:///y.rs".into(), json!(9)); // Upstream is at v9.
+        versions.insert("file:///x.rs".into(), json!(3));
+        versions.insert("file:///y.rs".into(), json!(9));
 
-        // Group::server rejects stale rename, drops stale codeAction edits, and rejects stale codeAction/resolve.
         let (up_tx, _up_rx) = tokio::sync::mpsc::channel(8);
         let mut group = Group::new(
             1,
@@ -1264,7 +1260,6 @@ mod tests {
         group.versions = versions;
         group.attach(7, peer);
 
-        // Atomic validation: even if the first entry is fresh, a stale second entry leaves both unmutated.
         let mut atomic = json!({
             "documentChanges": [
                 {"textDocument": {"uri": "file:///y.rs", "version": 9}, "edits": []},
@@ -1335,7 +1330,7 @@ mod tests {
                 init_token: None,
             },
         );
-        let _ = up_rx.try_recv().unwrap(); // initialize
+        let _ = up_rx.try_recv().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
         let mut peer = Peer::new(tx, err_tx, json!(1), json!({}));
@@ -1343,7 +1338,7 @@ mod tests {
         group.result = Some(json!({"capabilities": {}}));
         group.initialized = true;
         group.attach(7, peer);
-        let _ = rx.try_recv().unwrap(); // init response
+        let _ = rx.try_recv().unwrap();
 
         group.server(json!({"id":"cb-msg","method":"window/showMessageRequest","params":{"type":3,"message":"choose"}}));
         group.server(
@@ -1370,7 +1365,6 @@ mod tests {
         group.expire();
         assert_eq!(group.callbacks.len(), 3);
 
-        // Shutting down the peer cancels and answers all pending callbacks upstream.
         group.client(7, json!({"id":99,"method":"shutdown","params":null}));
         assert!(group.callbacks.is_empty());
         let mut replies = vec![];
@@ -1459,7 +1453,7 @@ mod tests {
                 init_token: None,
             },
         );
-        let _ = up_rx.try_recv().unwrap(); // initialize
+        let _ = up_rx.try_recv().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
         let mut peer = Peer::new(tx, err_tx, json!(1), json!({}));
@@ -1476,7 +1470,6 @@ mod tests {
         );
         let _ = up_rx.try_recv().unwrap();
 
-        // Invalid out-of-range incremental edit must NOT stall/disconnect the peer and MUST forward upstream.
         group.client(
             7,
             json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"range":{"start":{"line":99,"character":0},"end":{"line":99,"character":1}},"text":"bad"}]}}),
@@ -1487,7 +1480,6 @@ mod tests {
         assert_eq!(forwarded["method"], "textDocument/didChange");
         assert!(matches!(group.document(uri), Some(OpenDocument::Unsynced)));
 
-        // Full-document sync recovers tracking cleanly.
         group.client(
             7,
             json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":"fn recovered() {}"}]}}),
@@ -1536,7 +1528,6 @@ mod tests {
             }
             assert!(group.alive());
         }
-        // First message is initialize response, followed by 0..10 in exact FIFO order.
         let burst: Vec<_> = received[1..]
             .iter()
             .map(|m| m["params"].as_i64().unwrap())
@@ -1585,15 +1576,12 @@ mod tests {
         group.attach(1, peer_a);
         group.attach(2, peer_b);
 
-        // `changes` touching peer B's open file must be rejected.
         let mut via_changes = json!({"changes": {"file:///b.rs": []}});
         assert!(!group.translate_edits(1, &mut via_changes));
 
-        // `changes` touching peer B's desynced file must be rejected.
         let mut via_desynced = json!({"changes": {"file:///c.rs": []}});
         assert!(!group.translate_edits(1, &mut via_desynced));
 
-        // `documentChanges` touching peer B's open file must be rejected without mutating peer A's entry.
         let mut via_doc_changes = json!({
             "documentChanges": [
                 {"textDocument": {"uri": "file:///a.rs", "version": 1}, "edits": []},
@@ -1602,7 +1590,6 @@ mod tests {
         });
         assert!(!group.translate_edits(1, &mut via_doc_changes));
 
-        // `changes` touching only peer A's file and a closed file succeeds.
         let mut safe_edit = json!({"changes": {"file:///a.rs": [], "file:///closed.rs": []}});
         assert!(group.translate_edits(1, &mut safe_edit));
     }
@@ -1622,11 +1609,10 @@ mod tests {
                 init_token: None,
             },
         );
-        let _ = up_rx.try_recv().unwrap(); // initialize
+        let _ = up_rx.try_recv().unwrap();
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
         group.attach(7, Peer::new(tx, err_tx, json!(1), json!({})));
-        // Server responded to initialize, editor has NOT sent `initialized` yet.
         group.server(json!({"id": 0, "result": {"capabilities": {}}}));
         assert!(!group.initialized);
 
@@ -1645,7 +1631,6 @@ mod tests {
         );
         assert!(wait_rx.try_recv().is_err());
 
-        // Editor detaches mid-handshake; group must finish headless init and unblock waiter.
         group.detach(7);
         assert!(group.initialized);
         let init_notif = up_rx.try_recv().unwrap();
@@ -1653,13 +1638,11 @@ mod tests {
         let src = wait_rx.try_recv().unwrap().unwrap();
         assert_eq!(src.group, 1);
 
-        // Idle warm headless group expires once `last_used` passes idle TTL.
         group.agent.last_used = Instant::now() - Duration::from_secs(700);
         group.expire();
         assert!(!group.agent.keep_warm);
         assert!(!group.alive());
 
-        // Separate uninitialized group expires timed-out waiters and prunes closed channels.
         let (up_tx2, _up_rx2) = tokio::sync::mpsc::channel(8);
         let mut uninit = Group::new(
             2,
@@ -1717,11 +1700,10 @@ mod tests {
                 init_token: None,
             },
         );
-        let _ = up_rx.try_recv().unwrap(); // initialize
+        let _ = up_rx.try_recv().unwrap();
         group.server(json!({"id": 0, "result": {"capabilities": {}}}));
-        let _ = up_rx.try_recv().unwrap(); // initialized
+        let _ = up_rx.try_recv().unwrap();
 
-        // Server registers a capability while group is headless.
         group.server(json!({
             "id": "reg-1",
             "method": "client/registerCapability",
@@ -1731,26 +1713,23 @@ mod tests {
         assert_eq!(reg_ack["id"], "reg-1");
         assert!(group.registrations.contains_key("r1"));
 
-        // Minimal `{}` editor adopts the group; upstream_params must stay untouched.
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
         group.attach(
             9,
             Peer::new(tx, err_tx, json!(1), json!({"capabilities": {}})),
         );
-        let _ = rx.try_recv().unwrap(); // init response
+        let _ = rx.try_recv().unwrap();
         group.client(9, json!({"method": "initialized", "params": {}}));
         let replayed = rx.try_recv().unwrap();
         assert_eq!(replayed["method"], "client/registerCapability");
         assert_eq!(replayed["params"]["registrations"][0]["id"], "r1");
 
-        // Server asks for `workspace/configuration` which headless advertised but minimal editor did NOT.
         group.server(json!({
             "id": "cfg-1",
             "method": "workspace/configuration",
             "params": {"items": [{"section": "a"}, {"section": "b"}]}
         }));
-        // Must be answered locally without forwarding to the minimal editor.
         assert!(rx.try_recv().is_err());
         let cfg_reply = up_rx.try_recv().unwrap();
         assert_eq!(cfg_reply["id"], "cfg-1");
@@ -1822,13 +1801,11 @@ mod tests {
             group.client(7, json!({"id": i, "method": "test/req", "params": {}}));
         }
         assert_eq!(group.requests.len(), MAX_PENDING_PER_PEER);
-        // One more exceeds the cap and gets rejected immediately.
         group.client(7, json!({"id": 99999, "method": "test/req", "params": {}}));
         let rejected = rx.try_recv().unwrap();
         assert_eq!(rejected["id"], 99999);
         assert_eq!(rejected["error"]["code"], -32803);
 
-        // Mark request 0 cancelled long ago and verify expire() sweeps it.
         group.client(7, json!({"method": "$/cancelRequest", "params": {"id": 0}}));
         let first_key = *group.requests.keys().next().unwrap();
         group.requests.get_mut(&first_key).unwrap().cancelled_at =

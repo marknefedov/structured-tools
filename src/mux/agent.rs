@@ -1,5 +1,3 @@
-//! MCP calls enter the same event loop as editor frames. A tool binds its
-//! authoritative snapshot and group revisions once per invocation.
 use super::{
     Event, Group, Handle, Id, Router, command_starts_with,
     group::{OpenDocument, is_single_file_read},
@@ -294,7 +292,7 @@ impl Router {
             .clone()
             .or_else(|| {
                 self.registry
-                    .spec_by_executable(Path::new(&g.command[0]))
+                    .spec_by_command(&g.command)
                     .map(|s| s.name.clone())
             })
             .or_else(|| g.server_name().map(str::to_owned))
@@ -481,7 +479,7 @@ impl Router {
                 if g.private {
                     continue;
                 }
-                let spec = self.registry.spec_by_executable(Path::new(&g.command[0]));
+                let spec = self.registry.spec_by_command(&g.command);
                 let role = g
                     .agent
                     .role
@@ -548,7 +546,7 @@ impl Router {
                         "editor buffer exceeds 4 MiB"
                     );
                     let language_id = doc["languageId"].as_str().map(str::to_owned);
-                    let spec = self.registry.spec_by_executable(Path::new(&g.command[0]));
+                    let spec = self.registry.spec_by_command(&g.command);
                     let name = g
                         .agent
                         .name
@@ -573,7 +571,6 @@ impl Router {
             }
         }
 
-        // Reject conflicting live editor buffers; establish ONE canonical snapshot for all servers.
         let mut expected_buf: Option<&str> = None;
         for open in &open_groups {
             if let Some(prev) = expected_buf {
@@ -657,7 +654,6 @@ impl Router {
                         .get(&o.gid)
                         .is_some_and(|g| Self::group_matches_server(g, &file_servers.primary))
                 });
-                // Only non-auxiliary live editor sessions can adopt as primary when registry primary isn't open.
                 let adoptable_open: Vec<&OpenGroup> = open_groups
                     .iter()
                     .filter(|o| o.role != Role::Auxiliary)
@@ -766,7 +762,6 @@ impl Router {
                         .collect());
                 }
 
-                // Zero-config adoption for closed sibling files matching a live editor's seen languages.
                 if let Some(ext) = path
                     .extension()
                     .or_else(|| path.file_name())
@@ -942,7 +937,6 @@ impl Router {
         )?;
         let name = server.name.clone();
         let role = server.role;
-        // Preserve ALL attached editor sessions (`!g.headless()`) even if names collide.
         self.groups
             .retain(|&id, g| id == gid || !g.headless() || !Self::group_matches_server(g, &server));
         let group = self.groups.get_mut(&gid).unwrap();

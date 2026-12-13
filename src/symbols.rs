@@ -1,4 +1,3 @@
-//! Normalize both hierarchical DocumentSymbol and flat SymbolInformation replies.
 use crate::{
     Result,
     lsp::{PositionEncoding, uri_path},
@@ -397,7 +396,6 @@ mod tests {
                 }
             })
         };
-        // Past-EOL character clamps before \r\n and at EOF.
         assert_eq!(
             with_source(
                 "fn f() {}\r\nfn g() {}",
@@ -416,7 +414,6 @@ mod tests {
             .unwrap()["source"],
             "fn g() {}"
         );
-        // Exclusive EOF {line: line_count, character: 0} without trailing \n.
         assert_eq!(
             with_source(
                 "fn f() {}\nfn g() {}",
@@ -426,7 +423,6 @@ mod tests {
             .unwrap()["source"],
             "fn g() {}"
         );
-        // Reject mid-surrogate-pair (UTF-16), mid-UTF-8-char (UTF-8), inverted, and out-of-range lines.
         assert!(with_source("🦀 fn", PositionEncoding::Utf16, sym(0, 1, 0, 4)).is_err());
         assert!(with_source("🦀 fn", PositionEncoding::Utf8, sym(0, 2, 0, 4)).is_err());
         assert!(with_source("abc", PositionEncoding::Utf16, sym(0, 2, 0, 1)).is_err());
@@ -438,21 +434,17 @@ mod tests {
     #[test]
     fn intersects_handles_valid_and_malformed_ranges() {
         let r = |sl: u32, sc: u32, el: u32, ec: u32| json!({"start":{"line":sl,"character":sc},"end":{"line":el,"character":ec}});
-        // Overlapping and contained ranges.
         assert!(intersects(&r(0, 0, 0, 5), &r(0, 3, 0, 8)));
         assert!(intersects(&r(0, 3, 0, 8), &r(0, 0, 0, 5)));
         assert!(intersects(&r(0, 0, 2, 0), &r(0, 5, 1, 2)));
         assert!(intersects(&r(0, 0, 0, 5), &r(0, 5, 0, 5)));
         assert!(intersects(&r(0, 5, 0, 5), &r(0, 5, 0, 5)));
-        // Touching half-open and disjoint ranges do not intersect.
         assert!(!intersects(&r(0, 0, 0, 5), &r(0, 5, 0, 10)));
         assert!(!intersects(&r(0, 5, 0, 10), &r(0, 0, 0, 5)));
         assert!(!intersects(&r(0, 0, 0, 3), &r(0, 5, 0, 8)));
         assert!(!intersects(&r(0, 5, 0, 8), &r(0, 0, 0, 3)));
-        // Reversed ranges must return false.
         assert!(!intersects(&r(0, 5, 0, 2), &r(0, 3, 0, 4)));
         assert!(!intersects(&r(0, 2, 0, 8), &r(0, 7, 0, 3)));
-        // Missing or malformed start/end coordinates must return false (never None < Some(_)).
         let missing_start = json!({"end":{"line":0,"character":5}});
         let missing_end = json!({"start":{"line":0,"character":0}});
         let bad_types = json!({"start":{"line":"0","character":0},"end":{"line":0,"character":5}});

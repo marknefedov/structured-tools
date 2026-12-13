@@ -1,4 +1,3 @@
-//! Run actual stdio clients against a deterministic, deliberately out-of-order LSP.
 mod common;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Write};
@@ -23,21 +22,16 @@ fn fake_server() {
                 let file = fs::File::create("initializing").unwrap();
                 file.lock().unwrap();
                 fs::write("blocked", "").unwrap();
-                // Ignore stdin EOF. Only killing this process can release
-                // "initializing" while the test holds the stall lock.
                 fs::File::open("stall").unwrap().lock().unwrap();
                 return;
             }
             "initialize" => {
-                // Queue the busy signal before the initialize reply, so the
-                // test never races the optional server-status grace period.
                 send(json!({"method":"experimental/serverStatus","params":{"quiescent":false}}));
                 send(
                     json!({"id":id,"result":{"serverInfo":{"name":"rust-analyzer"},"capabilities":{}}}),
                 );
             }
             "initialized" => {
-                // Leave the initialization grace period while still indexing.
                 send(json!({"method":"experimental/serverStatus","params":{"quiescent":false}}));
                 send(json!({"id":1,"method":"workspace/configuration","params":{"items":[{},{}]}}));
             }
@@ -56,7 +50,6 @@ fn fake_server() {
                 document = Value::Null;
             }
             "textDocument/hover" => {
-                // Sending two requests with the same MCP ID must yield distinct LSP IDs.
                 let reply = json!({"id":id,"result":{"line":msg["params"]["position"]["line"],"pid":std::process::id()}});
                 if let Some(previous) = first.take() {
                     assert_ne!(previous["id"], *id);
@@ -79,7 +72,7 @@ fn fake_server() {
                     json!({"id":msg["params"]["id"],"error":{"code":-32800,"message":"cancelled"}}),
                 );
             }
-            "textDocument/definition" => return, // Simulate a crash.
+            "textDocument/definition" => return,
             "shutdown" => {
                 fs::write("shutting-down", "").unwrap();
                 send(json!({"id":id,"result":null}));
@@ -99,8 +92,7 @@ impl Agent {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
         let state_root = root.parent().unwrap();
         common::scrub_command(&mut cmd, state_root, &state_root.join("home"));
-        cmd.args(["--root"])
-            .arg(root)
+        cmd.current_dir(root)
             .env(
                 "STRUCTURED_TOOLS_RUST_ANALYZER",
                 env::current_exe().unwrap(),
@@ -174,7 +166,7 @@ impl Agent {
     }
 
     fn status(&mut self) -> Value {
-        self.call("status", json!({}));
+        self.call("status", json!({"path":"."}));
         self.result()
     }
 }
@@ -249,13 +241,11 @@ fn sharing(project: &Path, _: &Path) {
     fs::create_dir(project.join("sub")).unwrap();
     fs::write(project.join("sub/mod.rs"), "// nested").unwrap();
 
-    // Both clients start before either handshake is awaited.
     let a = Agent::spawn(&mut Agent::command(project));
     let b = Agent::spawn(&mut Agent::command(&project.join(".")));
     let (mut a, mut b) = (a.initialize(), b.initialize());
     assert_eq!(a.status()["servers"], json!({}));
 
-    // The first hover stays pending until the second hover releases it.
     a.call("hover", position(0));
     wait_for(|| project.join("hover-pending").exists());
     b.call("symbols", json!({"path":"lib.rs"}));
@@ -283,7 +273,7 @@ fn sharing(project: &Path, _: &Path) {
     drop(c);
     assert_eq!(status, b.status());
 
-    b.call("symbols", json!({"path":"../outside.rs"}));
+    b.call("symbols", json!({"root":".","path":"../outside.rs"}));
     b.expect_error("outside project root");
     for path in ["sub/mod.rs", "./sub/mod.rs", "sub/../sub/mod.rs"] {
         b.call("symbols", json!({"path":path}));
@@ -299,13 +289,12 @@ fn sharing(project: &Path, _: &Path) {
     assert_eq!(b.result()["languageId"], "rust");
     let restarted = b.status();
     assert!(restarted["servers"]["rust-analyzer"].is_number());
-    // A client which has only initialized must also keep the LSP alive.
     let mut last = Agent::new(project);
+    assert_eq!(last.status(), restarted);
     drop(b);
     assert_eq!(last.status(), restarted);
     drop(last);
     wait_for(|| project.join("shutting-down").exists());
-    // Reconnect as soon as shutdown begins, including when draining already finished.
     let mut b = Agent::new(project);
     let replacement = b.status();
     assert_eq!(replacement["servers"], json!({}));
@@ -313,7 +302,6 @@ fn sharing(project: &Path, _: &Path) {
 }
 
 fn cancellation(project: &Path, _: &Path) {
-    // The server intentionally withholds the reply until it sees cancellation.
     let mut slow = Agent::spawn(Agent::command(project).env("STRUCTURED_TOOLS_TIMEOUT_SECS", "1"))
         .initialize();
     let mut peer = Agent::new(project);
@@ -342,7 +330,6 @@ fn disconnect(project: &Path, _: &Path) {
 }
 
 fn endpoint(state: &Path) -> std::path::PathBuf {
-    // A standalone broker creates its private state directory during startup.
     wait_for(|| state.is_dir());
     let address = || {
         fs::read_dir(state)
@@ -356,8 +343,11 @@ fn endpoint(state: &Path) -> std::path::PathBuf {
 }
 
 fn recovery(project: &Path, state: &Path) {
-    // Keep the client alive across a real broker crash.
-    let mut broker = Agent::command(project).arg("--broker").spawn().unwrap();
+    let mut broker = Agent::command(project)
+        .arg("--broker")
+        .arg(project)
+        .spawn()
+        .unwrap();
     let address = endpoint(state);
     let mut client = Agent::new(project);
     assert_eq!(client.status()["broker_pid"], broker.id());
@@ -365,7 +355,6 @@ fn recovery(project: &Path, state: &Path) {
     broker.wait().unwrap();
     let dead_endpoint = fs::read(&address).unwrap();
 
-    // Simulate files left by a dead broker, even for an unrelated project.
     for ext in ["addr", "tmp", "lock"] {
         fs::write(state.join(format!("0123456789abcdef.{ext}")), "obsolete").unwrap();
     }
@@ -378,34 +367,32 @@ fn recovery(project: &Path, state: &Path) {
 }
 
 fn contention(project: &Path, state: &Path) {
-    let client = Agent::new(project);
+    let mut client = Agent::new(project);
+    client.status();
     let address = endpoint(state);
     drop(client);
     wait_empty(state);
 
-    // Simulate another process sweeping this stale endpoint. A competing
-    // broker must exit without replacing the address or stealing the lease.
     let lock = fs::File::create(address.with_extension("lock")).unwrap();
     lock.lock().unwrap();
     fs::write(&address, "stale").unwrap();
     assert!(
         Agent::command(project)
             .arg("--broker")
+            .arg(project)
             .status()
             .unwrap()
             .success()
     );
     assert_eq!(fs::read(&address).unwrap(), b"stale");
 
-    // Point the stale record at a listener that never authenticates. Observe
-    // the initial connection, the probe after spawning, and a retry. Each
-    // accept proves the client has already finished reading the address.
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut record = [0; 34];
     record[..2].copy_from_slice(&listener.local_addr().unwrap().port().to_be_bytes());
     fs::write(&address, record).unwrap();
-    let client = Agent::spawn(&mut Agent::command(project));
+    let mut client = Agent::new(project);
+    client.call("status", json!({"path":"."}));
     for _ in 0..2 {
         wait_for(|| listener.accept().is_ok());
     }
@@ -417,7 +404,7 @@ fn contention(project: &Path, state: &Path) {
     fs::remove_file(address).unwrap();
     drop(lock);
     drop(probe);
-    assert_eq!(client.initialize().status()["servers"], json!({}));
+    assert_eq!(client.result()["servers"], json!({}));
 }
 
 fn initializing(project: &Path, state: &Path) {

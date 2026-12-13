@@ -1,5 +1,3 @@
-//! One router owns the language servers, open buffers, and request IDs for
-//! both protocols. I/O tasks exchange frames with it over bounded channels.
 mod agent;
 mod group;
 use crate::{
@@ -46,8 +44,6 @@ fn read_exact_or_eof(input: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> 
     Ok(true)
 }
 
-/// Shared workspace-root selection used by both `mux::proxy` and `Router::connect`:
-/// first valid local directory in `workspaceFolders`, then `rootUri`, then `fallback`.
 pub(crate) fn select_workspace_root(params: &Value, fallback: &Path) -> PathBuf {
     let valid_dir = |uri: &Value| {
         uri.as_str()
@@ -70,13 +66,13 @@ pub enum ProxyTarget {
     ManagedShim { server: String, launcher: String },
 }
 
-pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
+pub fn proxy(mut command: Vec<OsString>) -> Result<()> {
     let program = command.remove(0);
-    proxy_with_target(root, ProxyTarget::Explicit(program), command)
+    proxy_with_target(ProxyTarget::Explicit(program), command)
 }
 
 pub fn proxy_shim(server: String, launcher: String, args: Vec<OsString>) -> Result<()> {
-    proxy_with_target(None, ProxyTarget::ManagedShim { server, launcher }, args)
+    proxy_with_target(ProxyTarget::ManagedShim { server, launcher }, args)
 }
 
 fn write_framed_init_error(id: &Value, message: &str) {
@@ -98,26 +94,13 @@ fn write_framed_init_error(id: &Value, message: &str) {
 }
 
 fn prepare_proxy_connection(
-    root: Option<PathBuf>,
     target: ProxyTarget,
     args: Vec<OsString>,
     params: &Value,
 ) -> Result<std::net::TcpStream> {
     let cwd = std::env::current_dir()?;
     let selected_ws = select_workspace_root(params, &cwd);
-    let broker_root = match root {
-        Some(dir) => {
-            let canon = dir.canonicalize()?;
-            ensure!(canon.is_dir(), "invalid workspace directory");
-            canon
-        }
-        None => discover_project_root(&selected_ws, &[], user_home().as_deref())?,
-    };
-    let effective_ws = if selected_ws.starts_with(&broker_root) {
-        selected_ws
-    } else {
-        broker_root.clone()
-    };
+    let broker_root = discover_project_root(&selected_ws, &[], user_home().as_deref())?;
 
     let resolved_exe = match target {
         ProxyTarget::Explicit(raw_program) => {
@@ -134,12 +117,12 @@ fn prepare_proxy_connection(
             } else {
                 let key = program.to_str().ok_or("invalid command name")?;
                 let registry = Registry::load(&broker_root)?;
-                registry.resolve_proxy_executable(key, &effective_ws)?
+                registry.resolve_proxy_executable(key, &selected_ws)?
             }
         }
         ProxyTarget::ManagedShim { server, launcher } => {
             let registry = Registry::load(&broker_root)?;
-            registry.resolve_shim_executable(&server, &launcher, &effective_ws)?
+            registry.resolve_shim_executable(&server, &launcher, &selected_ws)?
         }
     };
 
@@ -149,17 +132,13 @@ fn prepare_proxy_connection(
     broker::socket(&broker_root, &command)
 }
 
-fn proxy_with_target(
-    root: Option<PathBuf>,
-    target: ProxyTarget,
-    args: Vec<OsString>,
-) -> Result<()> {
+fn proxy_with_target(target: ProxyTarget, args: Vec<OsString>) -> Result<()> {
     let body = read_frame_bytes_sync(&mut io::stdin().lock())?;
     let init: Value = serde_json::from_slice(&body)?;
     ensure!(init["method"] == "initialize", "expected initialize");
     let init_id = init.get("id").filter(|v| !v.is_null()).cloned();
     let params = &init["params"];
-    let mut conn = match prepare_proxy_connection(root, target, args, params) {
+    let mut conn = match prepare_proxy_connection(target, args, params) {
         Ok(conn) => conn,
         Err(err) => {
             if let Some(id) = init_id.as_ref() {
@@ -177,8 +156,6 @@ fn proxy_with_target(
         let _ = io::copy(&mut io::stdin().lock(), &mut tx);
         let _ = tx.shutdown(Shutdown::Write);
     });
-    // Forward server stderr on a dedicated bounded channel so a slow or unread stderr
-    // pipe never blocks LSP frames on stdout.
     let (err_tx, err_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
     let (err_done_tx, err_done_rx) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
@@ -190,7 +167,6 @@ fn proxy_with_target(
         }
         let _ = err_done_tx.send(());
     });
-    // Stdout may be line-buffered. Flush even when a frame ends without LF.
     let mut output = io::stdout().lock();
     let mut header = [0u8; 5];
     let mut lsp_buf = Vec::new();
@@ -483,8 +459,6 @@ impl Router {
         }
         let workspace_root = select_workspace_root(params, &self.root);
 
-        // An IDE may require different initialize options. Retire the matching
-        // headless index for the same workspace root and re-negotiate once.
         match self.start(
             command.clone(),
             params.take(),
@@ -571,8 +545,6 @@ impl Router {
                     if msg["id"] == "mux/shutdown" && msg.get("method").is_none() {
                         return ("language server shut down".to_owned(), true);
                     }
-                    // If the router is already shutting down, keep draining frames
-                    // until the server replies to `mux/shutdown` (or writer's timeout fires).
                     let _ = events.send(Event::Server(gid, msg)).await;
                 }
             });

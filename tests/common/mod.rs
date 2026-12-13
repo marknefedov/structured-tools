@@ -54,6 +54,8 @@ pub fn scrub_command(cmd: &mut Command, state_root: &Path, home: &Path) {
         .env("LOCALAPPDATA", &xdg)
         .env("XDG_CONFIG_HOME", &xdg)
         .env("XDG_DATA_HOME", &xdg)
+        .env_remove("MISE_SHIMS_DIR")
+        .env_remove("MISE_DATA_DIR")
         .env_remove("CARGO_HOME")
         .env_remove("GOPATH")
         .env_remove("GOBIN");

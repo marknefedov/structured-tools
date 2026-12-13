@@ -1,5 +1,3 @@
-//! Validate an entire WorkspaceEdit before publishing any file. The broker
-//! serializes mutations via an owned mutex guard held through editor completion.
 use crate::{
     Result,
     lsp::{PositionEncoding, file_uri, simplified, uri_key, uri_path},
@@ -384,7 +382,6 @@ mod tests {
 
     #[test]
     fn transform_clamps_past_eol_accepts_exclusive_eof_and_rejects_invalid() {
-        // Past-EOL character: u32::MAX clamps before \r\n and at EOF without trailing \n.
         assert_eq!(
             transform(
                 "abc\r\ndef",
@@ -403,7 +400,6 @@ mod tests {
             .unwrap(),
             "abc\ndW"
         );
-        // Exclusive EOF {line: line_count, character: 0} without trailing \n.
         assert_eq!(
             transform(
                 "abc\ndef",
@@ -413,7 +409,6 @@ mod tests {
             .unwrap(),
             "replaced"
         );
-        // Mid-surrogate-pair (UTF-16) and mid-UTF-8-char offsets must be rejected.
         assert!(
             transform(
                 "🦀a",
@@ -430,7 +425,6 @@ mod tests {
             )
             .is_err()
         );
-        // Inverted ranges must be rejected, including past-EOL and EOF-to-EOL inversions.
         for bad_range in [
             json!({"start":{"line":0,"character":2},"end":{"line":0,"character":1}}),
             json!({"start":{"line":0,"character":10},"end":{"line":0,"character":5}}),
@@ -466,7 +460,6 @@ mod tests {
         let src = Source::load(&file.canonicalize().unwrap()).unwrap();
         let r = json!({"start":{"line":0,"character":0},"end":{"line":0,"character":3}});
 
-        // {"changes": null, "documentChanges": [...]}
         let with_null_changes = json!({
             "changes": null,
             "documentChanges": [{"textDocument": {"uri": src.uri, "version": 1}, "edits": [{"range": r, "newText": "from_doc"}]}]
@@ -475,7 +468,6 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].edits[0]["newText"], "from_doc");
 
-        // {"documentChanges": null, "changes": {...}}
         let with_null_doc_changes = json!({
             "documentChanges": null,
             "changes": {(src.uri.clone()): [{"range": r, "newText": "from_changes"}]}
@@ -484,7 +476,6 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].edits[0]["newText"], "from_changes");
 
-        // Both populated: prefer documentChanges per LSP 3.17.
         let both = json!({
             "changes": {(src.uri.clone()): [{"range": r, "newText": "from_changes"}]},
             "documentChanges": [{"textDocument": {"uri": src.uri, "version": 1}, "edits": [{"range": r, "newText": "from_doc"}]}]
@@ -493,7 +484,6 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].edits[0]["newText"], "from_doc");
 
-        // Both null: rejected as no workspace edit returned.
         let both_null = json!({"changes": null, "documentChanges": null});
         assert!(collect_changes(&root, &src, &both_null, 1).is_err());
 
@@ -565,7 +555,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&b).unwrap(), "b_before");
         assert_eq!(fs::read_to_string(&c).unwrap(), "c_before");
 
-        // Concurrent modification to `b` must be reported while `a` still rolls back.
         fs::write(&a, "a_after").unwrap();
         fs::write(&b, "b_concurrent").unwrap();
         let errs = rollback(&plan.changes[..2]);

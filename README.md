@@ -45,7 +45,7 @@ The binary is written to `target/release/structured-tools` (`target\release\stru
 
 ## Quick Start: MCP Server
 
-Register `structured-tools` **once globally** as a stdio MCP server in Codex, Claude Code, Antigravity, or any MCP client—no `--root` flag required:
+Register `structured-tools` once as a stdio MCP server in Codex, Claude Code, Antigravity, or another MCP client. The command takes no arguments.
 
 ```json
 {
@@ -57,12 +57,11 @@ Register `structured-tools` **once globally** as a stdio MCP server in Codex, Cl
 }
 ```
 
-- **Multi-project global routing (default):** Starting without `--root` spawns **no** background broker until a tool targets a project. One MCP instance routes lazily across multiple repositories and linked Git worktrees using:
-  - Absolute `path` arguments (automatically resolving the enclosing `.git` root, MCP `roots/list` workspace, or `.structured-tools.json`),
-  - An optional `"root"` argument on any tool, or
-  - Client `roots/list` (including `notifications/roots/list_changed`) when using relative paths.
-- **Strict single-project sandbox (`--root DIR`):** Pass `args: ["--root", "/path/to/repo"]` if you want to pin and lock an MCP server instance strictly to one project directory.
-- **No manual daemon:** Each active project gets its own isolated broker started on demand; in global MCP mode, idle connections are evicted automatically (`STRUCTURED_TOOLS_IDLE_SECS`, default `600` s, and `STRUCTURED_TOOLS_MAX_PROJECTS`, default `8`), closing the broker when that agent was its last client.
+One MCP instance can serve multiple repositories and Git worktrees. It starts a broker only when a tool targets a project.
+
+- Relative paths use the agent’s workspace folders (`roots/list`, refreshed on `notifications/roots/list_changed`). If the client provides no folders, they use the working directory. With multiple folders, the path must match exactly one.
+- An absolute `path` selects the project directly. Discovery prefers the nearest `.git`, then the most specific matching workspace folder, then the nearest `.structured-tools.json`, falling back to the file’s directory.
+- An optional `root` selects a directory for one tool call. The working directory and workspace folders do not restrict access to other projects.
 
 ### Language Server Discovery & Configuration
 
@@ -73,11 +72,10 @@ Configure `structured-tools` **once** as an MCP server—it automatically discov
 2. **Layered JSON config:** User global config (`STRUCTURED_TOOLS_CONFIG`, `%APPDATA%\structured-tools\config.json` on Windows, or `$XDG_CONFIG_HOME/structured-tools/config.json` / `~/.config/structured-tools/config.json` on Unix), merged with project-local `.structured-tools.json`.
 3. **Repo-local binaries (opt-in only):** `node_modules/.bin`, `.venv/bin` (`.venv\Scripts` on Windows), and `venv/...` are searched **only** when `"allow_project_bins": true` is explicitly set in config.
 4. **System `PATH`** (absolute entries only).
-5. **Common user tool & IDE extension directories:** `mise` shims (`MISE_SHIMS_DIR` / `MISE_DATA_DIR`), Neovim Mason, `~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, global npm/pnpm/bun/yarn bins, and VS Code / Cursor / Windsurf / VSCodium extension directories. (`structured-tools`'s own shim directory is always excluded to prevent recursion.)
-6. **Live proxied editor sessions:** Any custom language server launched by an editor through `structured-tools lsp -- <server>` is automatically adopted for its open files and sibling files of the same extension—even with zero config.
+5. **Common user tool directories:** `mise` shims, Mason, `~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, and global npm/pnpm/bun/yarn bins.
 
 #### Built-in catalog & multi-LSP support
-`structured-tools` ships with a built-in default catalog covering Rust, Go, Python (`basedpyright` / `pyright` / `ty` / `pylsp` / `jedi` + `ruff`), TypeScript/JavaScript (`vtsls` / `typescript-language-server` + `biome` / `eslint`), C/C++ (`clangd`), SQL (`postgres-language-server` / `sqls` / `sql-language-server`), Zig, Lua, C#, Java, Kotlin, Swift, Ruby, PHP, Elixir, Svelte, Vue, HTML/CSS/JSON/YAML/TOML, Shell, Terraform, Nix, Dockerfile, GraphQL, Protobuf, Markdown, OCaml, Haskell, and Dart. It never downloads binaries.
+`structured-tools` uses its [built-in registry](src/registry/catalog.rs) to find installed language servers offline. Run the MCP `status` tool with a file `path` to see which enabled servers it found.
 
 - **Monorepo sub-project roots:** Servers declare `root_markers` (e.g. `Cargo.toml`, `tsconfig.json`, `pyproject.toml`, `go.mod`) so `backend/` and `frontend/` initialize against their own sub-project roots inside one broker.
 - **Multiple LSPs per extension:** Each server has a `role` of `"primary"` (default) or `"auxiliary"` (e.g. linters such as `ruff`, `biome`, `vscode-eslint-language-server`). Navigation and editing tools route to the highest-priority primary server, while `diagnostics` and `code_actions` automatically merge results across primary and auxiliary servers. Pass the optional `"server"` argument to any file tool to target a specific server.
@@ -124,12 +122,12 @@ You can also place `structured-tools` in front of any stdio language server in y
 ```sh
 structured-tools lsp -- rust-analyzer
 structured-tools lsp -- typescript-language-server --stdio
-structured-tools lsp --root /work/project -- clangd --background-index
+structured-tools lsp -- clangd --background-index
 ```
 
 The proxy targets **LSP 3.17+** over standard `Content-Length`-framed stdin/stdout (forwarding custom/vendor LSP extensions and server `stderr` to attached editors) and works with any stdio language server, not just the built-in list above. Non-standard pre-3.17 extensions such as legacy `offsetEncoding` are not supported.
 
-If `--root` is omitted, the broker directory uses the same canonical project root discovery as global MCP mode (walking up to `.git` or `.structured-tools.json` from the first local `workspaceFolders` entry, `rootUri`, or current directory) so editors opening a subfolder still share an index with global MCP agents. All workspace folders in `initialize` are forwarded unchanged to the server.
+The proxy uses the first local directory in `workspaceFolders`, then `rootUri`, then the working directory. It looks up the nearest enclosing Git worktree or, if none exists, the nearest `.structured-tools.json`. Otherwise it uses the directory itself. All workspace folders in `initialize` are forwarded unchanged to the server.
 
 ### How Multiplexing Works
 
@@ -155,7 +153,7 @@ Editor (no LSP settings overrides)
 ### How Shims Work
 
 - **Safe pass-through by default:** Non-LSP invocations—interactive terminals (TTY), `--version`, `--help`, diagnostic/check flags (such as `clangd --check=...` or `rust-analyzer --print-config-schema`), non-stdio transport flags (`--socket`, `-listen`, `-remote`), leading `--`, non-LSP subcommands (such as `ruff check -`), or any run with `STRUCTURED_TOOLS_PASSTHROUGH=1`—forward directly to the real executable with its original exit code and streams.
-- **Conservative auto-sync:** `structured-tools shim sync` creates shims only for **installed, dedicated LSP executables** (direct servers like `rust-analyzer`/`gopls`/`clangd`, dedicated `--stdio` servers, and a small curated set of dedicated subcommand servers like `marksman` and `terraform-ls`). Multi-purpose CLIs (`ruff`, `biome`, `taplo`, `dart`, `ty`) and VS Code extension-only binaries are opt-in via `structured-tools shim add <server>`. Generic runtimes (`node`, `python`, `java`, `cargo`, `go`, `mise`) are never shimmed.
+- **Conservative auto-sync:** `structured-tools shim sync` creates shims only for **installed, dedicated LSP executables** (direct servers like `rust-analyzer`/`gopls`/`clangd`, dedicated `--stdio` servers, and a small curated set of dedicated subcommand servers like `marksman` and `terraform-ls`). Multi-purpose CLIs (`nu`, `oxlint`, `ruff`, `biome`, `taplo`, `dart`, `ty`) are opt-in via `structured-tools shim add <server>`. Generic runtimes (`node`, `python`, `java`, `cargo`, `go`, `mise`) are never shimmed.
 - **No recursion & safe ownership:** `structured-tools` always excludes its shim directory during discovery, strips it from child `PATH`s, guards against wrapper re-entry, tracks managed shims in `.structured-tools-shims.json` (with SHA-256 ownership verification on Windows and symlink-target checks on Unix), and never overwrites or deletes unmanaged files.
 
 ### CLI Commands
@@ -257,8 +255,8 @@ Shims work identically without `mise`—anything installed on `PATH` or in stand
 To let coding agents reuse your editor's live language server and unsaved buffers:
 
 1. Configure your editor to launch its language server through `structured-tools lsp -- <server> [args...]`. (Language servers started directly by an IDE cannot be joined.)
-2. Point your MCP agents at the same project root.
-3. Call the `status` MCP tool to confirm sharing—its `sessions` array reports each server `pid`, `server` name, resolved `executable`, `root`, attached `editors` count, `open_documents`, negotiated `encoding`, and `private` flag (plus a top-level `warnings` array if duplicate sessions are detected).
+2. Open the same project in your agent and editor.
+3. Call `status` with a file `path` to confirm sharing. Its `sessions` array reports each server `pid`, `server` name, resolved `executable`, `root`, attached `editors` count, `open_documents`, negotiated `encoding`, and `private` flag (plus a top-level `warnings` array if duplicate sessions are detected).
 
 ### Startup Order & Selection
 
@@ -266,7 +264,7 @@ To let coding agents reuse your editor's live language server and unsaved buffer
 - **Agent first:** A compatible minimal editor joins the existing headless server. A richer editor with custom capabilities or initialization options replaces the headless server once (re-indexing once for the editor's capabilities; in-flight MCP calls during the handoff may need a retry).
 - **Session selection:** MCP adopts live editor sessions holding the target file (even for custom LSPs not in the config) and prefers live sessions with matching arguments for closed files. Conflicting open buffers or ambiguous sessions return an error.
 - **Editor disconnect:** If MCP clients are still connected when an editor exits, a server used by MCP stays warm and releases only the editor's open documents.
-- **Git worktrees:** Each canonical worktree root gets its own broker and index. Pass matching `--root` paths if an editor opens a subdirectory or multi-root workspace.
+- **Git worktrees:** Each canonical worktree root gets its own broker and index. Opening a subdirectory of the same worktree uses the same broker.
 - **Position encoding:** Requires LSP 3.17 `capabilities.positionEncoding` (defaulting to `utf-16`). MCP coordinate inputs (`line`/`character`, `end_line`/`end_character`) are always zero-based lines and **UTF-16** columns; the broker converts them to each server's negotiated encoding (`utf-8`, `utf-16`, or `utf-32`). Single-server LSP responses return ranges in that server's negotiated encoding (`diagnostics` also tags `"_server"`, and `"_encoding"` when non-UTF-16, so diagnostics can be safely passed to `code_actions`). When `diagnostics` or `code_actions` merges results across multiple servers, each returned item is tagged with `"_server"` and target-file ranges (diagnostic ranges and target-file code-action diagnostic/edit ranges) are normalized to **UTF-16**; passing those diagnostics back into `code_actions` routes each item to its originating server, strips `_server`/`_encoding`, and converts ranges back to the server's negotiated encoding.
 
 ### Matching Executables with Version Managers & Shims
@@ -310,7 +308,7 @@ Tools marked **Target** accept *either*:
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
-| `status` | optional `root`, optional `path`, optional `include_available` (`bool`, default `true`) | In global mode with no arguments, lists connected `projects`, `client_roots`, and `shim_pid` without spawning brokers. With `root`/`path` (or `--root`), returns that project's `broker_pid`, active `servers`, `sessions` (including resolved `executable`), `warnings` (when present), and (unless `include_available` is `false`) `available` discovered servers. |
+| `status` | optional `root`, optional `path`, optional `include_available` (`bool`, default `true`) | With no arguments, lists connected `projects`, `client_roots`, and `shim_pid` without spawning brokers. With `root` or `path`, returns that project's `broker_pid`, active `servers`, `sessions` (including resolved `executable`), `warnings` (when present), and (unless `include_available` is `false`) `available` discovered servers. |
 | `restart_language_server` | `path` or `server` (at least one required), optional `root` | Restart a headless language server selected by `path` or `server` name (pass `path` if multiple workspace instances of the same server are running). Refused while an editor is attached. |
 
 ### Symbols & Search
@@ -394,15 +392,15 @@ Every mutation is serialized inside the broker and fully validated before anythi
 | `STRUCTURED_TOOLS_CONFIG` | Path to a global JSON config file (overrides the default OS config path). |
 | `STRUCTURED_TOOLS_SHIM_DIR` | Override the PATH shim directory (must be an absolute directory path; defaults to `%LOCALAPPDATA%\structured-tools\shims` on Windows or `$XDG_DATA_HOME/structured-tools/shims` / `~/.local/share/structured-tools/shims` on Unix). |
 | `STRUCTURED_TOOLS_PASSTHROUGH` | When set to a truthy value (not `0`, `false`, or `no`), bypasses shim multiplexing and forwards directly to the real executable. |
-| `STRUCTURED_TOOLS_NO_TOOL_DIRS` | When set, disables scanning common user tool and IDE extension directories. |
-| `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout in seconds before global MCP mode drops an unused project broker connection (default `600`; `0` disables). Dropping the connection shuts down the broker if that agent was its last client. |
-| `STRUCTURED_TOOLS_MAX_PROJECTS` | Maximum concurrently connected project brokers kept open by one global MCP client (default `8`). |
+| `STRUCTURED_TOOLS_NO_TOOL_DIRS` | When set, disables discovery in common user tool directories. |
+| `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout in seconds before the MCP client drops an unused project broker connection (default `600`; `0` disables). Dropping the connection shuts down the broker if that agent was its last client. |
+| `STRUCTURED_TOOLS_MAX_PROJECTS` | Maximum concurrently connected project brokers kept open by one MCP client (default `8`). |
 | `STRUCTURED_TOOLS_TIMEOUT_SECS` | Per-request timeout in seconds for MCP queries (`1`–`90`, default `40`). |
 
 ### Architecture & Operational Details
 
 - **Authentication & state directory:** Each broker binds an ephemeral `127.0.0.1` port and performs a mutual 32-byte random handshake with clients. Endpoint records (`*.addr`) and OS file locks (`*.lock`) live in the OS temporary directory under `structured-tools` (Windows) or `structured-tools-<uid>` with `0700` ownership verification (Unix). Clients must share the same temp directory and binary version to share a broker.
-- **Broker shutdown & idle eviction:** The broker itself has no idle timer—each MCP or LSP proxy process holds an open connection, and when the last client disconnects or crashes, the broker immediately shuts down all language servers (reaping process trees via Windows Job Objects or Unix process groups / `PR_SET_PDEATHSIG` on Linux) and removes its state files. In global MCP mode, `STRUCTURED_TOOLS_IDLE_SECS` (default `600` s; `0` disables) automatically evicts unused per-project broker connections (checked periodically and before tool calls), which closes the broker if that agent was its last client.
+- **Broker shutdown & idle eviction:** The broker itself has no idle timer—each MCP or LSP proxy process holds an open connection, and when the last client disconnects or crashes, the broker immediately shuts down all language servers (reaping process trees via Windows Job Objects or Unix process groups / `PR_SET_PDEATHSIG` on Linux) and removes its state files. For MCP clients, `STRUCTURED_TOOLS_IDLE_SECS` (default `600` s; `0` disables) automatically evicts unused per-project broker connections (checked periodically and before tool calls), which closes the broker if that agent was its last client.
 - **Crash recovery:** If a broker dies unexpectedly, the next startup reclaims unlocked stale state files. Live MCP clients automatically reconnect and retry read-only calls once.
 - **Concurrency & indexing:** Each MCP client executes its own calls sequentially, while separate agents run concurrently against the same language server with out-of-order reply routing. For files not open in an editor, overlapping MCP queries share a temporary `didOpen` until the last in-flight request completes. On `rust-analyzer`, initial headless MCP queries wait briefly (up to 25 seconds) while `experimental/serverStatus` reports active indexing; retry if the server is still indexing.
 - **Limits:** Up to 64 concurrent broker clients; 4 MiB max file/buffer size for MCP tools; 16 MiB max LSP frame size.
