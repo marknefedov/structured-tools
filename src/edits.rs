@@ -1,10 +1,11 @@
 //! Validate an entire WorkspaceEdit before publishing any file. The broker
-//! serializes mutations. Other programs may still modify a file concurrently.
+//! serializes mutations via an owned mutex guard held through editor completion.
 use crate::{
     Result,
+    lsp::{PositionEncoding, file_uri, simplified, uri_key, uri_path},
     mux::Pool,
     symbols,
-    tools::{Source, encoded_offset, file_uri, uri_key, uri_path},
+    tools::Source,
 };
 use serde_json::{Value, json};
 use std::{
@@ -15,6 +16,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
+use tokio::sync::OwnedMutexGuard;
 
 pub async fn structural(
     pool: &Pool,
@@ -22,6 +24,7 @@ pub async fn structural(
     name: &str,
     symbol: &Value,
     args: &Value,
+    guard: Option<OwnedMutexGuard<()>>,
 ) -> Result<Value> {
     let mut range = symbol["range"].clone();
     ensure!(range["start"] != range["end"], "empty symbol range");
@@ -74,20 +77,22 @@ pub async fn structural(
             .ok_or("expected nonempty content")?
     };
     let edit = json!({"changes":{(src.uri.clone()):[{"range":range,"newText":content}]}});
-    apply(pool, src, edit, args, started, 0).await
+    apply(pool, src, edit, args, started, 0, guard).await
 }
 
-fn transform(text: &str, edits: &Value, encoding: &str) -> Result<String> {
+fn transform(text: &str, edits: &Value, encoding: PositionEncoding) -> Result<String> {
     let mut changes = vec![];
     for edit in edits.as_array().ok_or("expected text edits")? {
         ensure!(
             edit.get("annotationId").is_none(),
             "annotated edits require review"
         );
-        let start =
-            encoded_offset(text, &edit["range"]["start"], encoding).ok_or("invalid edit start")?;
-        let end =
-            encoded_offset(text, &edit["range"]["end"], encoding).ok_or("invalid edit end")?;
+        let start = encoding
+            .offset(text, &edit["range"]["start"])
+            .ok_or("invalid edit start")?;
+        let end = encoding
+            .offset(text, &edit["range"]["end"])
+            .ok_or("invalid edit end")?;
         ensure!(start <= end, "reversed edit");
         let replacement = edit["newText"].as_str().ok_or("missing newText")?;
         changes.push((start, end, replacement));
@@ -156,8 +161,10 @@ pub struct Plan {
     pub source: Source,
     pub changes: Vec<Change>,
     pub preview: bool,
+    pub guard: Option<OwnedMutexGuard<()>>,
     started: SystemTime,
 }
+
 pub struct Change {
     pub uri: String,
     edits: Value,
@@ -166,13 +173,14 @@ pub struct Change {
     before: String,
     after: String,
 }
+
 impl Change {
     fn check(&self) -> Result<()> {
         ensure!(
             self.path.canonicalize()? == self.path
                 && fs::read_to_string(&self.path)? == self.before,
             "{} changed during edit",
-            self.path.display()
+            simplified(&self.path).display()
         );
         Ok(())
     }
@@ -185,6 +193,20 @@ pub async fn apply(
     args: &Value,
     started: SystemTime,
     version: i64,
+    guard: Option<OwnedMutexGuard<()>>,
+) -> Result<Value> {
+    let preview = args["dry_run"] == true;
+    apply_with_preview(pool, src, edit, preview, started, version, guard).await
+}
+
+pub async fn apply_with_preview(
+    pool: &Pool,
+    src: &Source,
+    edit: Value,
+    preview: bool,
+    started: SystemTime,
+    version: i64,
+    guard: Option<OwnedMutexGuard<()>>,
 ) -> Result<Value> {
     let mut files = vec![];
     ensure!(
@@ -234,7 +256,8 @@ pub async fn apply(
         source: src.clone(),
         changes,
         started,
-        preview: args["dry_run"] == true,
+        preview,
+        guard,
     })
     .await
 }
@@ -274,7 +297,7 @@ impl Plan {
             if c.uri == self.source.uri {
                 ensure!(c.before == *self.source.text, "source changed during query");
             }
-            c.after = transform(&c.before, &c.edits, &self.source.encoding)?;
+            c.after = transform(&c.before, &c.edits, self.source.encoding)?;
             documents.push(
                 json!({"textDocument":{"uri":c.uri,"version":upstream_version},"edits":c.edits}),
             );
@@ -290,15 +313,11 @@ impl Plan {
             .collect::<Result<Vec<_>>>()?;
         for (index, (c, tmp)) in changes.iter().zip(staged).enumerate() {
             if let Err(err) = c.check().and_then(|()| tmp.persist(&c.path)) {
-                for previous in changes[..index].iter().rev() {
-                    ensure!(
-                        fs::read_to_string(&previous.path)? == previous.after,
-                        "{err}. Concurrent change prevented rollback of {}",
-                        previous.path.display()
+                let rollback_errs = rollback(&changes[..index]);
+                if !rollback_errs.is_empty() {
+                    return Err(
+                        format!("{err}; rollback issues: {}", rollback_errs.join("; ")).into(),
                     );
-                    Staged::create(&previous.path, &previous.before)?
-                        .persist(&previous.path)
-                        .map_err(|e| e.context("rollback failed"))?;
                 }
                 return Err(err);
             }
@@ -307,25 +326,141 @@ impl Plan {
     }
 }
 
+fn rollback(applied: &[Change]) -> Vec<String> {
+    let mut errs = vec![];
+    for previous in applied.iter().rev() {
+        match fs::read_to_string(&previous.path) {
+            Ok(current) if current == previous.after => {
+                if let Err(e) = Staged::create(&previous.path, &previous.before)
+                    .and_then(|s| s.persist(&previous.path))
+                {
+                    errs.push(format!("{}: {e}", simplified(&previous.path).display()));
+                }
+            }
+            Ok(_) => errs.push(format!(
+                "{}: concurrent change prevented rollback",
+                simplified(&previous.path).display()
+            )),
+            Err(e) => errs.push(format!("{}: {e}", simplified(&previous.path).display())),
+        }
+    }
+    errs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::{Env, Registry};
+    use std::time::UNIX_EPOCH;
+
     #[test]
     fn unicode_edits_and_overlap() {
         let edit = |start: u32, end: u32| json!({"range":{"start":{"line":0,"character":start},"end":{"line":0,"character":end}},"newText":"x"});
         assert_eq!(
-            transform("🦀ab\r\n", &json!([edit(3, 4), edit(0, 2)]), "utf-16").unwrap(),
+            transform(
+                "🦀ab\r\n",
+                &json!([edit(3, 4), edit(0, 2)]),
+                PositionEncoding::Utf16
+            )
+            .unwrap(),
             "xax\r\n"
         );
-        assert!(transform("abc", &json!([edit(0, 2), edit(1, 3)]), "utf-16").is_err());
+        assert!(
+            transform(
+                "abc",
+                &json!([edit(0, 2), edit(1, 3)]),
+                PositionEncoding::Utf16
+            )
+            .is_err()
+        );
     }
+
+    #[test]
+    fn rollback_continues_past_concurrent_change() {
+        let temp = std::env::temp_dir().join(format!(
+            "structured-tools-rollback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp).unwrap();
+        let temp = temp.canonicalize().unwrap();
+        let a = temp.join("a.rs");
+        let b = temp.join("b.rs");
+        let c = temp.join("c.rs");
+        fs::write(&a, "a_before").unwrap();
+        fs::write(&b, "b_before").unwrap();
+        fs::write(&c, "c_before").unwrap();
+
+        let plan = Plan {
+            source: Source {
+                server_name: "test".into(),
+                language_id: "rust".into(),
+                uri: file_uri(&a).unwrap(),
+                text: std::sync::Arc::new("a_before".into()),
+                group: 0,
+                revision: 0,
+                encoding: PositionEncoding::Utf16,
+            },
+            changes: vec![
+                Change {
+                    uri: file_uri(&a).unwrap(),
+                    edits: json!([]),
+                    version: Value::Null,
+                    path: a.clone(),
+                    before: "a_before".into(),
+                    after: "a_after".into(),
+                },
+                Change {
+                    uri: file_uri(&b).unwrap(),
+                    edits: json!([]),
+                    version: Value::Null,
+                    path: b.clone(),
+                    before: "b_before".into(),
+                    after: "b_after".into(),
+                },
+                Change {
+                    uri: file_uri(&c).unwrap(),
+                    edits: json!([]),
+                    version: Value::Null,
+                    path: c.clone(),
+                    before: "c_stale".into(),
+                    after: "c_after".into(),
+                },
+            ],
+            preview: false,
+            guard: None,
+            started: SystemTime::now(),
+        };
+        let err = plan.publish().unwrap_err();
+        assert!(err.to_string().contains("changed during edit"), "{err}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a_before");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b_before");
+        assert_eq!(fs::read_to_string(&c).unwrap(), "c_before");
+
+        // Concurrent modification to `b` must be reported while `a` still rolls back.
+        fs::write(&a, "a_after").unwrap();
+        fs::write(&b, "b_concurrent").unwrap();
+        let errs = rollback(&plan.changes[..2]);
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(
+            errs[0].contains("concurrent change prevented rollback"),
+            "{errs:?}"
+        );
+        assert_eq!(fs::read_to_string(&a).unwrap(), "a_before");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "b_concurrent");
+        let _ = fs::remove_dir_all(&temp);
+    }
+
     #[tokio::test]
     async fn validate_before_publishing() {
         let temp = std::env::temp_dir().join(format!(
             "structured-tools-edits-{}-{}",
             std::process::id(),
             SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
+                .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -335,13 +470,15 @@ mod tests {
         fs::write(&file, "abc").unwrap();
         let outside = temp.join("other.rs");
         fs::write(&outside, "def").unwrap();
-        let hub = crate::mux::Hub::new(root.canonicalize().unwrap());
-        let pool = Pool::new(root.canonicalize().unwrap(), hub.handle());
+        let canon_root = root.canonicalize().unwrap();
+        let reg = Registry::load_with_env(&canon_root, Env::default()).unwrap();
+        let hub = crate::mux::Hub::new(canon_root.clone(), reg);
+        let pool = Pool::new(canon_root, hub.handle());
         let src = Source::load(&file.canonicalize().unwrap()).unwrap();
         let edit = json!({"documentChanges":[{"textDocument":{"uri":src.uri},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"z"}]},
             {"textDocument":{"uri":file_uri(&outside).unwrap()},"edits":[]}]});
         assert!(
-            apply(&pool, &src, edit, &json!({}), SystemTime::now(), 1)
+            apply(&pool, &src, edit, &json!({}), SystemTime::now(), 1, None)
                 .await
                 .is_err()
         );

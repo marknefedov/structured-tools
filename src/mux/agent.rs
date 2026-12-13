@@ -1,14 +1,15 @@
 //! MCP calls enter the same event loop as editor frames. A tool binds its
-//! source to a group and revision once, even when it makes several LSP calls.
+//! authoritative snapshot and group revisions once per invocation.
 use super::{Event, Group, Handle, Id, Router};
 use crate::{
-    Result, lsp,
-    tools::{Language, Query, Source, simplified, uri_key},
+    Result,
+    lsp::{self, MAX_SOURCE_BYTES, PositionEncoding, file_uri, simplified, uri_key},
+    registry::{ResolvedServer, Role},
+    tools::{Query, Source},
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
-    ffi::OsString,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -47,18 +48,101 @@ impl Pool {
             .map_err(|_| "language server session stopped before replying")?
     }
 
-    pub async fn source(&self, path: &Path) -> Result<Source> {
-        let source = Source::load(path)?;
-        let command = command(source.language)?;
-        self.call(
-            move |router, reply| match router.select(&command, &source.uri) {
-                Ok(group) => group.prepare(source, reply),
-                Err(e) => {
-                    let _ = reply.send(Err(e));
+    pub async fn source(&self, path: &Path, server: Option<&str>) -> Result<Source> {
+        let mut list = self.sources_inner(path, server, false).await?;
+        Ok(list.remove(0))
+    }
+
+    pub async fn sources(&self, path: &Path, server: Option<&str>) -> Result<Vec<Source>> {
+        self.sources_inner(path, server, server.is_none()).await
+    }
+
+    pub async fn source_in_group(&self, path: &Path, gid: Id) -> Result<Source> {
+        let uri = file_uri(path)?;
+        let text = Arc::new(std::fs::read_to_string(path)?);
+        let rx = self
+            .call(move |router, reply| {
+                let res = router.prepare_in_group(gid, uri, text);
+                let _ = reply.send(res);
+            })
+            .await?;
+        rx.await
+            .map_err(|_| "language server session stopped before replying")?
+    }
+
+    pub async fn workspace_sources(&self, server: Option<&str>) -> Result<Vec<Source>> {
+        let requested = server.map(str::to_owned);
+        let waiters = self
+            .call(move |router, reply| {
+                let res = router.prepare_workspace(requested.as_deref());
+                let _ = reply.send(res);
+            })
+            .await?;
+        let mut out = vec![];
+        let mut first_err = None;
+        for rx in waiters {
+            match rx.await {
+                Ok(Ok(src)) => out.push(src),
+                Ok(Err(e)) => {
+                    first_err.get_or_insert(e);
                 }
-            },
-        )
-        .await
+                Err(_) => {
+                    first_err.get_or_insert_with(|| {
+                        "language server session stopped before replying".into()
+                    });
+                }
+            }
+        }
+        if out.is_empty() {
+            return Err(first_err.unwrap_or_else(|| "no language server available".into()));
+        }
+        Ok(out)
+    }
+
+    async fn sources_inner(
+        &self,
+        path: &Path,
+        server: Option<&str>,
+        include_auxiliaries: bool,
+    ) -> Result<Vec<Source>> {
+        let uri = file_uri(path)?;
+        let disk_text = Arc::new(std::fs::read_to_string(path)?);
+        let path_owned = path.to_path_buf();
+        let requested = server.map(str::to_owned);
+        let waiters = self
+            .call(move |router, reply| {
+                let res = router.prepare_for_file(
+                    &path_owned,
+                    uri,
+                    disk_text,
+                    requested.as_deref(),
+                    include_auxiliaries,
+                );
+                let _ = reply.send(res);
+            })
+            .await?;
+
+        let mut sources = Vec::with_capacity(waiters.len());
+        let mut primary_err = None;
+        for (idx, rx) in waiters.into_iter().enumerate() {
+            let res = rx
+                .await
+                .map_err(|_| "language server session stopped before replying".into())
+                .and_then(|r| r);
+            match res {
+                Ok(src) => sources.push(src),
+                Err(err) if idx == 0 => {
+                    primary_err = Some(err);
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(err) = primary_err {
+            return Err(err);
+        }
+        ensure!(!sources.is_empty(), "no language server available");
+        Ok(sources)
     }
 
     pub async fn request(&self, q: Query) -> Result<(Value, i64)> {
@@ -71,32 +155,35 @@ impl Pool {
         .await
     }
 
-    pub async fn status(&self) -> Result<Value> {
-        self.call(|router, reply| {
+    pub async fn status(&self, include_available: bool) -> Result<Value> {
+        self.call(move |router, reply| {
             let mut servers = BTreeMap::new();
             let mut sessions = vec![];
             for group in router.groups.values() {
                 if let Some(key) = group.server_name() {
-                    servers.entry(key).or_insert(group.pid);
+                    servers.entry(key.to_owned()).or_insert(group.pid);
                 }
                 sessions.push(group.status());
             }
-            let status = json!({
-                "root":simplified(&router.root),
-                "broker_pid":std::process::id(),
-                "servers":servers,
-                "sessions":sessions
+            let mut status = json!({
+                "root": simplified(&router.root),
+                "broker_pid": std::process::id(),
+                "servers": servers,
+                "sessions": sessions,
             });
+            if include_available {
+                status["available"] = json!(router.registry.available());
+            }
             let _ = reply.send(Ok(status));
         })
         .await
     }
 
-    pub async fn restart(&self, lang: &Language) -> Result<Value> {
-        let command = command(*lang)?;
-        let server = lang.server;
+    pub async fn restart(&self, path: Option<&Path>, server: Option<&str>) -> Result<Value> {
+        let path = path.map(Path::to_path_buf);
+        let requested = server.map(str::to_owned);
         self.call(move |router, reply| {
-            let _ = reply.send(router.restart(command, server));
+            let _ = reply.send(router.restart(path.as_deref(), requested.as_deref()));
         })
         .await
     }
@@ -107,55 +194,493 @@ impl Pool {
     }
 }
 
-fn command(lang: Language) -> Result<Vec<OsString>> {
-    let program = lsp::executable(lang.server)?;
-    Ok(std::iter::once(program.into_os_string())
-        .chain(lang.args.iter().map(OsString::from))
-        .collect())
+struct OpenGroup {
+    gid: Id,
+    name: String,
+    text: String,
+    language_id: Option<String>,
+    role: Role,
+}
+
+enum Target {
+    Live {
+        gid: Id,
+        server_name: String,
+        language_id: String,
+    },
+    Configured(ResolvedServer),
 }
 
 impl Router {
-    fn select(&mut self, command: &[OsString], uri: &str) -> Result<&mut Group> {
+    fn group_matches_server(g: &Group, server: &ResolvedServer) -> bool {
+        if g.headless() {
+            g.command == server.command
+                && g.workspace_root == server.workspace_root
+                && g.params["initializationOptions"]
+                    == *server
+                        .initialization_options
+                        .as_ref()
+                        .unwrap_or(&Value::Null)
+        } else {
+            g.command.starts_with(&server.command) && g.covers(&server.workspace_root)
+        }
+    }
+
+    fn prepare_in_group(
+        &mut self,
+        gid: Id,
+        uri: String,
+        disk_text: Arc<String>,
+    ) -> Result<oneshot::Receiver<Result<Source>>> {
+        let g = self.groups.get(&gid).ok_or("session changed, retry")?;
+        ensure!(
+            !g.transitioning(),
+            "editor is moving between sessions, retry"
+        );
+        let name = g.server_name().unwrap_or("lsp").to_owned();
+        let (text, language_id) = if let Some(doc) = g.document(&uri) {
+            let t = doc["text"].as_str().ok_or("missing editor text")?;
+            ensure!(
+                t.len() as u64 <= MAX_SOURCE_BYTES,
+                "editor buffer exceeds 4 MiB"
+            );
+            let l = doc["languageId"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "plaintext".into());
+            (Arc::new(t.to_owned()), l)
+        } else {
+            let l = self.registry.fallback_language_id(
+                &lsp::file_path(&uri).unwrap_or_else(|| PathBuf::from("file")),
+            );
+            (disk_text, l)
+        };
+        let src = Source {
+            server_name: name,
+            language_id,
+            uri,
+            text,
+            group: 0,
+            revision: 0,
+            encoding: PositionEncoding::Utf16,
+        };
+        let (tx, rx) = oneshot::channel();
+        self.groups.get_mut(&gid).unwrap().prepare(src, tx);
+        Ok(rx)
+    }
+
+    fn prepare_workspace(
+        &mut self,
+        requested: Option<&str>,
+    ) -> Result<Vec<oneshot::Receiver<Result<Source>>>> {
+        let mut gids: Vec<(Id, String, Option<Role>)> = vec![];
+        if let Some(req) = requested {
+            match self.registry.resolve_by_name(req, None) {
+                Ok(resolved) => {
+                    let gid = self.select_group(&resolved, "")?;
+                    gids.push((gid, resolved.name, Some(resolved.role)));
+                }
+                Err(reg_err) => {
+                    for g in self.groups.values() {
+                        if !g.private && g.server_name() == Some(req) {
+                            gids.push((g.gid, req.to_owned(), g.agent.role));
+                        }
+                    }
+                    if gids.is_empty() {
+                        return Err(reg_err);
+                    }
+                }
+            }
+        } else {
+            for g in self.groups.values() {
+                if g.private {
+                    continue;
+                }
+                let spec = self.registry.spec_by_executable(Path::new(&g.command[0]));
+                let role = g
+                    .agent
+                    .role
+                    .or_else(|| spec.map(|s| s.role))
+                    .unwrap_or(Role::Primary);
+                if role == Role::Primary {
+                    let name = g
+                        .agent
+                        .name
+                        .clone()
+                        .or_else(|| spec.map(|s| s.name.clone()))
+                        .or_else(|| g.server_name().map(str::to_owned))
+                        .unwrap_or_else(|| "lsp".to_owned());
+                    gids.push((g.gid, name, Some(role)));
+                }
+            }
+            if gids.is_empty() {
+                let names: Vec<String> = self
+                    .registry
+                    .available()
+                    .into_iter()
+                    .filter_map(|v| v["name"].as_str().map(str::to_owned))
+                    .collect();
+                let hint = if names.is_empty() {
+                    "pass a file `path`".to_owned()
+                } else {
+                    format!("pass `path` or `server` (available: {})", names.join(", "))
+                };
+                return Err(format!("no language server is running yet; {hint}").into());
+            }
+        }
+        let mut receivers = Vec::with_capacity(gids.len());
+        for (gid, name, role) in gids {
+            let (tx, rx) = oneshot::channel();
+            let src = Source {
+                server_name: name,
+                language_id: String::new(),
+                uri: String::new(),
+                text: Arc::new(String::new()),
+                group: 0,
+                revision: 0,
+                encoding: PositionEncoding::Utf16,
+            };
+            let g = self.groups.get_mut(&gid).unwrap();
+            if g.agent.role.is_none() {
+                g.agent.role = role;
+            }
+            g.prepare(src, tx);
+            receivers.push(rx);
+        }
+        Ok(receivers)
+    }
+
+    fn prepare_for_file(
+        &mut self,
+        path: &Path,
+        uri: String,
+        disk_text: Arc<String>,
+        requested: Option<&str>,
+        include_auxiliaries: bool,
+    ) -> Result<Vec<oneshot::Receiver<Result<Source>>>> {
+        let mut open_groups = vec![];
+        for g in self.groups.values() {
+            if let Some(doc) = g.document(&uri) {
+                let text = doc["text"].as_str().ok_or("missing editor text")?;
+                ensure!(
+                    text.len() as u64 <= MAX_SOURCE_BYTES,
+                    "editor buffer exceeds 4 MiB"
+                );
+                let language_id = doc["languageId"].as_str().map(str::to_owned);
+                let spec = self.registry.spec_by_executable(Path::new(&g.command[0]));
+                let name = g
+                    .agent
+                    .name
+                    .clone()
+                    .or_else(|| spec.map(|s| s.name.clone()))
+                    .or_else(|| g.server_name().map(str::to_owned))
+                    .unwrap_or_else(|| "lsp".to_owned());
+                let role = g
+                    .agent
+                    .role
+                    .or_else(|| spec.map(|s| s.role))
+                    .unwrap_or(Role::Primary);
+                open_groups.push(OpenGroup {
+                    gid: g.gid,
+                    name,
+                    text: text.to_owned(),
+                    language_id,
+                    role,
+                });
+            }
+        }
+
+        // Reject conflicting live editor buffers; establish ONE canonical snapshot for all servers.
+        let mut expected_buf: Option<&str> = None;
+        for open in &open_groups {
+            if let Some(prev) = expected_buf {
+                ensure!(prev == open.text, "conflicting editor sessions for {uri}");
+            } else {
+                expected_buf = Some(open.text.as_str());
+            }
+        }
+        let authoritative_text = expected_buf
+            .map(|t| Arc::new(t.to_owned()))
+            .unwrap_or(disk_text);
+
+        let targets = self.plan_targets(path, &open_groups, requested, include_auxiliaries)?;
+        let mut receivers = Vec::with_capacity(targets.len());
+        for (idx, target) in targets.into_iter().enumerate() {
+            let resolved = match target {
+                Target::Live {
+                    gid,
+                    server_name,
+                    language_id,
+                } => {
+                    if self.groups[&gid].transitioning() {
+                        if idx == 0 {
+                            return Err("editor is moving between sessions, retry".into());
+                        }
+                        continue;
+                    }
+                    Ok((gid, server_name, language_id, None))
+                }
+                Target::Configured(server) => {
+                    let role = server.role;
+                    self.select_group(&server, &uri)
+                        .map(|gid| (gid, server.name, server.language_id, Some(role)))
+                }
+            };
+            let (gid, server_name, language_id, role) = match resolved {
+                Ok(v) => v,
+                Err(e) if idx == 0 => return Err(e),
+                Err(_) => continue,
+            };
+            let src = Source {
+                server_name,
+                language_id,
+                uri: uri.clone(),
+                text: Arc::clone(&authoritative_text),
+                group: 0,
+                revision: 0,
+                encoding: PositionEncoding::Utf16,
+            };
+            let (tx, rx) = oneshot::channel();
+            let g = self.groups.get_mut(&gid).unwrap();
+            if let Some(role) = role {
+                g.agent.role = Some(role);
+            }
+            g.prepare(src, tx);
+            receivers.push(rx);
+        }
+        Ok(receivers)
+    }
+
+    fn plan_targets(
+        &self,
+        path: &Path,
+        open_groups: &[OpenGroup],
+        requested: Option<&str>,
+        include_auxiliaries: bool,
+    ) -> Result<Vec<Target>> {
+        match self.registry.servers_for_file(path, requested) {
+            Ok(file_servers) => {
+                let mut targets = vec![];
+                let mut selected_gids: HashSet<Id> = HashSet::new();
+                let mut selected_configs: Vec<ResolvedServer> = vec![];
+                let same_config = |a: &ResolvedServer, b: &ResolvedServer| {
+                    a.command == b.command
+                        && a.workspace_root == b.workspace_root
+                        && a.initialization_options == b.initialization_options
+                };
+
+                let primary_has_open = open_groups.iter().any(|o| {
+                    self.groups
+                        .get(&o.gid)
+                        .is_some_and(|g| Self::group_matches_server(g, &file_servers.primary))
+                });
+                // Only non-auxiliary live editor sessions can adopt as primary when registry primary isn't open.
+                let adoptable_open: Vec<&OpenGroup> = open_groups
+                    .iter()
+                    .filter(|o| o.role != Role::Auxiliary)
+                    .collect();
+
+                if requested.is_none() && !adoptable_open.is_empty() && !primary_has_open {
+                    if adoptable_open.len() > 1 && !include_auxiliaries {
+                        let names: Vec<_> =
+                            adoptable_open.iter().map(|o| o.name.as_str()).collect();
+                        return Err(format!(
+                            "ambiguous live language server sessions ({}); pass \"server\": \"<name>\"",
+                            names.join(", ")
+                        )
+                        .into());
+                    }
+                    for open in adoptable_open {
+                        selected_gids.insert(open.gid);
+                        targets.push(Target::Live {
+                            gid: open.gid,
+                            server_name: open.name.clone(),
+                            language_id: open
+                                .language_id
+                                .clone()
+                                .unwrap_or_else(|| file_servers.primary.language_id.clone()),
+                        });
+                        if !include_auxiliaries {
+                            break;
+                        }
+                    }
+                } else {
+                    selected_configs.push(file_servers.primary.clone());
+                    targets.push(Target::Configured(file_servers.primary));
+                }
+
+                if include_auxiliaries {
+                    for aux in file_servers.auxiliaries {
+                        let already_live = selected_gids.iter().any(|gid| {
+                            self.groups
+                                .get(gid)
+                                .is_some_and(|g| Self::group_matches_server(g, &aux))
+                        });
+                        if !already_live && !selected_configs.iter().any(|c| same_config(c, &aux)) {
+                            selected_configs.push(aux.clone());
+                            targets.push(Target::Configured(aux));
+                        }
+                    }
+                    for open in open_groups {
+                        let matches_configured = self.groups.get(&open.gid).is_some_and(|g| {
+                            selected_configs
+                                .iter()
+                                .any(|cfg| Self::group_matches_server(g, cfg))
+                        });
+                        if !selected_gids.contains(&open.gid) && !matches_configured {
+                            selected_gids.insert(open.gid);
+                            targets.push(Target::Live {
+                                gid: open.gid,
+                                server_name: open.name.clone(),
+                                language_id: open
+                                    .language_id
+                                    .clone()
+                                    .unwrap_or_else(|| self.registry.fallback_language_id(path)),
+                            });
+                        }
+                    }
+                }
+                Ok(targets)
+            }
+            Err(reg_err) => {
+                if let Some(req) = requested {
+                    let dir = path.parent().unwrap_or(&self.root);
+                    let mut matches: Vec<&Group> = self
+                        .groups
+                        .values()
+                        .filter(|g| !g.private && g.server_name() == Some(req) && g.covers(dir))
+                        .collect();
+                    if matches.len() == 1 {
+                        let g = matches.remove(0);
+                        return Ok(vec![Target::Live {
+                            gid: g.gid,
+                            server_name: req.to_owned(),
+                            language_id: self.registry.fallback_language_id(path),
+                        }]);
+                    }
+                    return Err(reg_err);
+                }
+
+                if !open_groups.is_empty() {
+                    if open_groups.len() > 1 && !include_auxiliaries {
+                        let names: Vec<_> = open_groups.iter().map(|o| o.name.as_str()).collect();
+                        return Err(format!(
+                            "ambiguous live language server sessions ({}); pass \"server\": \"<name>\"",
+                            names.join(", ")
+                        )
+                        .into());
+                    }
+                    return Ok(open_groups
+                        .iter()
+                        .map(|open| Target::Live {
+                            gid: open.gid,
+                            server_name: open.name.clone(),
+                            language_id: open
+                                .language_id
+                                .clone()
+                                .unwrap_or_else(|| self.registry.fallback_language_id(path)),
+                        })
+                        .collect());
+                }
+
+                // Zero-config adoption for closed sibling files matching a live editor's seen languages.
+                if let Some(ext) = path
+                    .extension()
+                    .or_else(|| path.file_name())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                {
+                    let dir = path.parent().unwrap_or(&self.root);
+                    let matches: Vec<(&Group, String)> = self
+                        .groups
+                        .values()
+                        .filter(|g| !g.headless() && !g.private && g.covers(dir))
+                        .filter_map(|g| g.seen_languages.get(&ext).map(|lang| (g, lang.clone())))
+                        .collect();
+                    if !matches.is_empty() {
+                        if matches.len() > 1 && !include_auxiliaries {
+                            let names: Vec<_> = matches
+                                .iter()
+                                .filter_map(|(g, _)| g.server_name())
+                                .collect();
+                            return Err(format!(
+                                "ambiguous language server sessions ({}); pass \"server\": \"<name>\"",
+                                names.join(", ")
+                            )
+                            .into());
+                        }
+                        return Ok(matches
+                            .into_iter()
+                            .map(|(g, lang)| Target::Live {
+                                gid: g.gid,
+                                server_name: g.server_name().unwrap_or("lsp").to_owned(),
+                                language_id: lang,
+                            })
+                            .collect());
+                    }
+                }
+
+                Err(reg_err)
+            }
+        }
+    }
+
+    fn select_group(&mut self, server: &ResolvedServer, uri: &str) -> Result<Id> {
         ensure!(
             !self
                 .groups
                 .values()
-                .any(|g| g.command[0] == command[0] && g.transitioning()),
+                .any(|g| Self::group_matches_server(g, server) && g.transitioning()),
             "editor is moving between sessions, retry"
         );
         let mut candidates = vec![];
         let mut opened = None;
         for g in self.groups.values() {
-            if g.document(uri).is_some() {
+            if !uri.is_empty() && g.document(uri).is_some() && Self::group_matches_server(g, server)
+            {
                 ensure!(
                     opened.replace(g.gid).is_none(),
                     "conflicting editor sessions for {uri}"
                 );
-                ensure!(
-                    g.command[0] == command[0],
-                    "open buffer uses a different language server"
-                );
             }
-            if g.command[0] == command[0] && g.covers(&self.root) {
+            if Self::group_matches_server(g, server) && g.covers(&server.workspace_root) {
                 candidates.push(g);
             }
         }
         let gid = if let Some(gid) = opened {
             gid
         } else if candidates.is_empty() {
-            self.start(command.to_vec(), lsp::initialize(&self.root)?, false)?
+            self.start(
+                server.command.clone(),
+                lsp::initialize(
+                    &server.workspace_root,
+                    server.initialization_options.as_ref(),
+                )?,
+                false,
+                server.workspace_root.clone(),
+            )?
         } else {
-            // Prefer a live editor and exact arguments. Do not silently
-            // pick a workspace if two equally good configurations exist.
-            let rank = |g: &&Group| (!g.headless(), g.command == command);
+            let rank = |g: &&Group| {
+                (
+                    !g.headless(),
+                    g.command == server.command,
+                    g.workspace_root == server.workspace_root,
+                )
+            };
             let best = candidates.iter().copied().max_by_key(rank).unwrap();
+            let tied: Vec<_> = candidates
+                .iter()
+                .filter(|g| rank(g) == rank(&best))
+                .filter_map(|g| g.server_name())
+                .collect();
             ensure!(
-                candidates.iter().filter(|g| rank(g) == rank(&best)).count() == 1,
-                "ambiguous language server sessions"
+                tied.len() == 1,
+                "ambiguous language server sessions ({}); pass \"server\": \"<name>\"",
+                tied.join(", ")
             );
             best.gid
         };
-        Ok(self.groups.get_mut(&gid).unwrap())
+        Ok(gid)
     }
 
     fn bound(&mut self, src: &Source) -> Result<&mut Group> {
@@ -170,30 +695,66 @@ impl Router {
         Ok(group)
     }
 
-    fn restart(&mut self, command: Vec<OsString>, server: &'static str) -> Result<Value> {
+    fn restart(&mut self, path: Option<&Path>, requested: Option<&str>) -> Result<Value> {
+        self.registry.clear_cache();
+        let server = match (path, requested) {
+            (Some(p), req) => self.registry.servers_for_file(p, req)?.primary,
+            (None, Some(req)) => {
+                let canon = self.registry.canonical_name(req).unwrap_or(req);
+                let mut active_roots: Vec<PathBuf> = self
+                    .groups
+                    .values()
+                    .filter(|g| !g.private && g.server_name() == Some(canon))
+                    .map(|g| g.workspace_root.clone())
+                    .collect();
+                active_roots.sort();
+                active_roots.dedup();
+                ensure!(
+                    active_roots.len() <= 1,
+                    "multiple workspace instances of {canon:?} are running; pass 'path' to select one"
+                );
+                self.registry
+                    .resolve_by_name(req, active_roots.first().map(PathBuf::as_path))?
+            }
+            (None, None) => return Err("restart_language_server requires path or server".into()),
+        };
         ensure!(
             !self
                 .groups
                 .values()
-                .any(|g| g.command[0] == command[0] && !g.headless()),
+                .any(|g| !g.headless() && Self::group_matches_server(g, &server)),
             "cannot restart a language server used by an editor"
         );
-        let gid = self.start(command.clone(), lsp::initialize(&self.root)?, false)?;
-        self.groups.retain(|&id, g| {
-            id == gid || (g.command != command && g.agent.language != Some(server))
-        });
+        let gid = self.start(
+            server.command.clone(),
+            lsp::initialize(
+                &server.workspace_root,
+                server.initialization_options.as_ref(),
+            )?,
+            false,
+            server.workspace_root.clone(),
+        )?;
+        let name = server.name.clone();
+        let role = server.role;
+        // Preserve ALL attached editor sessions (`!g.headless()`) even if names collide.
+        self.groups
+            .retain(|&id, g| id == gid || !g.headless() || !Self::group_matches_server(g, &server));
         let group = self.groups.get_mut(&gid).unwrap();
-        group.agent.language = Some(server);
-        Ok(json!({"server":server,"pid":group.pid}))
+        group.agent.name = Some(name.clone());
+        group.agent.role = Some(role);
+        group.agent.keep_warm = true;
+        Ok(json!({"server": name, "pid": group.pid}))
     }
 
     fn apply(&mut self, mut plan: crate::edits::Plan, reply: Response<Value>) {
         match self.prepare_apply(&mut plan) {
             Ok((Some(id), payload)) => {
+                let files = plan.changes.iter().map(|c| c.uri.clone()).collect();
+                let guard = plan.guard.take();
                 self.groups
                     .get_mut(&plan.source.group)
                     .unwrap()
-                    .apply_edit(id, payload, reply);
+                    .apply_edit(id, payload, files, guard, reply);
             }
             Ok((None, result)) => {
                 let _ = reply.send(Ok(result));

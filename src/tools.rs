@@ -1,19 +1,25 @@
-use crate::{Error, Result, edits, mux::Pool, symbols};
+use crate::{
+    Result, edits,
+    lsp::{PositionEncoding, is_truly_relative, project_file, simplified},
+    mux::Pool,
+    symbols,
+};
 use serde_json::{Value, json};
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::OwnedMutexGuard;
 
 const TOOLS: &[(&str, &str, &str)] = &[
     (
         "status",
         "",
-        "Show broker PID, language servers, attached editors and position encodings.",
+        "Show broker PID, language servers, attached editors, position encodings, and available servers.",
     ),
     (
         "restart_language_server",
         "",
-        "Restart the language server selected by path when no editor is attached.",
+        "Restart a headless language server selected by path or server name. Refused while an editor is attached.",
     ),
     (
         "symbols",
@@ -28,7 +34,7 @@ const TOOLS: &[(&str, &str, &str)] = &[
     (
         "find_symbol",
         "workspace/symbol",
-        "Search the workspace or current file. Optionally filter by kind and include members and source.",
+        "Search workspace symbols or symbols within path. Filter by kind and optionally include children and source.",
     ),
     (
         "definition",
@@ -73,7 +79,7 @@ const TOOLS: &[(&str, &str, &str)] = &[
     (
         "code_actions",
         "textDocument/codeAction",
-        "List available actions at a range or position. Does not execute commands.",
+        "List available actions at a range or position across applicable servers. Does not execute commands.",
     ),
     (
         "type_hierarchy",
@@ -93,12 +99,12 @@ const TOOLS: &[(&str, &str, &str)] = &[
     (
         "diagnostics",
         "textDocument/diagnostic",
-        "Get diagnostics for a file or named symbol.",
+        "Get diagnostics for a file or named symbol across applicable primary and auxiliary servers.",
     ),
     (
         "rename_preview",
         "textDocument/rename",
-        "Preview a workspace rename without writing.",
+        "Preview a validated workspace rename without writing.",
     ),
     (
         "rename_symbol",
@@ -130,6 +136,7 @@ const TOOLS: &[(&str, &str, &str)] = &[
 pub fn known(name: &str) -> bool {
     TOOLS.iter().any(|t| t.0 == name)
 }
+
 pub fn mutating(name: &str) -> bool {
     matches!(
         name,
@@ -142,6 +149,15 @@ pub fn mutating(name: &str) -> bool {
     )
 }
 
+fn supports_dry_run(name: &str) -> bool {
+    mutating(name) && name != "restart_language_server"
+}
+
+pub fn is_dry_run(call: &Value) -> bool {
+    let name = call["name"].as_str().unwrap_or_default();
+    supports_dry_run(name) && call["arguments"]["dry_run"] == true
+}
+
 pub fn list() -> Vec<Value> {
     TOOLS
         .iter()
@@ -150,25 +166,51 @@ pub fn list() -> Vec<Value> {
 }
 
 fn schema(name: &str, description: &str) -> Value {
-    let string = json!({"type":"string","minLength":1});
-    let mut props = json!({});
+    let string = json!({"type": "string", "minLength": 1});
+    let mut props = json!({
+        "root": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional project root directory when working across multiple repositories."
+        }
+    });
     let mut required = vec![];
-    let mut schema = json!({"type":"object","additionalProperties":false});
+    let mut schema = json!({"type": "object", "additionalProperties": false});
+
     if name != "status" {
-        props["path"] = json!({"type":"string","minLength":1,"description":"Project-relative file. Selects language server for workspace queries."});
+        props["server"] = json!({
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional language server name (call status to see available servers)."
+        });
+    }
+    let path_prop = json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "File path (absolute recommended, or relative to project root)."
+    });
+    props["path"] = path_prop;
+    if !matches!(name, "status" | "find_symbol" | "restart_language_server") {
         required.push("path");
     }
-    let selector = json!({"type":"string","minLength":1,"description":"Unique name or parent/child path. Prefix / for an absolute symbol path."});
+
+    let selector = json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "Unique name or parent/child path (prefix / for full path). Provide either 'name' OR both 'line' and 'character'."
+    });
+
     match name {
         "status" | "symbols" | "restart_language_server" => (),
         "find_symbol" => {
-            props["query"] = string.clone();
+            props["query"] = json!({"type": "string", "minLength": 1, "description": "Substring or symbol path query."});
             required.push("query");
-            props["scope"] =
-                json!({"type":"string","enum":["file","workspace"],"default":"workspace"});
-            props["kinds"] = json!({"type":"array","items":{"type":"integer","minimum":1,"maximum":26},"description":"LSP SymbolKind numbers"});
-            props["depth"] = json!({"type":"integer","minimum":0,"maximum":32,"description":"Levels of children to include"});
-            props["include_body"] = json!({"type":"boolean"});
+            props["scope"] = json!({"type": "string", "enum": ["file", "workspace"], "default": "workspace", "description": "Search workspace index or only the given file."});
+            props["kinds"] = json!({"type": "array", "items": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 26}, {"type": "string"}]}, "description": "LSP SymbolKind numbers (1-26) or names (e.g. function, struct, class)."});
+            props["depth"] = json!({"type": "integer", "minimum": 0, "maximum": 32, "description": "Levels of nested children to include."});
+            props["include_body"] =
+                json!({"type": "boolean", "description": "Include symbol source text."});
+            props["limit"] = json!({"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum results to return (default 100)."});
         }
         "read_symbol"
         | "safe_delete_symbol"
@@ -185,277 +227,108 @@ fn schema(name: &str, description: &str) -> Value {
                 "replace_symbol_body" | "insert_before_symbol" | "insert_after_symbol"
             ) {
                 required.push("content");
-                props["content"] = string.clone();
+                props["content"] = json!({"type": "string", "minLength": 1, "description": "Literal replacement or inserted text."});
             }
         }
         _ => {
             props["name"] = selector;
-            props["line"] = json!({"type":"integer","minimum":0,"description":"Zero-based line"});
-            props["character"] =
-                json!({"type":"integer","minimum":0,"description":"Zero-based UTF-16 column"});
-            schema["oneOf"] = json!([{"required":["name"]},{"required":["line","character"]}]);
+            props["line"] = json!({"type": "integer", "minimum": 0, "description": "Zero-based line. Provide with 'character' instead of 'name'."});
+            props["character"] = json!({"type": "integer", "minimum": 0, "description": "Zero-based UTF-16 column. Provide with 'line' instead of 'name'."});
             if matches!(name, "rename_preview" | "rename_symbol") {
-                props["new_name"] = string.clone();
+                props["new_name"] = json!({"type": "string", "minLength": 1, "description": "New identifier name."});
                 required.push("new_name");
             }
             if name == "type_hierarchy" {
-                props["direction"] = json!({"type":"string","enum":["both","supertypes","subtypes"],"default":"both"});
+                props["direction"] = json!({"type": "string", "enum": ["both", "supertypes", "subtypes"], "default": "both", "description": "Hierarchy traversal direction."});
             }
             if name == "code_actions" {
-                props["end_line"] = props["line"].clone();
-                props["end_character"] = props["character"].clone();
-                props["diagnostics"] = json!({"type":"array","items":{"type":"object"}});
-                props["only"] = json!({"type":"array","items":{"type":"string"}});
+                props["end_line"] = json!({"type": "integer", "minimum": 0, "description": "Optional range end line (zero-based)."});
+                props["end_character"] = json!({"type": "integer", "minimum": 0, "description": "Optional range end UTF-16 column (zero-based)."});
+                props["diagnostics"] = json!({"type": "array", "items": {"type": "object"}, "description": "Optional diagnostics at this range from the diagnostics tool."});
+                props["only"] = json!({"type": "array", "items": string, "description": "Optional CodeActionKind filters (e.g. quickfix, refactor)."});
             }
         }
     }
-    if mutating(name) && name != "restart_language_server" {
-        props["dry_run"] = json!({"type":"boolean","description":"Return the proposed WorkspaceEdit without writing."});
+
+    if supports_dry_run(name) {
+        props["dry_run"] = json!({"type": "boolean", "description": "Return the validated WorkspaceEdit without modifying files."});
     }
+
+    let read_only = !mutating(name);
+    let destructive = matches!(
+        name,
+        "rename_symbol" | "replace_symbol_body" | "safe_delete_symbol"
+    );
+
     schema["properties"] = props;
     schema["required"] = json!(required);
-    json!({"name":name,"description":description,"inputSchema":schema,"annotations":{"readOnlyHint":!mutating(name)}})
-}
-
-#[derive(Clone, Copy)]
-// The server key is distinct from the LSP language ID. JS and TS, for
-// example, belong to the same project index.
-pub struct Language {
-    pub id: &'static str,
-    pub server: &'static str,
-    pub args: &'static [&'static str],
-}
-
-fn language(path: &Path) -> Result<Language> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default();
-    let (id, server) = match ext {
-        "rs" => ("rust", "rust-analyzer"),
-        "go" => ("go", "gopls"),
-        "py" | "pyi" => ("python", "pyright-langserver"),
-        "ts" | "cts" | "mts" => ("typescript", "typescript-language-server"),
-        "tsx" => ("typescriptreact", "typescript-language-server"),
-        "js" | "cjs" | "mjs" => ("javascript", "typescript-language-server"),
-        "jsx" => ("javascriptreact", "typescript-language-server"),
-        "c" => ("c", "clangd"),
-        "cc" | "cpp" | "cxx" | "hpp" | "h" | "hh" | "hxx" => ("cpp", "clangd"),
-        "zig" => ("zig", "zls"),
-        "lua" => ("lua", "lua-language-server"),
-        _ => return Err(format!("no language server configured for .{ext}").into()),
-    };
-    let args: &[&str] = match server {
-        "pyright-langserver" | "typescript-language-server" => &["--stdio"],
-        _ => &[],
-    };
-    Ok(Language { id, server, args })
-}
-
-pub fn simplified(path: &Path) -> &Path {
-    #[cfg(windows)]
-    if let Some(s) = path.to_str()
-        && let Some(rest) = s.strip_prefix(r"\\?\")
-        && rest.as_bytes().get(1) == Some(&b':')
-    {
-        return Path::new(rest);
-    }
-    path
-}
-
-fn push_percent_encoded(out: &mut String, bytes: &[u8]) {
-    for &b in bytes {
-        if b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'/' | b'-'
-                    | b'_'
-                    | b'.'
-                    | b'~'
-                    | b':'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b'@'
-            )
-        {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": schema,
+        "annotations": {
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "idempotentHint": read_only
         }
-    }
-}
-
-pub fn file_uri(path: &Path) -> Result<String> {
-    let path = simplified(path);
-    ensure!(path.is_absolute(), "invalid file path: {}", path.display());
-    let mut uri = String::from("file://");
-    #[cfg(windows)]
-    {
-        let s = path
-            .to_str()
-            .ok_or_else(|| format!("invalid file path: {}", path.display()))?;
-        let bytes = s.as_bytes();
-        ensure!(
-            bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':'),
-            "invalid file path: {}",
-            path.display()
-        );
-        uri.push('/');
-        uri.push((bytes[0] as char).to_ascii_lowercase());
-        uri.push(':');
-        push_percent_encoded(&mut uri, s[2..].replace('\\', "/").as_bytes());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        push_percent_encoded(&mut uri, path.as_os_str().as_bytes());
-    }
-    Ok(uri)
-}
-
-pub fn file_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri
-        .get(..7)
-        .filter(|s| s.eq_ignore_ascii_case("file://"))
-        .map(|_| &uri[7..])?
-        .split(['?', '#'])
-        .next()?;
-    let (host, raw) = rest.split_once('/')?;
-    if (!host.is_empty() && !host.eq_ignore_ascii_case("localhost")) || raw.starts_with('/') {
-        return None;
-    }
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len() + 1);
-    #[cfg(unix)]
-    decoded.push(b'/');
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = if bytes[i] == b'%' {
-            let hi = (*bytes.get(i + 1)? as char).to_digit(16)? as u8;
-            let lo = (*bytes.get(i + 2)? as char).to_digit(16)? as u8;
-            i += 3;
-            (hi << 4) | lo
-        } else {
-            i += 1;
-            bytes[i - 1]
-        };
-        if b == 0 {
-            return None;
-        }
-        decoded.push(b);
-    }
-    #[cfg(windows)]
-    {
-        let s = String::from_utf8(decoded).ok()?;
-        let b = s.as_bytes();
-        if !b.first().is_some_and(u8::is_ascii_alphabetic)
-            || b.get(1) != Some(&b':')
-            || b.get(2) != Some(&b'/')
-        {
-            return None;
-        }
-        Some(PathBuf::from(s.replace('/', "\\")))
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
-    }
-}
-
-// A worktree may be opened through a symlink, junction or a different
-// spelling of the drive. Preserve the editor URI on the wire, but key the
-// existing local document by the same canonical path as the MCP snapshot.
-pub fn uri_key(uri: &str) -> String {
-    if let Some(path) = file_path(uri)
-        && let Ok(path) = path.canonicalize()
-        && let Ok(key) = file_uri(&path)
-    {
-        return key;
-    }
-    normalize_drive(uri)
-}
-
-// rust-analyzer lowercases drive letters. Editors also use percent-encoded colons.
-fn normalize_drive(uri: &str) -> String {
-    #[cfg(windows)]
-    if let Some(rest) = uri.strip_prefix("file:///")
-        && let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic)
-        && let Some(path) = rest[1..]
-            .strip_prefix(':')
-            .or_else(|| rest[1..].strip_prefix("%3A"))
-            .or_else(|| rest[1..].strip_prefix("%3a"))
-    {
-        return format!("file:///{}:{path}", drive.to_ascii_lowercase());
-    }
-    uri.to_owned()
+    })
 }
 
 #[derive(Clone)]
 pub struct Source {
-    pub language: Language,
+    pub server_name: String,
+    pub language_id: String,
     pub uri: String,
     pub text: Arc<String>,
     pub group: u64,
     pub revision: u64,
-    pub encoding: String,
+    pub encoding: PositionEncoding,
 }
 
 pub struct Query {
     pub method: &'static str,
     pub params: Value,
     pub source: Source,
-}
-
-pub fn project_file(root: &Path, path: &Path) -> Result<PathBuf> {
-    let path = path
-        .canonicalize()
-        .map_err(|e| Error::from(e).context("resolving file"))?;
-    ensure!(
-        path.starts_with(root) && path.is_file(),
-        "expected a file inside the project"
-    );
-    ensure!(
-        path.metadata()?.len() <= 4 * 1024 * 1024,
-        "source file exceeds 4 MiB"
-    );
-    Ok(path)
-}
-
-pub fn uri_path(root: &Path, uri: &str) -> Result<PathBuf> {
-    let path = file_path(uri).ok_or("expected local file URI")?;
-    project_file(root, &path)
+    pub timeout: Option<Duration>,
 }
 
 impl Source {
+    #[cfg(test)]
     pub fn load(path: &Path) -> Result<Self> {
         Ok(Self {
-            language: language(path)?,
-            uri: file_uri(path)?,
+            server_name: "test".into(),
+            language_id: crate::registry::Registry::load(path.parent().unwrap_or(path))
+                .map(|r| r.fallback_language_id(path))
+                .unwrap_or_else(|_| "plaintext".into()),
+            uri: crate::lsp::file_uri(path)?,
             text: Arc::new(std::fs::read_to_string(path)?),
             group: 0,
             revision: 0,
-            encoding: "utf-16".into(),
+            encoding: PositionEncoding::Utf16,
         })
     }
+
     pub async fn request(&self, pool: &Pool, method: &'static str, params: Value) -> Result<Value> {
+        self.request_with_timeout(pool, method, params, None).await
+    }
+
+    pub async fn request_with_timeout(
+        &self,
+        pool: &Pool,
+        method: &'static str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
         pool.request(Query {
             method,
             params,
             source: self.clone(),
+            timeout,
         })
         .await
         .map(|(data, _)| data)
     }
+
     pub async fn outline(&self, pool: &Pool) -> Result<Value> {
         self.request(
             pool,
@@ -472,6 +345,7 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("expected nonempty {key}"))?)
 }
+
 fn position(args: &Value, prefix: &str) -> Result<Value> {
     let number = |key: &str| -> Result<u64> {
         Ok(args[format!("{prefix}{key}")]
@@ -479,51 +353,104 @@ fn position(args: &Value, prefix: &str) -> Result<Value> {
             .filter(|&n| n <= i32::MAX as u64)
             .ok_or_else(|| format!("expected nonnegative integer {prefix}{key}"))?)
     };
-    Ok(json!({"line":number("line")?,"character":number("character")?}))
+    Ok(json!({"line": number("line")?, "character": number("character")?}))
 }
 
 fn coordinates(src: &Source, args: &Value, prefix: &str) -> Result<Value> {
-    let mut pos = position(args, prefix)?;
-    if src.encoding != "utf-16" {
-        let at = encoded_offset(&src.text, &pos, "utf-16").ok_or("invalid UTF-16 position")?;
-        let line = src.text[..at].rsplit('\n').next().unwrap();
-        pos["character"] = match src.encoding.as_str() {
-            "utf-8" => json!(line.len()),
-            "utf-32" => json!(line.chars().count()),
-            _ => return Err("unknown position encoding".into()),
-        };
+    let pos = position(args, prefix)?;
+    if src.encoding == PositionEncoding::Utf16 {
+        return Ok(pos);
     }
-    Ok(pos)
+    PositionEncoding::Utf16
+        .convert_position(&src.text, &pos, src.encoding)
+        .ok_or_else(|| "invalid UTF-16 position".into())
+}
+
+fn resolve_tool_path(root: &Path, raw: &str) -> Result<std::path::PathBuf> {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        project_file(root, p)
+    } else if is_truly_relative(p) {
+        project_file(root, &simplified(root).join(p))
+    } else {
+        Err(format!("invalid path {raw:?}; use a relative path or an absolute path").into())
+    }
 }
 
 pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
     let name = string(&call, "name")?;
     let method = TOOLS.iter().find(|t| t.0 == name).ok_or("unknown tool")?.1;
-    if name == "status" {
-        return pool.status().await;
-    }
     let args = &call["arguments"];
-    let _guard = if mutating(name) {
-        ensure!(
-            args.get("dry_run").is_none_or(Value::is_boolean),
-            "expected boolean dry_run"
-        );
-        Some(pool.edits.lock().await)
+    if name == "status" {
+        let include_available = args
+            .get("include_available")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        return pool.status(include_available).await;
+    }
+
+    let guard: Option<OwnedMutexGuard<()>> = if mutating(name) {
+        if supports_dry_run(name) {
+            ensure!(
+                args.get("dry_run").is_none_or(Value::is_boolean),
+                "expected boolean dry_run"
+            );
+            if args["dry_run"] != true {
+                Some(pool.edits.clone().lock_owned().await)
+            } else {
+                None
+            }
+        } else {
+            ensure!(
+                args.get("dry_run").is_none(),
+                "{name} does not support dry_run"
+            );
+            Some(pool.edits.clone().lock_owned().await)
+        }
     } else {
         None
     };
-    let relative = Path::new(string(args, "path")?);
-    ensure!(relative.is_relative(), "expected a project-relative path");
-    let path = project_file(&pool.root, &simplified(&pool.root).join(relative))?;
+
+    let server = if args.get("server").is_some() {
+        Some(string(args, "server")?)
+    } else {
+        None
+    };
+
     if name == "restart_language_server" {
-        return pool.restart(&language(&path)?).await;
+        let path = if args.get("path").is_some() {
+            Some(resolve_tool_path(&pool.root, string(args, "path")?)?)
+        } else {
+            None
+        };
+        return pool.restart(path.as_deref(), server).await;
     }
-    let src = pool.source(&path).await?;
-    match name {
-        "symbols" => return src.outline(pool).await,
-        "find_symbol" => return symbols::search(pool, &src, string(args, "query")?, args).await,
-        _ => (),
+
+    if name == "find_symbol" {
+        let query = string(args, "query")?;
+        let src = if args.get("path").is_some() {
+            let path = resolve_tool_path(&pool.root, string(args, "path")?)?;
+            Some(pool.source(&path, server).await?)
+        } else {
+            None
+        };
+        return symbols::search(pool, src.as_ref(), server, query, args).await;
     }
+
+    let path = resolve_tool_path(&pool.root, string(args, "path")?)?;
+
+    if name == "diagnostics" {
+        return run_diagnostics(pool, &path, server, args).await;
+    }
+    if name == "code_actions" {
+        return run_code_actions(pool, &path, server, args).await;
+    }
+
+    let src = pool.source(&path, server).await?;
+    if name == "symbols" {
+        return src.outline(pool).await;
+    }
+
     let symbol = if args.get("name").is_some() {
         ensure!(
             args.get("line").is_none() && args.get("character").is_none(),
@@ -536,20 +463,8 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
     } else {
         None
     };
+
     let mut params = json!({"textDocument":{"uri":src.uri}});
-    if name == "diagnostics" {
-        let data = src.request(pool, method, params).await?;
-        let mut items = data
-            .get("items")
-            .unwrap_or(&data)
-            .as_array()
-            .ok_or("expected diagnostic items")?
-            .clone();
-        if let Some(s) = symbol {
-            items.retain(|d| symbols::intersects(&s["range"], &d["range"]));
-        }
-        return Ok(Value::Array(items));
-    }
     if matches!(
         name,
         "read_symbol"
@@ -560,52 +475,276 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
     ) {
         let s = symbol.ok_or("expected name")?;
         if name == "read_symbol" {
-            return symbols::with_source(&src.text, &src.encoding, s);
+            return symbols::with_source(&src.text, src.encoding, s);
         }
-        return edits::structural(pool, &src, name, &s, args).await;
+        return edits::structural(pool, &src, name, &s, args, guard).await;
     }
+
     let pos = if let Some(s) = &symbol {
         symbols::selection(s)?
     } else {
         coordinates(&src, args, "")?
     };
-    if name == "code_actions" {
-        let end = if args.get("end_line").is_some() || args.get("end_character").is_some() {
-            coordinates(&src, args, "end_")?
-        } else {
-            pos.clone()
-        };
-        params["range"] = json!({"start":pos,"end":end});
-        params["context"] =
-            json!({"diagnostics":args.get("diagnostics").cloned().unwrap_or(json!([]))});
-        if let Some(only) = args.get("only") {
-            params["context"]["only"] = only.clone();
-        }
-    } else {
-        params["position"] = pos;
-    }
+    params["position"] = pos;
+
     if matches!(name, "references" | "referencing_symbols") {
-        params["context"] = json!({"includeDeclaration":name=="references"});
+        params["context"] = json!({"includeDeclaration": name == "references"});
     }
     if matches!(name, "rename_preview" | "rename_symbol") {
         params["newName"] = json!(string(args, "new_name")?);
     }
+
     let started = std::time::SystemTime::now();
     let (data, version) = pool
         .request(Query {
             source: src.clone(),
             method,
             params,
+            timeout: None,
         })
         .await?;
+
     match name {
-        "rename_symbol" => edits::apply(pool, &src, data, args, started, version).await,
-        "referencing_symbols" => symbols::enclosing(pool, data).await,
+        "rename_symbol" => edits::apply(pool, &src, data, args, started, version, guard).await,
+        "rename_preview" => {
+            edits::apply_with_preview(pool, &src, data, true, started, version, None).await
+        }
+        "referencing_symbols" => symbols::enclosing(pool, src.group, data).await,
         "incoming_calls" | "outgoing_calls" | "type_hierarchy" => {
             hierarchy(pool, &src, name, args, data).await
         }
         _ => Ok(data),
     }
+}
+
+async fn run_diagnostics(
+    pool: &Pool,
+    path: &Path,
+    server: Option<&str>,
+    args: &Value,
+) -> Result<Value> {
+    ensure!(
+        args.get("line").is_none() && args.get("character").is_none(),
+        "diagnostics accepts optional 'name', not line/character"
+    );
+    let sources = pool.sources(path, server).await?;
+    let primary = &sources[0];
+    let symbol = if args.get("name").is_some() {
+        Some(symbols::resolve(
+            &primary.outline(pool).await?,
+            string(args, "name")?,
+        )?)
+    } else {
+        None
+    };
+    let symbol_bytes = symbol.as_ref().and_then(|s| {
+        Some((
+            primary
+                .encoding
+                .offset(&primary.text, &s["range"]["start"])?,
+            primary.encoding.offset(&primary.text, &s["range"]["end"])?,
+        ))
+    });
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for (idx, src) in sources.iter().cloned().enumerate() {
+        let pool = pool.clone();
+        let aux_limit = (idx > 0).then_some(Duration::from_secs(5));
+        tasks.spawn(async move {
+            let params = json!({"textDocument":{"uri":src.uri}});
+            let res = src
+                .request_with_timeout(&pool, "textDocument/diagnostic", params, aux_limit)
+                .await;
+            (idx, src, res)
+        });
+    }
+
+    let mut responses = vec![];
+    while let Some(joined) = tasks.join_next().await {
+        responses.push(joined.map_err(|e| format!("diagnostic task failed: {e}"))?);
+    }
+    responses.sort_by_key(|(idx, _, _)| *idx);
+
+    let multi = sources.len() > 1;
+    let mut merged = vec![];
+    for (idx, src, res) in responses {
+        let data = match res {
+            Ok(data) => data,
+            Err(err) if idx == 0 => return Err(err),
+            Err(_) => continue,
+        };
+        let Some(items) = data.get("items").unwrap_or(&data).as_array() else {
+            if idx == 0 {
+                return Err("expected diagnostic items".into());
+            }
+            continue;
+        };
+        for item in items {
+            let keep = match (&symbol, symbol_bytes) {
+                (Some(_), Some((s_start, s_end))) => {
+                    if let (Some(d_start), Some(d_end)) = (
+                        src.encoding
+                            .offset_clamped(&src.text, &item["range"]["start"]),
+                        src.encoding
+                            .offset_clamped(&src.text, &item["range"]["end"]),
+                    ) {
+                        (s_start <= d_start && d_end <= s_end)
+                            || (s_start < d_end && d_start < s_end)
+                    } else {
+                        false
+                    }
+                }
+                (Some(s), None) => symbols::intersects(&s["range"], &item["range"]),
+                (None, _) => true,
+            };
+            if keep {
+                let mut item = item.clone();
+                if multi {
+                    if src.encoding != PositionEncoding::Utf16
+                        && let Some(norm) = src.encoding.convert_range_clamped(
+                            &src.text,
+                            &item["range"],
+                            PositionEncoding::Utf16,
+                        )
+                    {
+                        item["range"] = norm;
+                    }
+                    item["_server"] = json!(src.server_name);
+                }
+                merged.push(item);
+            }
+        }
+    }
+    if multi {
+        merged.sort_by_key(|d| {
+            (
+                d["range"]["start"]["line"].as_u64().unwrap_or(0),
+                d["range"]["start"]["character"].as_u64().unwrap_or(0),
+            )
+        });
+    }
+    Ok(Value::Array(merged))
+}
+
+async fn run_code_actions(
+    pool: &Pool,
+    path: &Path,
+    server: Option<&str>,
+    args: &Value,
+) -> Result<Value> {
+    let sources = pool.sources(path, server).await?;
+    let primary = &sources[0];
+    let pos = if args.get("name").is_some() {
+        ensure!(
+            args.get("line").is_none()
+                && args.get("character").is_none()
+                && args.get("end_line").is_none()
+                && args.get("end_character").is_none(),
+            "use name or coordinates"
+        );
+        let s = symbols::resolve(&primary.outline(pool).await?, string(args, "name")?)?;
+        symbols::selection(&s)?
+    } else {
+        coordinates(primary, args, "")?
+    };
+    let end = if args.get("end_line").is_some() || args.get("end_character").is_some() {
+        coordinates(primary, args, "end_")?
+    } else {
+        pos.clone()
+    };
+
+    let start_byte = primary
+        .encoding
+        .offset(&primary.text, &pos)
+        .ok_or("invalid start position")?;
+    let end_byte = primary
+        .encoding
+        .offset(&primary.text, &end)
+        .ok_or("invalid end position")?;
+    ensure!(start_byte <= end_byte, "reversed range");
+
+    let diagnostics = args
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let only = args.get("only").cloned();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for (idx, src) in sources.iter().cloned().enumerate() {
+        let pool = pool.clone();
+        let p_pos = if idx == 0 {
+            pos.clone()
+        } else {
+            let Some(p) = src.encoding.position(&src.text, start_byte) else {
+                continue;
+            };
+            p
+        };
+        let p_end = if idx == 0 {
+            end.clone()
+        } else {
+            let Some(p) = src.encoding.position(&src.text, end_byte) else {
+                continue;
+            };
+            p
+        };
+        let mut server_diags = vec![];
+        for d in &diagnostics {
+            if d.get("_server")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s != src.server_name)
+            {
+                continue;
+            }
+            let mut clean = d.clone();
+            let had_server = clean
+                .as_object_mut()
+                .and_then(|obj| obj.remove("_server"))
+                .is_some();
+            if src.encoding != PositionEncoding::Utf16
+                && (had_server || sources.len() > 1)
+                && clean.get("range").is_some_and(|r| !r.is_null())
+            {
+                clean["range"] = PositionEncoding::Utf16
+                    .convert_range_clamped(&src.text, &clean["range"], src.encoding)
+                    .ok_or("invalid diagnostic range")?;
+            }
+            server_diags.push(clean);
+        }
+        let only = only.clone();
+        tasks.spawn(async move {
+            let mut params = json!({
+                "textDocument": {"uri": src.uri},
+                "range": {"start": p_pos, "end": p_end},
+                "context": {"diagnostics": server_diags}
+            });
+            if let Some(only) = only {
+                params["context"]["only"] = only;
+            }
+            let res = src.request(&pool, "textDocument/codeAction", params).await;
+            (idx, res)
+        });
+    }
+
+    let mut responses = vec![];
+    while let Some(joined) = tasks.join_next().await {
+        responses.push(joined.map_err(|e| format!("codeAction task failed: {e}"))?);
+    }
+    responses.sort_by_key(|(idx, _)| *idx);
+
+    let mut merged = vec![];
+    for (idx, res) in responses {
+        let data = match res {
+            Ok(data) => data,
+            Err(err) if idx == 0 => return Err(err),
+            Err(_) => continue,
+        };
+        if let Some(arr) = data.as_array() {
+            merged.extend(arr.iter().cloned());
+        }
+    }
+    Ok(Value::Array(merged))
 }
 
 async fn hierarchy(
@@ -630,41 +769,15 @@ async fn hierarchy(
     );
     let mut results = vec![];
     for item in data.as_array().into_iter().flatten() {
-        let mut row = json!({"item":item});
+        let mut row = json!({"item": item});
         for &(key, method) in steps {
             if direction == "both" || direction == key {
-                row[key] = src.request(pool, method, json!({"item":item})).await?;
+                row[key] = src.request(pool, method, json!({"item": item})).await?;
             }
         }
         results.push(row);
     }
     Ok(Value::Array(results))
-}
-
-pub fn encoded_offset(text: &str, pos: &Value, encoding: &str) -> Option<usize> {
-    let line = usize::try_from(pos["line"].as_u64()?).ok()?;
-    let mut units = usize::try_from(pos["character"].as_u64()?).ok()?;
-    let mut offset = if line == 0 {
-        0
-    } else {
-        text.match_indices('\n').nth(line - 1)?.0 + 1
-    };
-    for ch in text[offset..].chars() {
-        if units == 0 {
-            break;
-        }
-        if ch == '\r' || ch == '\n' {
-            return None;
-        }
-        units = units.checked_sub(match encoding {
-            "utf-8" => ch.len_utf8(),
-            "utf-16" => ch.len_utf16(),
-            "utf-32" => 1,
-            _ => return None,
-        })?;
-        offset += ch.len_utf8();
-    }
-    (units == 0).then_some(offset)
 }
 
 #[cfg(test)]
@@ -678,63 +791,33 @@ mod tests {
         }}]}]);
         let result = symbols::with_source(
             "//\r\n🦀 fn f() {\r\n}\r\n",
-            "utf-16",
+            PositionEncoding::Utf16,
             symbols::resolve(&symbols, "impl/f").unwrap(),
         )
         .unwrap();
         assert_eq!(result["source"], "fn f() {\r\n}");
-        assert!(encoded_offset("🦀", &json!({"line":0,"character":1}), "utf-16").is_none());
     }
 
     #[test]
     fn editor_coordinates_use_the_negotiated_encoding() {
         let mut src = Source {
-            language: language(Path::new("x.rs")).unwrap(),
+            server_name: "demo".into(),
+            language_id: "rust".into(),
             uri: "file:///x.rs".into(),
             text: Arc::new("x\r\n🦀 fn".into()),
-            encoding: "utf-8".into(),
+            encoding: PositionEncoding::Utf8,
             group: 1,
             revision: 0,
         };
-        let args = json!({"line":1,"character":3});
+        let args = json!({"line": 1, "character": 3});
         let utf8 = coordinates(&src, &args, "").unwrap();
         assert_eq!(utf8["character"], 5);
-        let symbol = json!({"range":{"start":utf8,"end":{"line":1,"character":7}}});
+        let symbol = json!({"range": {"start": utf8, "end": {"line": 1, "character": 7}}});
         assert_eq!(
-            symbols::with_source(&src.text, &src.encoding, symbol).unwrap()["source"],
+            symbols::with_source(&src.text, src.encoding, symbol).unwrap()["source"],
             "fn"
         );
-        src.encoding = "utf-32".into();
+        src.encoding = PositionEncoding::Utf32;
         assert_eq!(coordinates(&src, &args, "").unwrap()["character"], 2);
-    }
-    #[test]
-    fn server_groups_share_the_index_but_keep_their_language_id() {
-        let js = language(Path::new("x.js")).unwrap();
-        let ts = language(Path::new("x.tsx")).unwrap();
-        assert_eq!(js.server, ts.server);
-        assert_ne!(js.id, ts.id);
-    }
-
-    #[test]
-    fn file_uri_round_trips_and_rejects_non_local() {
-        let sample = if cfg!(windows) {
-            Path::new(r"C:\my project\🦀\lib.rs")
-        } else {
-            Path::new("/my project/🦀/lib.rs")
-        };
-        let uri = file_uri(sample).unwrap();
-        assert!(uri.contains("my%20project/%F0%9F%A6%80/lib.rs"), "{uri}");
-        assert_eq!(file_path(&uri).unwrap(), sample);
-        assert!(file_path("https://example.com/lib.rs").is_none());
-        assert!(file_path("file://remote/share/lib.rs").is_none());
-        assert!(file_path("file:////remote/share/lib.rs").is_none());
-        #[cfg(windows)]
-        {
-            assert_eq!(
-                file_path("file:///C%3A/my%20project/l%69b.rs").unwrap(),
-                Path::new(r"C:\my project\lib.rs")
-            );
-            assert_eq!(simplified(Path::new(r"\\?\C:\foo")), Path::new(r"C:\foo"));
-        }
     }
 }
