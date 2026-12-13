@@ -22,6 +22,8 @@ type Reply = oneshot::Sender<Result<Value>>;
 struct Worker {
     pid: u32,
     calls: mpsc::Sender<(Query, Reply)>,
+    // Dropping the worker also interrupts initialization and indexing.
+    _stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
@@ -136,11 +138,14 @@ impl Worker {
             .wrap(process_wrap::tokio::JobObject);
         #[cfg(unix)]
         cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
+        #[cfg(target_os = "linux")]
+        cmd.wrap(process_wrap::tokio::PropagateThreadDeath::default());
         let mut child = cmd
             .spawn()
             .with_context(|| format!("starting {}", program.display()))?;
         let pid = child.id().context("missing child PID")?;
         let (calls, mut queue) = mpsc::channel(crate::MAX_CLIENTS);
+        let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut stderr = child.stderr().take().unwrap();
             let log = tokio::spawn(async move {
@@ -156,7 +161,7 @@ impl Worker {
                 String::from_utf8_lossy(&tail).trim().to_owned()
             });
             let mut session = Session::new(child.as_mut(), folder);
-            let outcome = session.run(&mut queue).await;
+            let outcome = session.run(&mut queue, stopped).await;
             drop(session.input);
             queue.close();
             if let Err(err) = outcome {
@@ -180,7 +185,12 @@ impl Worker {
                 let _ = timeout(Duration::from_secs(1), child.wait()).await;
             }
         });
-        Ok(Self { pid, calls, task })
+        Ok(Self {
+            pid,
+            calls,
+            task,
+            _stop: stop,
+        })
     }
 }
 
@@ -375,10 +385,15 @@ impl Session {
         Ok(())
     }
 
-    async fn run(&mut self, queue: &mut mpsc::Receiver<(Query, Reply)>) -> Result<()> {
-        timeout(LIMIT, self.initialize())
-            .await
-            .context("initialize timed out")??;
+    async fn run(
+        &mut self,
+        queue: &mut mpsc::Receiver<(Query, Reply)>,
+        mut stopped: oneshot::Receiver<()>,
+    ) -> Result<()> {
+        tokio::select! {
+            _ = &mut stopped => bail!("shutdown during initialization"),
+            result = timeout(LIMIT, self.initialize()) => result.context("initialize timed out")??,
+        }
         let mut next = 1u64;
         let warmup = Instant::now() + Duration::from_secs(25);
         let mut ready = !self.indexing;
@@ -387,6 +402,7 @@ impl Session {
             let waiting = !ready && Instant::now() < warmup;
             let deadline = self.pending.values().next().map(|p| p.deadline);
             tokio::select! {
+                _ = &mut stopped => break,
                 call = queue.recv(), if !waiting => {
                     let Some((query,reply)) = call else { break };
                     if !ready {
@@ -445,4 +461,35 @@ async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
     let mut body = vec![0; n];
     reader.read_exact(&mut body).await?;
     Ok(serde_json::from_slice(&body)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frames_use_byte_lengths_and_leave_the_next_message_intact() {
+        let mut input = "Content-Type: application/json\r\ncontent-length: 6\r\n\r\n\"🦀\"Content-Length: 2\n\n{}".as_bytes();
+        assert_eq!(read_frame(&mut input).await.unwrap(), "🦀");
+        assert_eq!(read_frame(&mut input).await.unwrap(), json!({}));
+        assert!(input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_lengths_and_incomplete_frames() {
+        for frame in [
+            "\r\n{}",
+            "Content-Length: -1\r\n\r\n{}",
+            "Content-Length: 3\r\n\r\n{}",
+            "Content-Length: 2\r\n\r\n{]",
+        ] {
+            assert!(
+                read_frame(&mut frame.as_bytes()).await.is_err(),
+                "{frame:?}"
+            );
+        }
+        let mut oversized = b"Content-Length: 16777217\r\n\r\n".as_slice();
+        let error = read_frame(&mut oversized).await.unwrap_err();
+        assert!(error.to_string().contains("exceeds"), "{error}");
+    }
 }

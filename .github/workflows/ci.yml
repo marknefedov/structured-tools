@@ -46,8 +46,13 @@ jobs:
           version: latest
       - run: cargo fmt --all --check
       - run: mbx clippy --locked --all-targets -- -D warnings
-      - run: mbx test --locked
+      - name: Run all tests with debug assertions
+        timeout-minutes: 5
+        run: mbx test --locked --all-targets
       - run: mbx build --release --locked
+      - name: Verify the release binary with the broker regression suite
+        timeout-minutes: 5
+        run: mbx test --release --locked --test multiplex
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh

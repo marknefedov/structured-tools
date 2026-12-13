@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::env;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_CLIENTS: usize = 64;
@@ -46,10 +46,11 @@ fn main() -> Result<()> {
         return broker::serve(root);
     }
 
+    let mut client = broker::Client::open(root)?;
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let reply = match serde_json::from_str(&line?) {
-            Ok(msg) => handle(&root, msg),
+            Ok(msg) => handle(&mut client, msg),
             Err(_) => Some(error(Value::Null, -32700, "Parse error")),
         };
         if let Some(reply) = reply {
@@ -64,7 +65,7 @@ fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn handle(root: &Path, msg: Value) -> Option<Value> {
+fn handle(client: &mut broker::Client, msg: Value) -> Option<Value> {
     if msg["jsonrpc"] != "2.0" || !msg["method"].is_string() {
         return Some(error(Value::Null, -32600, "Invalid request"));
     }
@@ -85,7 +86,7 @@ fn handle(root: &Path, msg: Value) -> Option<Value> {
             if !tools::known(params["name"].as_str().unwrap_or_default()) {
                 return Some(error(id, -32602, "Unknown tool"));
             }
-            let (failed, text) = match broker::call(root, params) {
+            let (failed, text) = match client.call(params) {
                 Ok(data) => (false, data.to_string()),
                 Err(err) => (true, format!("{err:#}")),
             };

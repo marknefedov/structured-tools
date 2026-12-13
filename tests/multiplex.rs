@@ -36,11 +36,22 @@ fn fake_server() {
         let msg: Value = serde_json::from_slice(&bytes).unwrap();
         let id = &msg["id"];
         match msg["method"].as_str().unwrap_or_default() {
-            "initialize" => send(
-                json!({"id":id,"result":{"serverInfo":{"name":"rust-analyzer"},"capabilities":{}}}),
-            ),
-            "initialized" => {
+            "initialize" if Path::new("stall").exists() => {
+                let file = fs::File::create("initializing").unwrap();
+                file.lock().unwrap();
+                fs::write("blocked", "").unwrap();
+                io::copy(&mut input, &mut io::sink()).unwrap();
+                return;
+            }
+            "initialize" => {
+                // Queue the busy signal before the initialize reply, so the
+                // test never races the optional server-status grace period.
                 send(json!({"method":"experimental/serverStatus","params":{"quiescent":false}}));
+                send(
+                    json!({"id":id,"result":{"serverInfo":{"name":"rust-analyzer"},"capabilities":{}}}),
+                );
+            }
+            "initialized" => {
                 send(json!({"id":1,"method":"workspace/configuration","params":{"items":[{},{}]}}));
             }
             "" => {
@@ -53,6 +64,7 @@ fn fake_server() {
                 document = msg["params"]["textDocument"].clone();
             }
             "textDocument/didClose" => {
+                assert!(first.is_none(), "closed while hover was pending");
                 assert!(!document.is_null());
                 document = Value::Null;
             }
@@ -65,6 +77,7 @@ fn fake_server() {
                     send(previous);
                 } else {
                     first = Some(reply);
+                    fs::write("hover-pending", "").unwrap();
                 }
             }
             "textDocument/documentSymbol" => send(json!({"id":id,"result":document})),
@@ -82,7 +95,6 @@ fn fake_server() {
             "textDocument/definition" => return, // Simulate a crash.
             "shutdown" => {
                 fs::write("shutting-down", "").unwrap();
-                thread::sleep(Duration::from_millis(450));
                 send(json!({"id":id,"result":null}));
             }
             "exit" => {
@@ -96,9 +108,9 @@ fn fake_server() {
 
 struct Agent(Child, BufReader<ChildStdout>);
 impl Agent {
-    fn new(root: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_structured-tools"))
-            .args(["--root"])
+    fn command(root: &Path) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
+        cmd.args(["--root"])
             .arg(root)
             .env(
                 if cfg!(windows) { "USERPROFILE" } else { "HOME" },
@@ -108,31 +120,41 @@ impl Agent {
                 "STRUCTURED_TOOLS_RUST_ANALYZER",
                 env::current_exe().unwrap(),
             )
-            .env("STRUCTURED_TOOLS_IDLE_SECS", "2")
-            .env("STRUCTURED_TOOLS_TIMEOUT_SECS", "2")
-            .env("TEST_FAKE_LSP", "1")
+            .env("STRUCTURED_TOOLS_TIMEOUT_SECS", "40");
+        cmd
+    }
+
+    fn new(root: &Path) -> Self {
+        Self::spawn(&mut Self::command(root)).initialize()
+    }
+
+    fn spawn(cmd: &mut Command) -> Self {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
-        let mut agent = Self(child, out);
-        agent.send("initialize", json!({"protocolVersion":"2025-06-18"}));
-        assert_eq!(agent.read()["protocolVersion"], "2025-06-18");
+        Self(child, out)
+    }
+
+    fn initialize(mut self) -> Self {
+        self.send("initialize", json!({"protocolVersion":"2025-06-18"}));
+        assert_eq!(self.read()["protocolVersion"], "2025-06-18");
         writeln!(
-            agent.0.stdin.as_mut().unwrap(),
+            self.0.stdin.as_mut().unwrap(),
             r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
         )
         .unwrap();
-        agent.send("tools/list", json!({}));
+        self.send("tools/list", json!({}));
         assert!(
-            agent.read()["tools"]
+            self.read()["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|t| t["name"] == "hover")
         );
-        agent
+        self
     }
     fn send(&mut self, method: &str, params: Value) {
         let req = json!({"jsonrpc":"2.0","id":7,"method":method,"params":params});
@@ -153,84 +175,113 @@ impl Agent {
         assert_eq!(reply["isError"], false, "{reply}");
         serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap()
     }
+
+    fn expect_error(&mut self, message: &str) {
+        let reply = self.read();
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(message),
+            "{reply}"
+        );
+    }
+
+    fn status(&mut self) -> Value {
+        self.call("status", json!({}));
+        self.result()
+    }
 }
 impl Drop for Agent {
     fn drop(&mut self) {
+        if thread::panicking() {
+            let _ = self.0.kill();
+        }
         self.0.stdin.take();
-        self.0.wait().unwrap();
+        let _ = self.0.wait();
     }
 }
 
 fn main() {
-    if env::var_os("TEST_FAKE_LSP").is_some() {
+    if env::var_os("STRUCTURED_TOOLS_RUST_ANALYZER")
+        == Some(env::current_exe().unwrap().into_os_string())
+    {
         return fake_server();
     }
-    let root = env::temp_dir().join(format!("structured tools test {}", std::process::id()));
+    scenario("multiplexing, disk edits and last-client shutdown", sharing);
+    scenario("request timeout isolation", cancellation);
+    scenario("last client killed mid-request", disconnect);
+    scenario("broker crash and stale state", recovery);
+    scenario("startup while the project lock is held", contention);
+    scenario("last client killed during initialization", initializing);
+}
+
+const ORIGINAL: &str = "// α\n// β\n";
+
+fn position(line: u32) -> Value {
+    json!({"path":"lib.rs","line":line,"character":0})
+}
+
+fn scenario(name: &str, run: fn(&Path, &Path)) {
+    println!("testing {name}");
+    let root = env::temp_dir().join(format!(
+        "structured tools test {:016x}",
+        getrandom::u64().unwrap()
+    ));
     fs::create_dir(&root).unwrap();
     let project = root.join("project");
     fs::create_dir(&project).unwrap();
+    fs::write(project.join("lib.rs"), ORIGINAL).unwrap();
+    let state = root.join(".structured-tools");
+    run(&project, &state);
+    wait_for(|| fs::read_dir(&state).unwrap().next().is_none());
+    wait_for(|| fs::remove_dir_all(&root).is_ok());
+}
+
+fn sharing(project: &Path, _: &Path) {
+    let root = project.parent().unwrap();
     fs::write(root.join("outside.rs"), "secret").unwrap();
     let file = project.join("lib.rs");
-    fs::write(&file, "// α\n// β\n").unwrap();
     fs::create_dir(project.join("sub")).unwrap();
     fs::write(project.join("sub/mod.rs"), "// nested").unwrap();
 
-    let mut a = Agent::new(&project);
-    let mut b = Agent::new(&project.join("."));
-    let position = |line: u32| json!({"path":"lib.rs","line":line,"character":0});
+    // Both clients start before either handshake is awaited.
+    let a = Agent::spawn(&mut Agent::command(project));
+    let b = Agent::spawn(&mut Agent::command(&project.join(".")));
+    let (mut a, mut b) = (a.initialize(), b.initialize());
+    assert_eq!(a.status()["servers"], json!({}));
+
+    // The first hover stays pending until the second hover releases it.
     a.call("hover", position(0));
+    wait_for(|| project.join("hover-pending").exists());
+    b.call("symbols", json!({"path":"lib.rs"}));
+    assert_eq!(b.result()["text"], ORIGINAL);
+    fs::write(&file, "// edited during lookup").unwrap();
+    b.call("symbols", json!({"path":"lib.rs"}));
+    b.expect_error("file changed during another query");
+    fs::write(&file, ORIGINAL).unwrap();
     b.call("hover", position(1));
     let (left, right) = (a.result(), b.result());
     assert_eq!(left["line"], 0);
     assert_eq!(right["line"], 1);
     assert_eq!(left["pid"], right["pid"]);
-    a.call("status", json!({}));
-    b.call("status", json!({}));
-    let status = a.result();
-    assert_eq!(status, b.result());
+    let status = a.status();
+    assert_eq!(status, b.status());
     assert_eq!(status["servers"]["rust-analyzer"], left["pid"]);
-    a.call("references", position(0));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !project.join("waiting").exists() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(10));
-    }
-    b.call("symbols", json!({"path":"lib.rs"}));
-    assert_eq!(b.result()["text"], "// α\n// β\n");
-    fs::write(&file, "// edited during lookup").unwrap();
-    b.call("symbols", json!({"path":"lib.rs"}));
-    assert_eq!(b.read()["isError"], true);
-    assert!(
-        a.read()["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("timed out")
-    );
-    b.call("symbols", json!({"path":"lib.rs"}));
-    assert_eq!(b.result()["text"], "// edited during lookup");
-    assert!(project.join("cancelled").exists());
-    b.call("status", json!({}));
-    assert_eq!(status, b.result());
     drop(a);
 
     let other = root.join("worktree");
     fs::create_dir(&other).unwrap();
     let mut c = Agent::new(&other);
-    c.call("status", json!({}));
-    let isolated = c.result();
+    let isolated = c.status();
     assert_ne!(isolated["broker_pid"], status["broker_pid"]);
     assert_eq!(isolated["servers"], json!({}));
     drop(c);
+    assert_eq!(status, b.status());
 
     b.call("symbols", json!({"path":"../outside.rs"}));
-    let failure = b.read();
-    assert_eq!(failure["isError"], true);
-    assert!(
-        failure["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("inside the project")
-    );
+    b.expect_error("inside the project");
     for path in ["sub/mod.rs", "./sub/mod.rs", "sub/../sub/mod.rs"] {
         b.call("symbols", json!({"path":path}));
         assert_eq!(b.result()["text"], "// nested");
@@ -239,30 +290,142 @@ fn main() {
     b.call("symbols", json!({"path":"lib.rs"}));
     assert_eq!(b.result()["text"], "// changed 🦀");
     b.call("definition", position(0));
-    assert_eq!(b.read()["isError"], true);
+    b.expect_error("closed stdout");
+    assert_eq!(b.status()["servers"], json!({}));
     b.call("symbols", json!({"path":"lib.rs"}));
     assert_eq!(b.result()["languageId"], "rust");
-    b.call("status", json!({}));
-    assert_ne!(b.result()["servers"], status["servers"]);
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !project.join("shutting-down").exists() {
-        assert!(Instant::now() < deadline, "missing shutdown request");
-        thread::sleep(Duration::from_millis(10));
-    }
-    // Arrive after listener teardown but while the previous LSP is draining.
-    b.call("status", json!({}));
-    let replacement = b.result();
-    assert_ne!(replacement["broker_pid"], status["broker_pid"]);
-    assert_eq!(replacement["servers"], json!({}));
+    let restarted = b.status();
+    assert!(restarted["servers"]["rust-analyzer"].is_number());
+    // A client which has only initialized must also keep the LSP alive.
+    let mut last = Agent::new(project);
     drop(b);
-    while !project.join("exited").exists() {
-        assert!(Instant::now() < deadline, "missing idle shutdown");
-        thread::sleep(Duration::from_millis(50));
+    assert_eq!(last.status(), restarted);
+    drop(last);
+    wait_for(|| project.join("shutting-down").exists());
+    // Reconnect as soon as shutdown begins, including when draining already finished.
+    let mut b = Agent::new(project);
+    let replacement = b.status();
+    assert_eq!(replacement["servers"], json!({}));
+    wait_for(|| project.join("exited").exists());
+}
+
+fn cancellation(project: &Path, _: &Path) {
+    // Only this test uses a short deadline. Nothing has to beat the timeout.
+    let mut slow = Agent::spawn(Agent::command(project).env("STRUCTURED_TOOLS_TIMEOUT_SECS", "1"))
+        .initialize();
+    let mut peer = Agent::new(project);
+    slow.call("references", position(0));
+    slow.expect_error("language server request timed out");
+    wait_for(|| project.join("cancelled").exists());
+    let before = peer.status();
+    assert!(before["servers"]["rust-analyzer"].is_number());
+    peer.call("symbols", json!({"path":"lib.rs"}));
+    assert_eq!(peer.result()["text"], ORIGINAL);
+    assert_eq!(peer.status(), before);
+}
+
+fn disconnect(project: &Path, _: &Path) {
+    let mut b = Agent::new(project);
+    b.call("references", position(0));
+    wait_for(|| project.join("waiting").exists());
+    b.0.kill().unwrap();
+    drop(b);
+    wait_for(|| project.join("exited").exists());
+    assert!(
+        !project.join("cancelled").exists(),
+        "request timed out before disconnect"
+    );
+}
+
+fn endpoint(state: &Path) -> std::path::PathBuf {
+    // A standalone broker creates its private state directory during startup.
+    wait_for(|| state.is_dir());
+    let address = || {
+        fs::read_dir(state)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "addr"))
+    };
+    wait_for(|| address().is_some());
+    address().unwrap()
+}
+
+fn recovery(project: &Path, state: &Path) {
+    // Keep the client alive across a real broker crash.
+    let mut broker = Agent::command(project).arg("--broker").spawn().unwrap();
+    let address = endpoint(state);
+    let mut client = Agent::new(project);
+    assert_eq!(client.status()["broker_pid"], broker.id());
+    broker.kill().unwrap();
+    broker.wait().unwrap();
+    let dead_endpoint = fs::read(&address).unwrap();
+
+    // Simulate files left by a dead broker, even for an unrelated project.
+    for ext in ["addr", "tmp", "lock"] {
+        fs::write(state.join(format!("0123456789abcdef.{ext}")), "obsolete").unwrap();
     }
-    // Windows may keep the project directory busy briefly while the child exits.
-    while fs::remove_dir_all(&root).is_err() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(50));
+    client.call("symbols", json!({"path":"lib.rs"}));
+    assert_eq!(client.result()["languageId"], "rust");
+    assert_ne!(fs::read(address).unwrap(), dead_endpoint);
+    for ext in ["addr", "tmp", "lock"] {
+        assert!(!state.join(format!("0123456789abcdef.{ext}")).exists());
     }
-    println!("passed routing, timeout isolation, disk refresh, crash recovery and idle handoff");
+}
+
+fn contention(project: &Path, state: &Path) {
+    let client = Agent::new(project);
+    let address = endpoint(state);
+    drop(client);
+    wait_for(|| fs::read_dir(state).unwrap().next().is_none());
+
+    // Simulate another process sweeping this stale endpoint. A competing
+    // broker must exit without replacing the address or stealing the lease.
+    let lock = fs::File::create(address.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    fs::write(&address, "stale").unwrap();
+    assert!(
+        Agent::command(project)
+            .arg("--broker")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(fs::read(&address).unwrap(), b"stale");
+
+    // The new client removes this sentinel during its startup sweep.
+    let sentinel = state.join("0123456789abcdef.lock");
+    fs::write(&sentinel, "").unwrap();
+    let client = Agent::spawn(&mut Agent::command(project));
+    wait_for(|| !sentinel.exists());
+    assert_eq!(fs::read(&address).unwrap(), b"stale");
+    fs::remove_file(address).unwrap();
+    drop(lock);
+    assert_eq!(client.initialize().status()["servers"], json!({}));
+}
+
+fn initializing(project: &Path, state: &Path) {
+    fs::write(project.join("stall"), "").unwrap();
+    let mut client = Agent::new(project);
+    client.call("symbols", json!({"path":"lib.rs"}));
+    wait_for(|| project.join("blocked").exists());
+    client.0.kill().unwrap();
+    drop(client);
+    wait_for(|| fs::read_dir(state).unwrap().next().is_none());
+    fs::File::open(project.join("initializing"))
+        .unwrap()
+        .try_lock()
+        .unwrap();
+}
+
+#[track_caller]
+fn wait_for(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for broker lifecycle event"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }
