@@ -11,7 +11,7 @@ pub use agent::Pool;
 use group::{Group, Peer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
@@ -70,6 +70,31 @@ pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
         output.write_all(&buf[..n])?;
         output.flush()?;
     }
+}
+
+pub(super) fn same_executable(a: &OsStr, b: &OsStr) -> bool {
+    let a = lsp::simplified(Path::new(a));
+    let b = lsp::simplified(Path::new(b));
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+pub(super) fn same_command(a: &[OsString], b: &[OsString]) -> bool {
+    a.len() == b.len() && !a.is_empty() && same_executable(&a[0], &b[0]) && a[1..] == b[1..]
+}
+
+pub(super) fn command_starts_with(a: &[OsString], prefix: &[OsString]) -> bool {
+    a.len() >= prefix.len()
+        && !prefix.is_empty()
+        && same_executable(&a[0], &prefix[0])
+        && a[1..].starts_with(&prefix[1..])
 }
 
 type Id = u64;
@@ -159,10 +184,18 @@ impl Hub {
                         Some(Event::Action(f)) => f(&mut router),
                         Some(Event::Disconnect(id)) => router.disconnect(id),
                         Some(Event::Client(id, msg)) => router.client(id, msg),
-                        Some(Event::Server(gid, msg)) => if let Some(group) = router.groups.get_mut(&gid) {
-                            group.server(msg);
-                            group.flush();
-                        },
+                        Some(Event::Server(gid, msg)) => {
+                            let mut initialized_now = false;
+                            if let Some(group) = router.groups.get_mut(&gid) {
+                                let was_ready = group.has_result();
+                                group.server(msg);
+                                group.flush();
+                                initialized_now = !was_ready && group.has_result();
+                            }
+                            if initialized_now {
+                                router.notify_executable_mismatches(gid);
+                            }
+                        }
                         Some(Event::Stopped(gid, reason)) => if let Some(mut group) = router.groups.remove(&gid) {
                             group.stopped(&reason);
                         },
@@ -206,13 +239,19 @@ impl Router {
         params["processId"] = json!(std::process::id());
         params.as_object_mut().unwrap().remove("workDoneToken");
         let mut peer = Peer::new(out, request_id);
-        if let Some(group) = self
+        if let Some(gid) = self
             .groups
-            .values_mut()
-            .find(|g| g.command == command && g.compatible(params))
+            .values()
+            .find(|g| same_command(&g.command, &command) && g.compatible(params))
+            .map(|g| g.gid)
         {
+            let group = self.groups.get_mut(&gid).unwrap();
             group.params = params.take();
+            let ready = group.has_result();
             group.attach(id, peer);
+            if ready {
+                self.notify_executable_mismatches(gid);
+            }
             return;
         }
         let workspace_root = params["workspaceFolders"]
@@ -241,8 +280,8 @@ impl Router {
                     if key != gid
                         && g.headless()
                         && g.workspace_root == workspace_root
-                        && g.command.first() == command.first()
-                        && (command.starts_with(&g.command) || g.command.starts_with(&command))
+                        && (command_starts_with(&command, &g.command)
+                            || command_starts_with(&g.command, &command))
                     {
                         if let Some(n) = &g.agent.name {
                             name = Some(n.clone());
@@ -361,5 +400,46 @@ impl Router {
             group.client(id, msg);
             group.flush();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executable_comparison_normalizes_platform_paths() {
+        #[cfg(windows)]
+        {
+            assert!(same_executable(
+                OsStr::new(r"\\?\A:\Dev\bin\rust-analyzer.exe"),
+                OsStr::new(r"a:\dev\bin\Rust-Analyzer.exe"),
+            ));
+            assert!(!same_executable(
+                OsStr::new(r"A:\Dev\shims\rust-analyzer.exe"),
+                OsStr::new(r"A:\Dev\installs\rust-analyzer.exe"),
+            ));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(same_executable(
+                OsStr::new("/usr/bin/rust-analyzer"),
+                OsStr::new("/usr/bin/rust-analyzer"),
+            ));
+            assert!(!same_executable(
+                OsStr::new("/usr/bin/rust-analyzer"),
+                OsStr::new("/usr/local/bin/rust-analyzer"),
+            ));
+        }
+        let a = vec![OsString::from("/bin/srv"), OsString::from("--stdio")];
+        let b = vec![
+            OsString::from("/bin/srv"),
+            OsString::from("--stdio"),
+            OsString::from("--extra"),
+        ];
+        assert!(same_command(&a, &a));
+        assert!(!same_command(&a, &b));
+        assert!(command_starts_with(&b, &a));
+        assert!(!command_starts_with(&a, &b));
     }
 }

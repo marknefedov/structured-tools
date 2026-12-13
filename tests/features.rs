@@ -569,6 +569,8 @@ fn mixed(root: &Path, agent_first: bool, custom: bool) {
     assert_eq!(status["servers"]["rust-analyzer"], pid);
     assert_eq!(status["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(status["sessions"][0]["editors"], 1);
+    assert!(status["sessions"][0]["executable"].is_string());
+    assert!(status.get("warnings").is_none());
     m.tool("restart_language_server", json!({}), true);
     ide.send(json!({"method":"test/diagnostics"}));
     assert_eq!(ide.recv()["params"]["version"], 7);
@@ -909,6 +911,7 @@ fn polyglot_and_multi_lsp() {
     let status = call_tool(&mut m, "status", json!({}), false);
     assert!(status["servers"]["py-primary"].is_number());
     assert_eq!(status["servers"]["py-linter"], restarted["pid"]);
+    assert!(status.get("warnings").is_none());
 }
 
 fn global_multi_project() {
@@ -1183,6 +1186,138 @@ fn editor_adoption() {
     drop(ide);
 }
 
+fn executable_mismatch_warnings() {
+    for agent_first in [true, false] {
+        let tmp = TempDir::new(if agent_first {
+            "mismatch-agent-first"
+        } else {
+            "mismatch-ide-first"
+        });
+        let root = tmp.0.join("proj");
+        fs::create_dir_all(&root).unwrap();
+        let open_file = root.join("open.rs");
+        let closed_file = root.join("closed.rs");
+        fs::write(&open_file, "fn a() {}").unwrap();
+        fs::write(&closed_file, "fn b() {}").unwrap();
+
+        let bin_name = if cfg!(windows) {
+            "rust-analyzer.exe"
+        } else {
+            "rust-analyzer"
+        };
+        let install_exe = tmp.0.join("installs").join(bin_name);
+        let shim_exe = tmp.0.join("shims").join(bin_name);
+        fs::create_dir_all(install_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(shim_exe.parent().unwrap()).unwrap();
+        fs::copy(env::current_exe().unwrap(), &install_exe).unwrap();
+        fs::copy(env::current_exe().unwrap(), &shim_exe).unwrap();
+
+        let spawn_mcp = |root: &Path| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
+            scrub_command(&mut cmd, &tmp.0, &tmp.0.join("home"));
+            cmd.env("STRUCTURED_TOOLS_TIMEOUT_SECS", "2")
+                .env("SCRIPT_SERVER", "1")
+                .env("SCRIPT_MCP", "1")
+                .env("STRUCTURED_TOOLS_RUST_ANALYZER", &install_exe)
+                .arg("--root")
+                .arg(root);
+            Client::spawn_cmd(cmd, true)
+        };
+        let spawn_editor = |root: &Path| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
+            scrub_command(&mut cmd, &tmp.0, &tmp.0.join("home"));
+            cmd.current_dir(root)
+                .env("STRUCTURED_TOOLS_TIMEOUT_SECS", "2")
+                .env("SCRIPT_SERVER", "1")
+                .env("STRUCTURED_TOOLS_RUST_ANALYZER", &install_exe)
+                .arg("lsp")
+                .arg("--")
+                .arg(&shim_exe);
+            Client::spawn_cmd(cmd, false)
+        };
+
+        let root_uri = file_uri(&root);
+        let init = json!({
+            "rootUri": root_uri,
+            "workspaceFolders": [{"name": "project", "uri": root_uri}],
+            "capabilities": {}
+        });
+
+        let mut mcp = if agent_first {
+            let mut m = spawn_mcp(&root);
+            assert_eq!(
+                call_tool(
+                    &mut m,
+                    "read_symbol",
+                    json!({"path": "closed.rs", "name": "Outer/f"}),
+                    false,
+                )["source"],
+                "fn b() {}"
+            );
+            Some(m)
+        } else {
+            None
+        };
+
+        let mut ide = spawn_editor(&root);
+        let _pid = ide.request("initialize", init)["pid"].clone();
+        ide.send(json!({"method": "initialized", "params": {}}));
+
+        if !agent_first {
+            ide.send(json!({
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {
+                    "uri": file_uri(&open_file),
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": "fn x() {}"
+                }}
+            }));
+            ide.status();
+            let mut m = spawn_mcp(&root);
+            let before = call_tool(&mut m, "status", json!({}), false);
+            assert!(before.get("warnings").is_none(), "{before}");
+            assert_eq!(
+                call_tool(
+                    &mut m,
+                    "read_symbol",
+                    json!({"path": "closed.rs", "name": "Outer/f"}),
+                    false,
+                )["source"],
+                "fn b() {}"
+            );
+            mcp = Some(m);
+        }
+
+        let notice = ide.recv();
+        assert_eq!(notice["method"], "window/showMessage", "{notice}");
+        assert_eq!(notice["params"]["type"], 2, "{notice}");
+        let msg = notice["params"]["message"].as_str().unwrap();
+        assert!(msg.contains("rust-analyzer"), "{msg}");
+        assert!(msg.contains("STRUCTURED_TOOLS_RUST_ANALYZER"), "{msg}");
+        assert!(msg.contains("installs"), "{msg}");
+        assert!(msg.contains("shims"), "{msg}");
+
+        // Subsequent requests must not emit duplicate warnings before replying.
+        ide.status();
+
+        let mut m = mcp.unwrap();
+        let status = call_tool(&mut m, "status", json!({}), false);
+        let sessions = status["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2, "{status}");
+        assert!(
+            sessions.iter().all(|s| s["executable"].is_string()),
+            "{status}"
+        );
+        let warnings = status["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{status}");
+        assert_eq!(warnings[0].as_str().unwrap(), msg);
+
+        ide.send(json!({"method": "exit"}));
+        drop(ide);
+    }
+}
+
 fn main() {
     if env::var_os("SCRIPT_SERVER").is_some() {
         return fake();
@@ -1200,7 +1335,8 @@ fn main() {
     global_multi_project();
     sandbox_and_trust();
     editor_adoption();
+    executable_mismatch_warnings();
     println!(
-        "passed plain LSP sharing, callback routing, isolation, MCP queries, guarded writes, polyglot/multi-LSP, global routing, trust and editor adoption"
+        "passed plain LSP sharing, callback routing, isolation, MCP queries, guarded writes, polyglot/multi-LSP, global routing, trust, editor adoption and mismatch warnings"
     );
 }

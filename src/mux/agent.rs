@@ -1,6 +1,6 @@
 //! MCP calls enter the same event loop as editor frames. A tool binds its
 //! authoritative snapshot and group revisions once per invocation.
-use super::{Event, Group, Handle, Id, Router};
+use super::{Event, Group, Handle, Id, Router, command_starts_with, same_command, same_executable};
 use crate::{
     Result,
     lsp::{self, MAX_SOURCE_BYTES, PositionEncoding, file_uri, simplified, uri_key},
@@ -165,12 +165,16 @@ impl Pool {
                 }
                 sessions.push(group.status());
             }
+            let warnings = router.executable_mismatch_warnings();
             let mut status = json!({
                 "root": simplified(&router.root),
                 "broker_pid": std::process::id(),
                 "servers": servers,
                 "sessions": sessions,
             });
+            if !warnings.is_empty() {
+                status["warnings"] = json!(warnings);
+            }
             if include_available {
                 status["available"] = json!(router.registry.available());
             }
@@ -212,9 +216,86 @@ enum Target {
 }
 
 impl Router {
+    fn group_server_key(&self, g: &Group) -> Option<String> {
+        g.agent
+            .name
+            .clone()
+            .or_else(|| {
+                self.registry
+                    .spec_by_executable(Path::new(&g.command[0]))
+                    .map(|s| s.name.clone())
+            })
+            .or_else(|| g.server_name().map(str::to_owned))
+    }
+
+    fn mismatch_warning(&self, a: &Group, b: &Group) -> Option<String> {
+        if a.private || b.private || same_executable(&a.command[0], &b.command[0]) {
+            return None;
+        }
+        let key_a = self.group_server_key(a)?;
+        let key_b = self.group_server_key(b)?;
+        if !key_a.eq_ignore_ascii_case(&key_b) {
+            return None;
+        }
+        if !(a.covers(&b.workspace_root) || b.covers(&a.workspace_root)) {
+            return None;
+        }
+        let env_var = crate::registry::env_var_name(&key_a);
+        let exe_a = simplified(Path::new(&a.command[0]));
+        let exe_b = simplified(Path::new(&b.command[0]));
+        let (first, second) = if exe_a.as_os_str() <= exe_b.as_os_str() {
+            (exe_a, exe_b)
+        } else {
+            (exe_b, exe_a)
+        };
+        Some(format!(
+            "structured-tools: {key_a} is running in separate sessions because clients resolved different executables ({} vs {}). Align PATH, pass the same binary path in your editor LSP config, or set {env_var}.",
+            first.display(),
+            second.display(),
+        ))
+    }
+
+    pub(super) fn executable_mismatch_warnings(&self) -> Vec<String> {
+        let groups: Vec<&Group> = self.groups.values().collect();
+        let mut warnings = vec![];
+        for (i, a) in groups.iter().enumerate() {
+            for b in &groups[i + 1..] {
+                if let Some(msg) = self.mismatch_warning(a, b)
+                    && !warnings.contains(&msg)
+                {
+                    warnings.push(msg);
+                }
+            }
+        }
+        warnings
+    }
+
+    pub(super) fn notify_executable_mismatches(&mut self, gid: Id) {
+        let Some(target) = self.groups.get(&gid) else {
+            return;
+        };
+        let mut notifications = vec![];
+        for (&other_id, other) in &self.groups {
+            if other_id == gid {
+                continue;
+            }
+            if let Some(msg) = self.mismatch_warning(target, other) {
+                notifications.push((other_id, msg));
+            }
+        }
+        for (other_id, msg) in notifications {
+            if let Some(g) = self.groups.get_mut(&gid) {
+                g.warn(msg.clone());
+            }
+            if let Some(g) = self.groups.get_mut(&other_id) {
+                g.warn(msg);
+            }
+        }
+    }
+
     fn group_matches_server(g: &Group, server: &ResolvedServer) -> bool {
         if g.headless() {
-            g.command == server.command
+            same_command(&g.command, &server.command)
                 && g.workspace_root == server.workspace_root
                 && g.params["initializationOptions"]
                     == *server
@@ -222,7 +303,7 @@ impl Router {
                         .as_ref()
                         .unwrap_or(&Value::Null)
         } else {
-            g.command.starts_with(&server.command) && g.covers(&server.workspace_root)
+            command_starts_with(&g.command, &server.command) && g.covers(&server.workspace_root)
         }
     }
 
@@ -650,7 +731,7 @@ impl Router {
         let gid = if let Some(gid) = opened {
             gid
         } else if candidates.is_empty() {
-            self.start(
+            let gid = self.start(
                 server.command.clone(),
                 lsp::initialize(
                     &server.workspace_root,
@@ -658,12 +739,14 @@ impl Router {
                 )?,
                 false,
                 server.workspace_root.clone(),
-            )?
+            )?;
+            self.groups.get_mut(&gid).unwrap().agent.name = Some(server.name.clone());
+            gid
         } else {
             let rank = |g: &&Group| {
                 (
                     !g.headless(),
-                    g.command == server.command,
+                    same_command(&g.command, &server.command),
                     g.workspace_root == server.workspace_root,
                 )
             };
