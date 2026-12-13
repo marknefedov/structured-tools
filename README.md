@@ -89,6 +89,8 @@ One MCP instance can serve multiple repositories and Git worktrees. It starts a 
 
 Configure `structured-tools` **once** as an MCP server—it automatically discovers installed language servers for polyglot projects (e.g. backend + frontend + SQL) and routes every tool call by file `path`.
 
+See the [configuration reference](docs/configuration.md) for file locations, field defaults, examples, and how project settings override user settings.
+
 #### How binaries are discovered (in order)
 1. **Environment override:** `STRUCTURED_TOOLS_<SERVER>` (absolute executable path, uppercase with non-alphanumerics replaced by `_`, e.g. `STRUCTURED_TOOLS_RUST_ANALYZER`).
 2. **Layered JSON config:** User global config (`STRUCTURED_TOOLS_CONFIG`, `%APPDATA%\structured-tools\config.json` on Windows, or `$XDG_CONFIG_HOME/structured-tools/config.json` / `~/.config/structured-tools/config.json` on Unix), merged with project-local `.structured-tools.json`.
@@ -467,3 +469,7 @@ git push origin v0.1.2
 ```
 
 GitHub Actions verifies that the tag matches `structured-tools --version` on every platform and publishes all four release archives along with `SHA256SUMS` once all builds and release tests pass.
+
+## License
+
+`structured-tools` is licensed under the [MIT License](LICENSE), except for the [built-in server catalog](src/registry/catalog.rs), which is covered by [MPL-2.0](https://www.mozilla.org/MPL/2.0/). See the [catalog notice](src/registry/catalog.rs.license) for attribution.
