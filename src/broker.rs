@@ -78,17 +78,28 @@ fn start(root: &Path, path: &Path) -> Result<TcpStream> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    let lock = path.with_extension("lock");
     let mut child = cmd.spawn()?;
-    thread::spawn(move || child.wait());
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         thread::sleep(Duration::from_millis(40));
         match connect(path) {
-            Ok(conn) => return Ok(conn),
+            Ok(conn) => {
+                thread::spawn(move || child.wait());
+                return Ok(conn);
+            }
             Err(err) if Instant::now() >= deadline => {
                 return Err(err).context("could not connect to project broker");
             }
-            Err(_) => continue,
+            Err(_) => (),
+        }
+        // A sweeper or draining broker can hold the lock while a stale
+        // address still exists. Retry once that owner has finished.
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "broker startup failed: {status}");
+            if !lock.exists() || claim(&lock, false).is_some() {
+                child = cmd.spawn()?;
+            }
         }
     }
 }
@@ -101,7 +112,7 @@ pub struct Client {
 impl Client {
     pub fn open(root: PathBuf) -> Result<Self> {
         let path = endpoint(&root)?;
-        sweep(path.parent().unwrap())?;
+        sweep(path.parent().unwrap());
         let socket = connect(&path).or_else(|_| start(&root, &path))?;
         Ok(Self {
             root,
@@ -160,9 +171,12 @@ fn cleanup(path: &Path) {
     }
 }
 
-fn sweep(dir: &Path) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
+fn sweep(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
         if path.extension().is_some_and(|ext| ext == "lock")
             && path
                 .file_stem()
@@ -173,22 +187,13 @@ fn sweep(dir: &Path) -> Result<()> {
             cleanup(&path);
         }
     }
-    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn serve(root: PathBuf) -> Result<()> {
     let path = endpoint(&root)?;
-    let lock = path.with_extension("lock");
-    let deadline = Instant::now() + Duration::from_secs(7);
-    let _lease = loop {
-        if let Some(lease) = claim(&lock, true) {
-            break lease;
-        }
-        if path.exists() || Instant::now() >= deadline {
-            return Ok(());
-        }
-        sleep(Duration::from_millis(40)).await;
+    let Some(_lease) = claim(&path.with_extension("lock"), true) else {
+        return Ok(());
     };
     let result = listen(root, &path).await;
     cleanup(&path);

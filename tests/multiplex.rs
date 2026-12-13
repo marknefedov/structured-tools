@@ -282,24 +282,38 @@ fn main() {
 
     // Keep the client alive across a real broker crash.
     let mut broker = Agent::command(&project).arg("--broker").spawn().unwrap();
-    wait_for(|| {
+    let address = || {
         fs::read_dir(&state)
             .unwrap()
             .flatten()
-            .any(|e| e.path().extension().is_some_and(|ext| ext == "addr"))
-    });
+            .map(|entry| entry.path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "addr"))
+    };
+    wait_for(|| address().is_some());
+    let address = address().unwrap();
     let mut client = Agent::new(&project);
     client.call("status", json!({}));
     assert_eq!(client.result()["broker_pid"], broker.id());
     broker.kill().unwrap();
     broker.wait().unwrap();
-    assert!(!empty());
+    assert!(address.exists());
 
     // Simulate files left by a dead broker, even for an unrelated project.
     for ext in ["addr", "tmp", "lock"] {
         fs::write(state.join(format!("0123456789abcdef.{ext}")), "obsolete").unwrap();
     }
+    // Another project's cleanup can hold this lock while the stale
+    // address still exists. Keep it through several startup attempts.
+    let lock = fs::File::options()
+        .write(true)
+        .open(address.with_extension("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    fs::write(&address, "stale").unwrap();
     client.call("symbols", json!({"path":"lib.rs"}));
+    thread::sleep(Duration::from_millis(350));
+    fs::remove_file(address).unwrap();
+    drop(lock);
     assert_eq!(client.result()["languageId"], "rust");
     client.call("status", json!({}));
     assert_ne!(client.result()["broker_pid"], broker.id());
