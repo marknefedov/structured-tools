@@ -20,6 +20,22 @@
 
 ## Install
 
+### With mise
+
+Choose one of these [mise](https://mise.jdx.dev/) backends. Both support updates with `mise upgrade`.
+
+```sh
+# GitHub Releases (checks GitHub attestations when available)
+mise use -g github:marknefedov/structured-tools
+
+# Packslip (requires a signed release manifest)
+mise use -g packslip:marknefedov/structured-tools
+```
+
+Packslip manifests and GitHub artifact attestations start with the first signed release. Older `build-*` releases are available through the GitHub backend only.
+
+### Manual download
+
 Download a prebuilt archive from the [latest release](https://github.com/marknefedov/structured-tools/releases/latest), extract the binary, and put it on your `PATH` (or reference its absolute path in your client config):
 
 | Platform | Archive |
@@ -30,6 +46,12 @@ Download a prebuilt archive from the [latest release](https://github.com/marknef
 | macOS ARM64 | [structured-tools-macos-arm64.tar.gz](https://github.com/marknefedov/structured-tools/releases/latest/download/structured-tools-macos-arm64.tar.gz) |
 
 Verify downloads against [SHA256SUMS](https://github.com/marknefedov/structured-tools/releases/latest/download/SHA256SUMS), and check your installed binary with `structured-tools --version`.
+
+To verify an archive's build provenance with the GitHub CLI, substitute your archive name below.
+
+```sh
+gh attestation verify structured-tools-windows-x64.zip --repo marknefedov/structured-tools
+```
 
 ### Build from source
 
