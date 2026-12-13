@@ -119,3 +119,9 @@ ordinary marker. With no match it falls back to the project root unless
 
 See [binary discovery](../README.md#how-binaries-are-discovered-in-order) for
 executable overrides and search order.
+
+## Catalog sources
+
+The project maintains its own offline catalog. Initial server metadata was
+adapted from [Helix](https://github.com/helix-editor/helix/blob/ffcec2edeb996a0169ca50e5d3e707cf1a1fb4b4/languages.toml)
+and [Mason](https://github.com/mason-org/mason-registry/releases/tag/2026-12-13-sleepy-rule).

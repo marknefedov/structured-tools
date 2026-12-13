@@ -472,4 +472,4 @@ GitHub Actions verifies that the tag matches `structured-tools --version` on eve
 
 ## License
 
-`structured-tools` is licensed under the [MIT License](LICENSE), except for the [built-in server catalog](src/registry/catalog.rs), which is covered by [MPL-2.0](https://www.mozilla.org/MPL/2.0/). See the [catalog notice](src/registry/catalog.rs.license) for attribution.
+`structured-tools` is licensed under the [MIT License](LICENSE).
