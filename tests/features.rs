@@ -1147,7 +1147,18 @@ fn discovery_ignores_editor_extensions() {
     assert_eq!(available.len(), 1, "{available:?}");
     assert_eq!(available[0]["name"], "rust-analyzer");
 
-    let proxy = command().args(["lsp", "--", "clangd"]).output().unwrap();
+    let mut child = command()
+        .args(["lsp", "--", "clangd"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write_lsp_frame(
+        child.stdin.take().as_mut().unwrap(),
+        json!({"id": 1, "method": "initialize", "params": {}}),
+    );
+    let proxy = child.wait_with_output().unwrap();
     assert!(!proxy.status.success());
     assert!(String::from_utf8_lossy(&proxy.stderr).contains("cannot find clangd"));
 }

@@ -11,6 +11,7 @@ mod edits;
 mod lsp;
 mod mux;
 mod registry;
+mod shim;
 mod symbols;
 mod tools;
 
@@ -64,6 +65,23 @@ impl From<String> for Error {
 }
 
 fn main() -> ExitCode {
+    if let Some(res) = maybe_serve_internal_broker() {
+        return match res {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    match shim::maybe_dispatch() {
+        Ok(Some(code)) => return code,
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
     if let Err(err) = run() {
         eprintln!("error: {err}");
         return ExitCode::FAILURE;
@@ -71,11 +89,36 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Handle internal cold-broker startup (`STRUCTURED_TOOLS_INTERNAL_BROKER=1` with exact
+/// `--broker <dir>` args) BEFORE shim dispatch so a Windows copied/hardlinked shim
+/// starting the broker never re-enters shim dispatch.
+fn maybe_serve_internal_broker() -> Option<Result<()>> {
+    if env::var_os(lsp::INTERNAL_BROKER_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    if args.len() != 2 || args[0] != "--broker" {
+        return None;
+    }
+    Some(serve_broker_root(PathBuf::from(&args[1])))
+}
+
+fn serve_broker_root(root: PathBuf) -> Result<()> {
+    let root = root
+        .canonicalize()
+        .map_err(|e| Error::from(e).context("resolving project root"))?;
+    ensure!(root.is_dir(), "project root must be a directory");
+    broker::serve(root)
+}
+
 fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let Some(mut arg) = args.next() else {
         return run_mcp();
     };
+    if arg == "shim" {
+        return shim::run_cli(&args.collect::<Vec<_>>());
+    }
     if arg == "lsp" {
         arg = args.next().ok_or("expected lsp -- SERVER [ARGS...]")?;
         if arg == "--" {
@@ -84,10 +127,9 @@ fn run() -> Result<()> {
             return mux::proxy(command);
         }
     } else if arg == "--broker" {
-        let root = PathBuf::from(args.next().ok_or("missing broker directory")?).canonicalize()?;
-        ensure!(root.is_dir(), "project root must be a directory");
+        let root = PathBuf::from(args.next().ok_or("missing broker directory")?);
         ensure!(args.next().is_none(), "unexpected broker argument");
-        return broker::serve(root);
+        return serve_broker_root(root);
     }
     if arg == "--version" || arg == "-V" {
         println!("structured-tools {VERSION}");
@@ -96,7 +138,7 @@ fn run() -> Result<()> {
         return Err(format!("unknown argument {arg:?}").into());
     }
     println!(
-        "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools --version, -V\nPrint the version and exit."
+        "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit."
     );
     Ok(())
 }

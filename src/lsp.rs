@@ -11,6 +11,9 @@ use tokio::process::Command;
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+pub const INTERNAL_BROKER_ENV: &str = "STRUCTURED_TOOLS_INTERNAL_BROKER";
+pub const UPSTREAM_ENV: &str = "STRUCTURED_TOOLS_UPSTREAM";
+pub const SHIM_DEPTH_ENV: &str = "STRUCTURED_TOOLS_SHIM_DEPTH";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PositionEncoding {
@@ -492,18 +495,112 @@ impl Drop for Child {
     }
 }
 
+/// Compare two directory paths for equality (case-insensitive on Windows),
+/// checking both normalized paths and canonical targets to handle symlinks and junctions.
+pub fn same_dir_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut out = PathBuf::new();
+        for comp in simplified(&abs).components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                        out.pop();
+                    }
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    };
+    let eq = |x: &Path, y: &Path| {
+        #[cfg(windows)]
+        {
+            simplified(x)
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&simplified(y).to_string_lossy())
+        }
+        #[cfg(not(windows))]
+        {
+            x == y
+        }
+    };
+    let na = norm(a);
+    let nb = norm(b);
+    if eq(&na, &nb) {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
+        return eq(&ca, &cb);
+    }
+    false
+}
+
+/// Remove `shim_dir` (and any symlink/junction aliases of it) from `orig_path`
+/// while preserving `OsString` entries, order, and originally-absent `PATH`.
+/// Returns `None` when `PATH` was absent or when all entries were removed
+/// (avoiding an empty `PATH=""`, which implies `.` on Unix).
+pub fn sanitize_child_path(
+    orig_path: Option<&std::ffi::OsStr>,
+    shim_dir: Option<&Path>,
+    child_cwd: &Path,
+) -> Option<std::ffi::OsString> {
+    let orig = orig_path?;
+    let Some(shim_dir) = shim_dir else {
+        return Some(orig.to_os_string());
+    };
+    let mut kept = Vec::new();
+    for entry in std::env::split_paths(orig) {
+        if entry.as_os_str().is_empty() {
+            // Empty PATH component represents CWD on Unix; only drop it if CWD itself is shim_dir.
+            if !same_dir_path(child_cwd, shim_dir) {
+                kept.push(entry);
+            }
+            continue;
+        }
+        let resolved = if entry.is_absolute() {
+            entry.clone()
+        } else {
+            simplified(child_cwd).join(&entry)
+        };
+        if !same_dir_path(&resolved, shim_dir) {
+            kept.push(entry);
+        }
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
+}
+
 pub fn spawn(
     root: &Path,
     program: &Path,
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
 ) -> Result<Child> {
+    let cwd = simplified(root);
     let mut std_cmd = std::process::Command::new(program);
     std_cmd
         .args(args)
-        .current_dir(simplified(root))
+        .current_dir(cwd)
+        .env_remove(INTERNAL_BROKER_ENV)
+        .env(UPSTREAM_ENV, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let orig_path = std::env::var_os("PATH");
+    if orig_path.is_some() {
+        let shim_dir = crate::shim::shim_dir().ok().flatten();
+        match sanitize_child_path(orig_path.as_deref(), shim_dir.as_deref(), cwd) {
+            Some(clean) => {
+                std_cmd.env("PATH", clean);
+            }
+            None => {
+                std_cmd.env_remove("PATH");
+            }
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -803,6 +900,42 @@ mod tests {
             assert!(!is_truly_relative(Path::new("C:src/main.rs")));
             assert!(is_truly_relative(Path::new("src/main.rs")));
         }
+    }
+
+    #[test]
+    fn sanitize_child_path_removes_shim_dir_and_preserves_order() {
+        let base =
+            std::env::temp_dir().join(format!("structured-tools-path-{}", std::process::id()));
+        let shims = base.join("shims");
+        let bin_a = base.join("bin-a");
+        let bin_b = base.join("bin-b");
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::create_dir_all(&bin_a).unwrap();
+        std::fs::create_dir_all(&bin_b).unwrap();
+
+        // Preserves absent PATH.
+        assert_eq!(sanitize_child_path(None, Some(&shims), &base), None);
+
+        // Removes absolute and relative shim_dir entries while keeping order.
+        let joined = std::env::join_paths([
+            shims.as_path(),
+            bin_a.as_path(),
+            Path::new("shims"),
+            bin_b.as_path(),
+        ])
+        .unwrap();
+        let cleaned = sanitize_child_path(Some(joined.as_os_str()), Some(&shims), &base).unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&cleaned).collect();
+        assert_eq!(dirs, vec![bin_a.clone(), bin_b.clone()]);
+
+        // Returns None instead of empty PATH when all entries are removed.
+        let only_shims = std::env::join_paths([shims.as_path()]).unwrap();
+        assert_eq!(
+            sanitize_child_path(Some(only_shims.as_os_str()), Some(&shims), &base),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(windows)]

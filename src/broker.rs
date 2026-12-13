@@ -91,7 +91,8 @@ fn connect(path: &Path) -> Result<TcpStream> {
 
 fn start(root: &Path, path: &Path) -> Result<TcpStream> {
     let mut cmd = Command::new(env::current_exe()?);
-    cmd.arg("--broker")
+    cmd.env(crate::lsp::INTERNAL_BROKER_ENV, "1")
+        .arg("--broker")
         .arg(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
