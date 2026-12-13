@@ -147,7 +147,7 @@ To let coding agents reuse your editor's live language server and unsaved buffer
 
 1. Configure your editor to launch its language server through `structured-tools lsp -- <server> [args...]`. (Language servers started directly by an IDE cannot be joined.)
 2. Point your MCP agents at the same project root.
-3. Call the `status` MCP tool to confirm sharing—its `sessions` array reports each server `pid`, `server` name, attached `editors` count, `open_documents`, negotiated `encoding`, and `private` flag.
+3. Call the `status` MCP tool to confirm sharing—its `sessions` array reports each server `pid`, `server` name, resolved `executable`, `root`, attached `editors` count, `open_documents`, negotiated `encoding`, and `private` flag (plus a top-level `warnings` array if duplicate sessions are detected).
 
 ### Startup Order & Selection
 
@@ -157,6 +157,29 @@ To let coding agents reuse your editor's live language server and unsaved buffer
 - **Editor disconnect:** If MCP clients are still connected when an editor exits, a server used by MCP stays warm and releases only the editor's open documents.
 - **Git worktrees:** Each canonical worktree root gets its own broker and index. Pass matching `--root` paths if an editor opens a subdirectory or multi-root workspace.
 - **Position encoding:** MCP coordinate inputs are always zero-based lines and **UTF-16** columns. The broker converts them to the server's negotiated encoding (`utf-8`, `utf-16`, or `utf-32`); returned LSP ranges use the negotiated encoding.
+
+### Matching Executables with Version Managers & Shims
+
+Editors and MCP clients share a language server only when both resolve the **same executable path**. With tool/version managers such as `mise`, `rustup`, `asdf`, `volta`, or `scoop`, a GUI editor often inherits a shim directory on the user `PATH` (for example `.../mise/shims/rust-analyzer`) while an MCP agent launched from an activated shell resolves the underlying install path (`.../mise/installs/.../rust-analyzer`).
+
+`structured-tools` intentionally does **not** try to follow or unwrap shims automatically:
+- Many shims are compiled launchers (e.g. `mise-shim`) or wrapper scripts rather than filesystem symlinks, so the real target is only decided at runtime.
+- Symlink shims often point to a shared dispatcher rather than the language server itself (e.g. `rust-analyzer` -> `rustup`), which would collapse unrelated tools together.
+- Shims can also inject environment variables before launching the real binary, so a shim and a direct binary path are not guaranteed to behave identically.
+
+When two non-private sessions start for the same server on overlapping workspace roots with different executables, `structured-tools` sends a `window/showMessage` warning to attached editors and reports both paths in `status` (`warnings` and each session's `executable`).
+
+To make editors and agents resolve the same binary:
+- **Pin your shim directory in user config (recommended for `mise` and similar managers):** Add `"extra_paths"` to your user `config.json` (`%APPDATA%\structured-tools\config.json` on Windows, `~/.config/structured-tools/config.json` on Unix). Both MCP discovery and `structured-tools lsp -- <server>` search `extra_paths` ahead of `PATH`, so both sides resolve the exact same shim without changing your shell profile:
+  ```json
+  {
+    "extra_paths": ["/path/to/mise/shims"]
+  }
+  ```
+- **Or use shims in your shell profile too:** Configure your version manager in shims mode (for example `mise activate <shell> --shims`) so shells, agents, and GUI editors all resolve the same shim directory on `PATH`. *(Note: shims mode skips `cd`-hook environment activation in interactive shells.)*
+- **Or pin an individual server:** Set `STRUCTURED_TOOLS_<SERVER>` to an absolute executable path, or pass the exact same binary path in your editor's `structured-tools lsp -- <path>` configuration.
+
+After changing `config.json` or `PATH`, disconnect all clients (or restart your editor and MCP client) so a fresh broker starts with the updated paths.
 
 ---
 
@@ -176,7 +199,7 @@ Tools marked **Target** accept *either*:
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
-| `status` | optional `root`, optional `path` | In global mode with no arguments, lists connected `projects`, `client_roots`, and `shim_pid` without spawning brokers. With `root`/`path` (or `--root`), returns that project's `broker_pid`, active `servers`, `sessions`, and `available` discovered servers. |
+| `status` | optional `root`, optional `path` | In global mode with no arguments, lists connected `projects`, `client_roots`, and `shim_pid` without spawning brokers. With `root`/`path` (or `--root`), returns that project's `broker_pid`, active `servers`, `sessions` (including resolved `executable`), `warnings` (when present), and `available` discovered servers. |
 | `restart_language_server` | optional `root`, `path`, `server` | Restart a headless language server for `path` (or the named `server`). Refused while an editor is attached. |
 
 ### Symbols & Search
