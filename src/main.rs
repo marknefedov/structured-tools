@@ -59,7 +59,7 @@ fn main() -> Result<()> {
     .context("resolving project root")?;
     ensure!(root.is_dir(), "project root must be a directory");
     if serve {
-        return broker::serve(root, command);
+        return broker::serve(root);
     }
 
     let mut client = broker::Client::open(root)?;

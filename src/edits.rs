@@ -1,9 +1,9 @@
 //! Validate an entire WorkspaceEdit before publishing any file. The broker
 //! serializes mutations. Other programs may still modify a file concurrently.
 use crate::{
-    lsp::Pool,
+    mux::Pool,
     symbols,
-    tools::{Source, byte_offset, file_uri, uri_key, uri_path},
+    tools::{Source, encoded_offset, file_uri, uri_key, uri_path},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -74,18 +74,20 @@ pub async fn structural(
             .context("expected nonempty content")?
     };
     let edit = json!({"changes":{(src.uri.clone()):[{"range":range,"newText":content}]}});
-    apply(pool, src, edit, args, started, 0)
+    apply(pool, src, edit, args, started, 0).await
 }
 
-fn transform(text: &str, edits: &Value) -> Result<String> {
+fn transform(text: &str, edits: &Value, encoding: &str) -> Result<String> {
     let mut changes = vec![];
     for edit in edits.as_array().context("expected text edits")? {
         ensure!(
             edit.get("annotationId").is_none(),
             "annotated edits require review"
         );
-        let start = byte_offset(text, &edit["range"]["start"]).context("invalid edit start")?;
-        let end = byte_offset(text, &edit["range"]["end"]).context("invalid edit end")?;
+        let start = encoded_offset(text, &edit["range"]["start"], encoding)
+            .context("invalid edit start")?;
+        let end =
+            encoded_offset(text, &edit["range"]["end"], encoding).context("invalid edit end")?;
         ensure!(start <= end, "reversed edit");
         let replacement = edit["newText"].as_str().context("missing newText")?;
         changes.push((start, end, replacement));
@@ -112,7 +114,16 @@ fn stage(path: &Path, text: &str) -> Result<NamedTempFile> {
     Ok(file)
 }
 
-struct Change {
+pub struct Plan {
+    pub source: Source,
+    pub changes: Vec<Change>,
+    pub preview: bool,
+    started: SystemTime,
+}
+pub struct Change {
+    pub uri: String,
+    edits: Value,
+    version: Value,
     path: PathBuf,
     before: String,
     after: String,
@@ -129,13 +140,13 @@ impl Change {
     }
 }
 
-pub fn apply(
+pub async fn apply(
     pool: &Pool,
     src: &Source,
     edit: Value,
     args: &Value,
     started: SystemTime,
-    version: u64,
+    version: i64,
 ) -> Result<Value> {
     let mut files = vec![];
     ensure!(
@@ -144,7 +155,7 @@ pub fn apply(
     );
     if let Some(changes) = edit["changes"].as_object() {
         for (uri, edits) in changes {
-            files.push((uri.as_str(), edits));
+            files.push((uri.as_str(), edits, Value::Null));
         }
     } else if let Some(changes) = edit["documentChanges"].as_array() {
         for change in changes {
@@ -155,10 +166,10 @@ pub fn apply(
             let doc = &change["textDocument"];
             let uri = doc["uri"].as_str().context("missing edit URI")?;
             ensure!(
-                doc["version"].is_null() || (uri_key(uri) == src.uri && doc["version"] == version),
+                uri_key(uri) != src.uri || doc["version"].is_null() || doc["version"] == version,
                 "unverified document version"
             );
-            files.push((uri, &change["edits"]));
+            files.push((uri, &change["edits"], doc["version"].clone()));
         }
     } else {
         bail!("no workspace edit returned");
@@ -166,63 +177,101 @@ pub fn apply(
     ensure!(!files.is_empty(), "no files to edit");
     let mut paths = HashSet::new();
     let mut changes = vec![];
-    let source = uri_path(&pool.root, &src.uri)?;
-    ensure!(
-        fs::read_to_string(&source)? == *src.text,
-        "source changed during query"
-    );
-    for (uri, edits) in files {
+    for (uri, edits, doc_version) in files {
         let path = uri_path(&pool.root, uri)?;
         ensure!(
             paths.insert(path.clone()),
             "multiple edits for the same file"
         );
-        let before = fs::read_to_string(&path)?;
-        if path == source {
-            ensure!(before == *src.text, "changed source");
-        } else {
-            ensure!(
-                path.metadata()?.modified()? <= started,
-                "rename target changed during query"
-            );
-        }
-        let after = transform(&before, edits)?;
         changes.push(Change {
+            uri: file_uri(&path)?,
             path,
-            before,
-            after,
+            edits: edits.clone(),
+            version: doc_version,
+            before: String::new(),
+            after: String::new(),
         });
     }
-    if args["dry_run"] == true {
-        return Ok(edit);
-    }
-    let staged = changes
-        .iter()
-        .map(|c| stage(&c.path, &c.after))
-        .collect::<Result<Vec<_>>>()?;
-    for (index, (c, tmp)) in changes.iter().zip(staged).enumerate() {
-        let publish = || -> Result<()> {
-            c.check()?;
-            tmp.persist(&c.path)?;
-            Ok(())
-        };
-        if let Err(err) = publish() {
-            for previous in changes[..index].iter().rev() {
+    pool.apply(Plan {
+        source: src.clone(),
+        changes,
+        started,
+        preview: args["dry_run"] == true,
+    })
+    .await
+}
+
+impl Plan {
+    pub fn validate(
+        &mut self,
+        open: &[Option<Value>],
+        version: impl Fn(&str) -> Option<i64>,
+    ) -> Result<Value> {
+        let mut documents = vec![];
+        for (c, doc) in self.changes.iter_mut().zip(open) {
+            let mut upstream_version = Value::Null;
+            c.before = if let Some(doc) = doc {
+                upstream_version = json!(version(&c.uri));
                 ensure!(
-                    fs::read_to_string(&previous.path)? == previous.after,
-                    "{err}. Concurrent change prevented rollback of {}",
-                    previous.path.display()
+                    c.version.is_null() || c.version == upstream_version,
+                    "stale editor version"
                 );
-                stage(&previous.path, &previous.before)?
-                    .persist(&previous.path)
-                    .context("rollback failed")?;
+                doc["text"]
+                    .as_str()
+                    .context("missing editor text")?
+                    .to_owned()
+            } else {
+                ensure!(
+                    c.uri == self.source.uri || c.version.is_null(),
+                    "unverified document version"
+                );
+                if c.uri != self.source.uri {
+                    ensure!(
+                        c.path.metadata()?.modified()? <= self.started,
+                        "rename target changed during query"
+                    );
+                }
+                fs::read_to_string(&c.path)?
+            };
+            if c.uri == self.source.uri {
+                ensure!(c.before == *self.source.text, "source changed during query");
             }
-            return Err(err);
+            c.after = transform(&c.before, &c.edits, &self.source.encoding)?;
+            documents.push(
+                json!({"textDocument":{"uri":c.uri,"version":upstream_version},"edits":c.edits}),
+            );
         }
+        Ok(json!({"documentChanges":documents}))
     }
-    Ok(
-        json!({"applied":true,"files":changes.iter().map(|c|c.path.strip_prefix(&*pool.root).unwrap()).collect::<Vec<_>>()}),
-    )
+
+    pub fn publish(&self) -> Result<()> {
+        let changes = &self.changes;
+        let staged = changes
+            .iter()
+            .map(|c| stage(&c.path, &c.after))
+            .collect::<Result<Vec<_>>>()?;
+        for (index, (c, tmp)) in changes.iter().zip(staged).enumerate() {
+            let publish = || -> Result<()> {
+                c.check()?;
+                tmp.persist(&c.path)?;
+                Ok(())
+            };
+            if let Err(err) = publish() {
+                for previous in changes[..index].iter().rev() {
+                    ensure!(
+                        fs::read_to_string(&previous.path)? == previous.after,
+                        "{err}. Concurrent change prevented rollback of {}",
+                        previous.path.display()
+                    );
+                    stage(&previous.path, &previous.before)?
+                        .persist(&previous.path)
+                        .context("rollback failed")?;
+                }
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -232,13 +281,13 @@ mod tests {
     fn unicode_edits_and_overlap() {
         let edit = |start: u32, end: u32| json!({"range":{"start":{"line":0,"character":start},"end":{"line":0,"character":end}},"newText":"x"});
         assert_eq!(
-            transform("🦀ab\r\n", &json!([edit(3, 4), edit(0, 2)])).unwrap(),
+            transform("🦀ab\r\n", &json!([edit(3, 4), edit(0, 2)]), "utf-16").unwrap(),
             "xax\r\n"
         );
-        assert!(transform("abc", &json!([edit(0, 2), edit(1, 3)])).is_err());
+        assert!(transform("abc", &json!([edit(0, 2), edit(1, 3)]), "utf-16").is_err());
     }
-    #[test]
-    fn validate_before_publishing() {
+    #[tokio::test]
+    async fn validate_before_publishing() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         fs::create_dir(&root).unwrap();
@@ -246,11 +295,17 @@ mod tests {
         fs::write(&file, "abc").unwrap();
         let outside = temp.path().join("other.rs");
         fs::write(&outside, "def").unwrap();
-        let pool = Pool::new(root.canonicalize().unwrap());
+        let hub = crate::mux::Hub::new(root.canonicalize().unwrap());
+        let pool = Pool::new(root.canonicalize().unwrap(), hub.handle());
         let src = Source::load(&file.canonicalize().unwrap()).unwrap();
         let edit = json!({"documentChanges":[{"textDocument":{"uri":src.uri},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":3}},"newText":"z"}]},
             {"textDocument":{"uri":file_uri(&outside).unwrap()},"edits":[]}]});
-        assert!(apply(&pool, &src, edit, &json!({}), SystemTime::now(), 1).is_err());
+        assert!(
+            apply(&pool, &src, edit, &json!({}), SystemTime::now(), 1)
+                .await
+                .is_err()
+        );
         assert_eq!(fs::read_to_string(file).unwrap(), "abc");
+        hub.shutdown().await;
     }
 }

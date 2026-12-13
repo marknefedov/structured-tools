@@ -1,4 +1,4 @@
-use crate::lsp::Pool;
+use crate::mux::Pool;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -8,11 +8,15 @@ use url::Url;
 use crate::{edits, symbols};
 
 const TOOLS: &[(&str, &str, &str)] = &[
-    ("status", "", "Show broker and language server PIDs."),
+    (
+        "status",
+        "",
+        "Show broker PID, language servers, attached editors and position encodings.",
+    ),
     (
         "restart_language_server",
         "",
-        "Restart the shared MCP language server selected by path, interrupting pending calls.",
+        "Restart the language server selected by path when no editor is attached.",
     ),
     (
         "symbols",
@@ -254,11 +258,28 @@ fn language(path: &Path) -> Result<Language> {
 pub fn file_uri(path: &Path) -> Result<String> {
     let url = Url::from_file_path(dunce::simplified(path))
         .map_err(|_| anyhow::anyhow!("invalid file path: {}", path.display()))?;
-    Ok(uri_key(url.as_str()))
+    Ok(normalize_drive(url.as_str()))
+}
+
+// A worktree may be opened through a symlink, junction or a different
+// spelling of the drive. Preserve the editor URI on the wire, but key the
+// existing local document by the same canonical path as the MCP snapshot.
+pub fn uri_key(uri: &str) -> String {
+    let normalized = normalize_drive(uri);
+    if normalized.starts_with("file:///")
+        && !normalized.starts_with("file:////")
+        && let Ok(url) = Url::parse(&normalized)
+        && let Ok(path) = url.to_file_path()
+        && let Ok(path) = path.canonicalize()
+        && let Ok(key) = file_uri(&path)
+    {
+        return key;
+    }
+    normalized
 }
 
 // rust-analyzer lowercases drive letters. Editors also use percent-encoded colons.
-pub fn uri_key(uri: &str) -> String {
+fn normalize_drive(uri: &str) -> String {
     #[cfg(windows)]
     if let Some(rest) = uri.strip_prefix("file:///")
         && let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic)
@@ -277,6 +298,9 @@ pub struct Source {
     pub language: Language,
     pub uri: String,
     pub text: Arc<String>,
+    pub group: u64,
+    pub revision: u64,
+    pub encoding: String,
 }
 
 pub struct Query {
@@ -311,6 +335,9 @@ impl Source {
             language: language(path)?,
             uri: file_uri(path)?,
             text: Arc::new(std::fs::read_to_string(path)?),
+            group: 0,
+            revision: 0,
+            encoding: "utf-16".into(),
         })
     }
     pub async fn request(&self, pool: &Pool, method: &'static str, params: Value) -> Result<Value> {
@@ -348,6 +375,20 @@ fn position(args: &Value, prefix: &str) -> Result<Value> {
     Ok(json!({"line":number("line")?,"character":number("character")?}))
 }
 
+fn coordinates(src: &Source, args: &Value, prefix: &str) -> Result<Value> {
+    let mut pos = position(args, prefix)?;
+    if src.encoding != "utf-16" {
+        let at = byte_offset(&src.text, &pos).context("invalid UTF-16 position")?;
+        let line = src.text[..at].rsplit('\n').next().unwrap();
+        pos["character"] = match src.encoding.as_str() {
+            "utf-8" => json!(line.len()),
+            "utf-32" => json!(line.chars().count()),
+            _ => bail!("unknown position encoding"),
+        };
+    }
+    Ok(pos)
+}
+
 pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
     let name = string(&call, "name")?;
     let method = TOOLS
@@ -356,7 +397,7 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
         .context("unknown tool")?
         .1;
     if name == "status" {
-        return Ok(pool.status());
+        return pool.status().await;
     }
     let args = &call["arguments"];
     let _guard = if mutating(name) {
@@ -374,7 +415,7 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
     if name == "restart_language_server" {
         return pool.restart(&language(&path)?).await;
     }
-    let src = Source::load(&path)?;
+    let src = pool.source(&path).await?;
     match name {
         "symbols" => return src.outline(pool).await,
         "find_symbol" => return symbols::search(pool, &src, string(args, "query")?, args).await,
@@ -416,18 +457,18 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
     ) {
         let s = symbol.context("expected name")?;
         if name == "read_symbol" {
-            return symbols::with_source(&src.text, s);
+            return symbols::with_source(&src.text, &src.encoding, s);
         }
         return edits::structural(pool, &src, name, &s, args).await;
     }
     let pos = if let Some(s) = &symbol {
         symbols::selection(s)?
     } else {
-        position(args, "")?
+        coordinates(&src, args, "")?
     };
     if name == "code_actions" {
         let end = if args.get("end_line").is_some() || args.get("end_character").is_some() {
-            position(args, "end_")?
+            coordinates(&src, args, "end_")?
         } else {
             pos.clone()
         };
@@ -455,7 +496,7 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
         })
         .await?;
     match name {
-        "rename_symbol" => edits::apply(pool, &src, data, args, started, version),
+        "rename_symbol" => edits::apply(pool, &src, data, args, started, version).await,
         "referencing_symbols" => symbols::enclosing(pool, data).await,
         "incoming_calls" | "outgoing_calls" | "type_hierarchy" => {
             hierarchy(pool, &src, name, args, data).await
@@ -538,6 +579,7 @@ mod tests {
         }}]}]);
         let result = symbols::with_source(
             "//\r\n🦀 fn f() {\r\n}\r\n",
+            "utf-16",
             symbols::resolve(&symbols, "impl/f").unwrap(),
         )
         .unwrap();
@@ -545,6 +587,27 @@ mod tests {
         assert!(byte_offset("🦀", &json!({"line":0,"character":1})).is_none());
     }
 
+    #[test]
+    fn editor_coordinates_use_the_negotiated_encoding() {
+        let mut src = Source {
+            language: language(Path::new("x.rs")).unwrap(),
+            uri: "file:///x.rs".into(),
+            text: Arc::new("x\r\n🦀 fn".into()),
+            encoding: "utf-8".into(),
+            group: 1,
+            revision: 0,
+        };
+        let args = json!({"line":1,"character":3});
+        let utf8 = coordinates(&src, &args, "").unwrap();
+        assert_eq!(utf8["character"], 5);
+        let symbol = json!({"range":{"start":utf8,"end":{"line":1,"character":7}}});
+        assert_eq!(
+            symbols::with_source(&src.text, &src.encoding, symbol).unwrap()["source"],
+            "fn"
+        );
+        src.encoding = "utf-32".into();
+        assert_eq!(coordinates(&src, &args, "").unwrap()["character"], 2);
+    }
     #[test]
     fn server_groups_share_the_index_but_keep_their_language_id() {
         let js = language(Path::new("x.js")).unwrap();

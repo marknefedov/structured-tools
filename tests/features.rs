@@ -56,7 +56,10 @@ fn fake() {
             "textDocument/didOpen" => {
                 assert!(doc.is_null());
                 doc = params["textDocument"].clone();
-                if env::var_os("SCRIPT_MCP").is_some() && !Path::new("pull").exists() {
+                if env::var_os("SCRIPT_MCP").is_some()
+                    && !Path::new("pull").exists()
+                    && !Path::new("mixed").exists()
+                {
                     send(
                         &mut output,
                         json!({"method":"textDocument/publishDiagnostics","params":{"uri":doc["uri"],"version":doc["version"],"diagnostics":diagnostics}}),
@@ -96,6 +99,18 @@ fn fake() {
                 assert_ne!(id, &waiting);
                 send(&mut output, json!({"id":id,"result":params}));
                 send(&mut output, json!({"id":waiting.take(),"result":"first"}));
+                continue;
+            }
+            "textDocument/hover" => {
+                waiting = id.clone();
+                send(&mut output, json!({"method":"test/lookupStarted"}));
+                continue;
+            }
+            "test/finish" => {
+                send(
+                    &mut output,
+                    json!({"id":waiting.take(),"result":"outdated"}),
+                );
                 continue;
             }
             "test/wait" => {
@@ -191,11 +206,9 @@ impl Client {
         )
         .env("STRUCTURED_TOOLS_TIMEOUT_SECS", "2")
         .env("SCRIPT_SERVER", "1");
+        cmd.env("STRUCTURED_TOOLS_RUST_ANALYZER", &exe);
         if mcp {
-            cmd.arg("--root")
-                .arg(root)
-                .env("SCRIPT_MCP", "1")
-                .env("STRUCTURED_TOOLS_RUST_ANALYZER", exe);
+            cmd.arg("--root").arg(root).env("SCRIPT_MCP", "1");
         } else {
             cmd.args(["lsp", "--"]).arg(exe);
         }
@@ -244,10 +257,13 @@ impl Client {
     fn status(&mut self) -> Value {
         self.request("test/status", json!({}))
     }
-    fn tool(&mut self, name: &str, mut args: Value, fail: bool) -> Value {
+    fn begin(&mut self, name: &str, mut args: Value) {
         args["path"] = json!("lib.rs");
         let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
         writeln!(self.0.stdin.as_mut().unwrap(), "{req}").unwrap();
+    }
+    fn tool(&mut self, name: &str, args: Value, fail: bool) -> Value {
+        self.begin(name, args);
         let result = self.recv()["result"].clone();
         assert_eq!(result["isError"], fail, "{name}: {result}");
         if fail {
@@ -342,6 +358,113 @@ fn editors(root: &Path) {
     }
 }
 
+fn mixed(root: &Path, agent_first: bool, custom: bool) {
+    fs::create_dir(root).unwrap();
+    let file = root.join("lib.rs");
+    fs::write(&file, "fn d() {}").unwrap();
+    fs::write(root.join("mixed"), "").unwrap();
+    let uri = Url::from_file_path(&file).unwrap().to_string();
+    // Editors may spell an existing file URI differently from the agent.
+    let uri = uri.replace("lib.rs", "l%69b.rs");
+    let root_uri = Url::from_directory_path(root).unwrap().to_string();
+    let init = json!({"rootUri":root_uri,"workspaceFolders":[{"name":"project","uri":root_uri}],
+        "capabilities":{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true}}},
+        "initializationOptions":if custom{json!({"config":"test"})}else{Value::Null}});
+    let editor = || {
+        let mut c = Client::new(root, false);
+        let pid = c.request("initialize", init.clone())["pid"].clone();
+        c.send(json!({"method":"initialized","params":{}}));
+        c.send(json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"rust","version":7,"text":"fn f() {}"}}}));
+        assert_eq!(c.status()["pid"], pid);
+        (c, pid)
+    };
+    let mut m = agent_first.then(|| Client::new(root, true));
+    let name = json!({"name":"Outer/f"});
+    let first = m.as_mut().map(|m| {
+        assert_eq!(
+            m.tool("read_symbol", name.clone(), false)["source"],
+            "fn d() {}"
+        );
+        m.tool("status", json!({}), false)["servers"]["rust-analyzer"].clone()
+    });
+    let (mut ide, pid) = editor();
+    if let Some(first) = first {
+        assert_eq!(first != pid, custom);
+    }
+    let mut m = m.unwrap_or_else(|| Client::new(root, true));
+    assert_eq!(
+        m.tool("read_symbol", name.clone(), false)["source"],
+        "fn f() {}"
+    );
+    let status = m.tool("status", json!({}), false);
+    assert_eq!(status["servers"]["rust-analyzer"], pid);
+    assert_eq!(status["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(status["sessions"][0]["editors"], 1);
+    m.tool("restart_language_server", json!({}), true);
+    ide.send(json!({"method":"test/diagnostics"}));
+    assert_eq!(ide.recv()["params"]["version"], 7);
+    assert_eq!(
+        m.tool("diagnostics", name.clone(), false)[0]["message"],
+        "test"
+    );
+    let change = json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":8},"contentChanges":[{"range":range(3,4),"text":"z"}]}});
+    m.begin("hover", json!({"line":0,"character":3}));
+    assert_eq!(ide.recv()["method"], "test/lookupStarted");
+    ide.send(change.clone());
+    ide.send(json!({"method":"test/finish"}));
+    assert_eq!(m.recv()["result"]["isError"], true);
+    assert_eq!(ide.status()["doc"]["version"], 8);
+    assert_eq!(
+        m.tool("read_symbol", name.clone(), false)["source"],
+        "fn z() {}"
+    );
+    m.tool(
+        "rename_symbol",
+        json!({"name":"f","new_name":"g","dry_run":true}),
+        false,
+    );
+    for accepted in [false, true] {
+        m.begin("rename_symbol", json!({"name":"f","new_name":"g"}));
+        let req = ide.recv();
+        assert_eq!(req["method"], "workspace/applyEdit");
+        let change = &req["params"]["edit"]["documentChanges"][0];
+        assert_eq!(change["textDocument"], json!({"uri":uri,"version":8}));
+        assert_eq!(change["edits"][0]["newText"], "g");
+        ide.send(json!({"id":req["id"],"result":{"applied":accepted,"failureReason":"rejected"}}));
+        let result = m.recv();
+        assert_eq!(result["result"]["isError"], !accepted);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "fn d() {}");
+    }
+    assert_eq!(ide.status()["doc"]["text"], "fn z() {}");
+    ide.send(json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}}));
+    ide.status();
+    assert_eq!(
+        m.tool("read_symbol", name.clone(), false)["source"],
+        "fn d() {}"
+    );
+    ide.send(json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"rust","version":7,"text":"fn f() {}"}}}));
+    ide.status();
+    let (mut second, shared) = editor();
+    assert_eq!(pid, shared);
+    m.tool(
+        "replace_symbol_body",
+        json!({"name":"f","content":"new"}),
+        true,
+    );
+    second.send(change);
+    assert_ne!(second.status()["pid"], pid);
+    m.tool("read_symbol", name.clone(), true);
+    second.send(json!({"method":"exit"}));
+    drop(second);
+    ide.send(json!({"method":"exit"}));
+    drop(ide);
+    assert_eq!(m.tool("read_symbol", name, false)["source"], "fn d() {}");
+    assert_eq!(
+        m.tool("status", json!({}), false)["servers"]["rust-analyzer"],
+        pid
+    );
+}
+
 fn tools(root: &Path) {
     let file = root.join("lib.rs");
     let mut m = Client::new(root, true);
@@ -421,6 +544,9 @@ fn main() {
     let root = temp.path().join("project");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("lib.rs"), "fn f() {}").unwrap();
+    mixed(&temp.path().join("ide-first"), false, false);
+    mixed(&temp.path().join("agent-first"), true, false);
+    mixed(&temp.path().join("custom"), true, true);
     editors(&root);
     tools(&root);
     println!(

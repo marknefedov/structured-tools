@@ -1,6 +1,6 @@
-//! Authenticated loopback transport. Editor commands have separate endpoints
-//! so a socket peer cannot select a new executable in another broker.
-use crate::{VERSION, lsp::Pool, tools};
+//! One authenticated endpoint per project. A length-prefixed command after
+//! the handshake distinguishes editor connections from MCP (empty command).
+use crate::{VERSION, mux::Pool, tools};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
@@ -21,7 +21,7 @@ use tokio::time::{sleep, timeout};
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const HELLO: Duration = Duration::from_secs(2);
 
-fn endpoint(root: &Path, command: &[OsString]) -> Result<PathBuf> {
+fn endpoint(root: &Path) -> Result<PathBuf> {
     let dir = env::home_dir()
         .context("missing home directory")?
         .join(".structured-tools");
@@ -40,7 +40,7 @@ fn endpoint(root: &Path, command: &[OsString]) -> Result<PathBuf> {
     #[cfg(not(unix))]
     builder.recursive(true).create(&dir)?;
     let mut hash = DefaultHasher::new();
-    (root, VERSION, 2, command).hash(&mut hash);
+    (root, VERSION, 3).hash(&mut hash);
     Ok(dir.join(format!("{:016x}.addr", hash.finish())))
 }
 
@@ -62,7 +62,7 @@ fn connect(path: &Path) -> Result<TcpStream> {
     Ok(conn)
 }
 
-fn start(root: &Path, path: &Path, command: &[OsString]) -> Result<TcpStream> {
+fn start(root: &Path, path: &Path) -> Result<TcpStream> {
     let mut cmd = Command::new(env::current_exe()?);
     cmd.arg("--broker")
         .arg("--root")
@@ -70,9 +70,6 @@ fn start(root: &Path, path: &Path, command: &[OsString]) -> Result<TcpStream> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if !command.is_empty() {
-        cmd.args(["lsp", "--"]).args(command);
-    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -110,9 +107,14 @@ fn start(root: &Path, path: &Path, command: &[OsString]) -> Result<TcpStream> {
 }
 
 pub fn socket(root: &Path, command: &[OsString]) -> Result<TcpStream> {
-    let path = endpoint(root, command)?;
+    let path = endpoint(root)?;
     sweep(path.parent().unwrap());
-    connect(&path).or_else(|_| start(root, &path, command))
+    let mut socket = connect(&path).or_else(|_| start(root, &path))?;
+    let header = serde_json::to_vec(command)?;
+    ensure!(header.len() <= 65536, "command exceeds 64 KiB");
+    socket.write_all(&(header.len() as u32).to_be_bytes())?;
+    socket.write_all(&header)?;
+    Ok(socket)
 }
 
 pub struct Client {
@@ -201,17 +203,17 @@ fn sweep(dir: &Path) {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn serve(root: PathBuf, command: Vec<OsString>) -> Result<()> {
-    let path = endpoint(&root, &command)?;
+pub async fn serve(root: PathBuf) -> Result<()> {
+    let path = endpoint(&root)?;
     let Some(_lease) = claim(&path.with_extension("lock"), true) else {
         return Ok(());
     };
-    let result = listen(root, &path, command).await;
+    let result = listen(root, &path).await;
     cleanup(&path);
     result
 }
 
-async fn listen(root: PathBuf, path: &Path, command: Vec<OsString>) -> Result<()> {
+async fn listen(root: PathBuf, path: &Path) -> Result<()> {
     let listener = TcpListener::bind((LOCAL, 0)).await?;
     let mut record = [0; 34];
     record[..2].copy_from_slice(&listener.local_addr()?.port().to_be_bytes());
@@ -220,13 +222,13 @@ async fn listen(root: PathBuf, path: &Path, command: Vec<OsString>) -> Result<()
     fs::write(&staging, record)?;
     fs::rename(staging, path)?;
 
-    let editors = (!command.is_empty()).then(|| crate::mux::Hub::new(root.clone(), command));
-    let pool = Pool::new(root);
+    let hub = crate::mux::Hub::new(root.clone());
+    let pool = Pool::new(root, hub.handle());
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
             incoming = listener.accept(), if clients.len() < crate::MAX_CLIENTS => {
-                clients.spawn(session(incoming?.0, pool.clone(), record,editors.as_ref().map(|h|h.handle())));
+                clients.spawn(session(incoming?.0, pool.clone(), record));
             }
             _ = clients.join_next(), if !clients.is_empty() => {
                 if clients.is_empty() { break; }
@@ -237,26 +239,27 @@ async fn listen(root: PathBuf, path: &Path, command: Vec<OsString>) -> Result<()
     }
     let _ = fs::remove_file(path);
     drop(listener);
-    if let Some(hub) = editors {
-        hub.shutdown().await;
-    }
-    pool.shutdown().await;
+    hub.shutdown().await;
     Ok(())
 }
 
-async fn session(
-    mut conn: tokio::net::TcpStream,
-    pool: Pool,
-    record: [u8; 34],
-    editors: Option<crate::mux::Handle>,
-) -> Result<()> {
+async fn session(mut conn: tokio::net::TcpStream, pool: Pool, record: [u8; 34]) -> Result<()> {
     conn.set_nodelay(true)?;
     conn.write_all(&record[2..18]).await?;
     let mut proof = [0; 16];
     timeout(HELLO, conn.read_exact(&mut proof)).await??;
     ensure!(proof == record[18..], "unauthorized");
-    if let Some(editors) = editors {
-        return editors.session(conn).await;
+    let size = timeout(HELLO, conn.read_u32()).await?? as usize;
+    ensure!(size <= 65536, "oversized command");
+    let mut header = vec![0; size];
+    timeout(HELLO, conn.read_exact(&mut header)).await??;
+    let command: Vec<OsString> = serde_json::from_slice(&header)?;
+    if let Some(program) = command.first() {
+        ensure!(
+            Path::new(program).is_absolute(),
+            "expected absolute server executable"
+        );
+        return pool.hub.clone().session(conn, command).await;
     }
     let mut stream = tokio::io::BufReader::new(conn);
     loop {

@@ -1,7 +1,7 @@
 //! Normalize both hierarchical DocumentSymbol and flat SymbolInformation replies.
 use crate::{
-    lsp::Pool,
-    tools::{Source, byte_offset, uri_path},
+    mux::Pool,
+    tools::{Source, encoded_offset, uri_path},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -62,9 +62,11 @@ pub fn selection(s: &Value) -> Result<Value> {
     Ok(start.clone())
 }
 
-pub fn with_source(text: &str, mut symbol: Value) -> Result<Value> {
-    let start = byte_offset(text, &symbol["range"]["start"]).context("invalid symbol start")?;
-    let end = byte_offset(text, &symbol["range"]["end"]).context("invalid symbol end")?;
+pub fn with_source(text: &str, encoding: &str, mut symbol: Value) -> Result<Value> {
+    let start = encoded_offset(text, &symbol["range"]["start"], encoding)
+        .context("invalid symbol start")?;
+    let end =
+        encoded_offset(text, &symbol["range"]["end"], encoding).context("invalid symbol end")?;
     symbol["source"] = json!(text.get(start..end).context("invalid symbol range")?);
     Ok(symbol)
 }
@@ -92,7 +94,7 @@ pub fn intersects(range: &Value, inner: &Value) -> bool {
 fn enrich(src: &Source, rows: &[Value], mut row: Value, depth: u64, body: bool) -> Result<Value> {
     row["uri"] = json!(src.uri);
     if body {
-        row = with_source(&src.text, row)?;
+        row = with_source(&src.text, &src.encoding, row)?;
     }
     if depth > 0 {
         let path = row["name_path"].as_str().unwrap();
@@ -163,7 +165,11 @@ pub async fn search(pool: &Pool, src: &Source, query: &str, args: &Value) -> Res
                 let Ok(path) = uri_path(&pool.root, uri) else {
                     continue;
                 };
-                let source = Source::load(&path)?;
+                let source = pool.source(&path).await?;
+                ensure!(
+                    source.group == src.group,
+                    "symbol belongs to another workspace session"
+                );
                 let outline = rows(&source.outline(pool).await?);
                 cache.insert(uri, (source, outline));
             }
@@ -188,7 +194,7 @@ pub async fn enclosing(pool: &Pool, locations: Value) -> Result<Value> {
         if !cache.contains_key(uri) {
             let mut outline = vec![];
             if let Ok(path) = uri_path(&pool.root, uri)
-                && let Ok(source) = Source::load(&path)
+                && let Ok(source) = pool.source(&path).await
             {
                 outline = rows(&source.outline(pool).await?);
             }

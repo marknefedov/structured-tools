@@ -1,7 +1,9 @@
-//! Plain LSP. One router owns the routing tables. Only the socket and child
-//! tasks do async I/O, so a client waiting for a callback cannot stall the hub.
+//! One router owns the language servers, open buffers and request IDs for
+//! both protocols. I/O tasks exchange frames with it over bounded channels.
+mod agent;
 mod group;
 use crate::{broker, lsp};
+pub use agent::Pool;
 use anyhow::{Context, Result, ensure};
 use group::{Group, Peer};
 use serde_json::{Value, json};
@@ -94,7 +96,8 @@ pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
 type Id = u64;
 type Out = Sender<Value>;
 enum Event {
-    Connect(Id, Out, Value),
+    Connect(Id, Out, Value, Vec<OsString>),
+    Action(Box<dyn FnOnce(&mut Router) + Send>),
     Client(Id, Value),
     Disconnect(Id),
     Server(Id, Value),
@@ -118,7 +121,7 @@ async fn write_frame(output: &mut (impl AsyncWrite + Unpin), value: Value) -> Re
 }
 
 impl Handle {
-    pub async fn session(self, stream: TcpStream) -> Result<()> {
+    pub async fn session(self, stream: TcpStream, command: Vec<OsString>) -> Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let (input, mut output) = stream.into_split();
@@ -131,11 +134,17 @@ impl Handle {
             "invalid initialize"
         );
         let (tx, mut rx) = mpsc::channel(128);
-        self.0.send(Event::Connect(id, tx, init)).await?;
+        self.0
+            .send(Event::Connect(id, tx, init, command))
+            .await
+            .map_err(|_| anyhow::anyhow!("router stopped"))?;
         let read = async {
             loop {
                 let msg = lsp::read_frame(&mut input).await?;
-                self.0.send(Event::Client(id, msg)).await?;
+                self.0
+                    .send(Event::Client(id, msg))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("router stopped"))?;
             }
         };
         let write = async {
@@ -151,26 +160,26 @@ impl Handle {
 }
 
 impl Hub {
-    pub fn new(root: PathBuf, command: Vec<OsString>) -> Self {
+    pub fn new(root: PathBuf) -> Self {
         let (tx, mut rx) = mpsc::channel(128);
         let handle = Handle(tx.clone());
         let task = tokio::spawn(async move {
             let mut router = Router {
                 root,
-                command,
                 tx,
                 groups: BTreeMap::new(),
                 tasks: JoinSet::new(),
                 next: 0,
             };
-            let mut timer = interval(Duration::from_millis(500));
+            let mut timer = interval(Duration::from_millis(100));
             loop {
                 tokio::select! {
                     event=rx.recv()=>match event{
-                        Some(Event::Connect(id,out,init))=>router.connect(id,out,init),
+                        Some(Event::Connect(id,out,init,command))=>router.connect(id,out,init,command),
+                        Some(Event::Action(f))=>f(&mut router),
                         Some(Event::Disconnect(id))=>router.disconnect(id),
                         Some(Event::Client(id,msg))=>router.client(id,msg),
-                        Some(Event::Server(gid,msg))=>if let Some(group)=router.groups.get_mut(&gid){group.server(msg);},
+                        Some(Event::Server(gid,msg))=>if let Some(group)=router.groups.get_mut(&gid){group.server(msg);group.flush();},
                         Some(Event::Stopped(gid))=>{router.groups.remove(&gid);},
                         Some(Event::Shutdown)|None=>break,
                     },
@@ -196,7 +205,6 @@ impl Hub {
 
 struct Router {
     root: PathBuf,
-    command: Vec<OsString>,
     tx: Sender<Event>,
     groups: BTreeMap<Id, Group>,
     tasks: JoinSet<()>,
@@ -204,36 +212,53 @@ struct Router {
 }
 
 impl Router {
-    fn connect(&mut self, id: Id, out: Out, mut init: Value) {
+    fn connect(&mut self, id: Id, out: Out, mut init: Value, command: Vec<OsString>) {
         let request_id = init["id"].take();
         let params = &mut init["params"];
         params["processId"] = json!(std::process::id());
         params.as_object_mut().unwrap().remove("workDoneToken");
-        let peer = Peer::new(out, request_id);
-        if let Some(group) = self.groups.values_mut().find(|g| g.compatible(params)) {
+        let mut peer = Peer::new(out, request_id);
+        if let Some(group) = self
+            .groups
+            .values_mut()
+            .find(|g| g.command == command && g.compatible(params, &self.root))
+        {
+            group.params = params.take();
             group.attach(id, peer);
-        } else {
-            self.start(id, peer, params.take(), false);
+            return;
+        }
+        // An IDE may require different initialize options. Retire the
+        // headless index and negotiate once with the editor's capabilities.
+        match self.start(command.clone(), params.take(), false) {
+            Ok(gid) => {
+                let mut language = None;
+                self.groups.retain(|&key, g| {
+                    if key != gid && g.command[0] == command[0] && g.headless() {
+                        language = g.agent.language;
+                        return false;
+                    }
+                    true
+                });
+                let group = self.groups.get_mut(&gid).unwrap();
+                group.agent.language = language;
+                group.attach(id, peer);
+            }
+            Err(e) => peer.send(crate::error(
+                peer.init_id.clone(),
+                -32603,
+                &format!("{e:#}"),
+            )),
         }
     }
 
-    fn start(&mut self, id: Id, mut peer: Peer, params: Value, private: bool) {
+    fn start(&mut self, command: Vec<OsString>, params: Value, private: bool) -> Result<Id> {
         self.next += 1;
         let gid = self.next;
         let (out, mut rx) = mpsc::channel(256);
         let tx = self.tx.clone();
-        let program = Path::new(&self.command[0]);
-        let mut child = match lsp::spawn(&self.root, program, &self.command[1..]) {
-            Ok(child) => child,
-            Err(e) => {
-                peer.send(crate::error(
-                    peer.init_id.clone(),
-                    -32603,
-                    &format!("{e:#}"),
-                ));
-                return;
-            }
-        };
+        let program = Path::new(&command[0]);
+        let mut child = lsp::spawn(&self.root, program, &command[1..])?;
+        let pid = child.id().context("missing child PID")?;
         let task = async move {
             let mut input = BufReader::new(child.stdout().take().unwrap());
             let mut output = child.stdin().take().unwrap();
@@ -276,7 +301,8 @@ impl Router {
         };
         self.tasks.spawn(task);
         self.groups
-            .insert(gid, Group::new(gid, out, id, peer, params, private));
+            .insert(gid, Group::new(gid, out, command, pid, params, private));
+        Ok(gid)
     }
     fn group(&mut self, id: Id) -> Option<&mut Group> {
         self.groups.values_mut().find(|g| g.has(id))
@@ -295,9 +321,13 @@ impl Router {
         if group.must_split(id, &msg) {
             let params = group.params.clone();
             let peer = group.migrate(id, msg);
-            self.start(id, peer, params, true);
+            let command = group.command.clone();
+            if let Ok(gid) = self.start(command, params, true) {
+                self.groups.get_mut(&gid).unwrap().attach(id, peer);
+            }
         } else {
             group.client(id, msg);
+            group.flush();
         }
     }
 }

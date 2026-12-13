@@ -1,10 +1,13 @@
+mod agent;
 use super::{Id, Out};
 use crate::{
     error,
     tools::{encoded_offset, uri_key},
 };
+use agent::Agent;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
 pub(super) struct Peer {
@@ -58,7 +61,10 @@ struct Callback {
 }
 
 pub(super) struct Group {
-    gid: Id,
+    pub gid: Id,
+    pub command: Vec<OsString>,
+    pub pid: u32,
+    pub agent: Agent,
     pub params: Value,
     out: Out,
     peers: BTreeMap<Id, Peer>,
@@ -84,14 +90,24 @@ fn response(id: Value, result: Value) -> Value {
 }
 
 impl Group {
-    pub fn new(gid: Id, out: Out, id: Id, peer: Peer, params: Value, private: bool) -> Self {
+    pub fn new(
+        gid: Id,
+        out: Out,
+        command: Vec<OsString>,
+        pid: u32,
+        params: Value,
+        private: bool,
+    ) -> Self {
         let mut group = Self {
             gid,
+            command,
+            pid,
+            agent: Agent::default(),
             params,
             out,
             private,
             initialized: false,
-            peers: BTreeMap::from([(id, peer)]),
+            peers: BTreeMap::new(),
             result: None,
             configuration: None,
             next: 0,
@@ -121,10 +137,7 @@ impl Group {
         for id in stale {
             self.detach(id);
         }
-        !self.failed && !self.peers.is_empty()
-    }
-    pub fn compatible(&self, params: &Value) -> bool {
-        !self.private && self.params == *params
+        !self.failed && (!self.peers.is_empty() || self.agent.language.is_some())
     }
     pub fn has(&self, id: Id) -> bool {
         self.peers.contains_key(&id)
@@ -204,6 +217,8 @@ impl Group {
         peer
     }
     pub fn detach(&mut self, id: Id) -> Peer {
+        self.agent.revision += 1;
+        self.agent.edits.retain(|_, edit| edit.client != id);
         let mut peer = self.peers.remove(&id).unwrap();
         for (uri, open) in &peer.open {
             if self.other_open(id, uri).is_none() {
@@ -225,10 +240,11 @@ impl Group {
         peer
     }
     pub fn expire(&mut self) {
-        if self.result.is_none() && self.started.elapsed() > Duration::from_secs(90) {
+        if !self.initialized && self.started.elapsed() > Duration::from_secs(90) {
             self.failed = true;
         }
         self.fail_callbacks(|c| Instant::now() >= c.deadline);
+        self.tick();
     }
     fn fail_callbacks(&mut self, predicate: impl Fn(&Callback) -> bool) {
         let keys: Vec<_> = self
@@ -265,6 +281,9 @@ impl Group {
     pub fn client(&mut self, id: Id, mut msg: Value) {
         let method = msg["method"].as_str().unwrap_or_default().to_owned();
         if method.is_empty() {
+            if self.edit_reply(id, &msg) {
+                return;
+            }
             if let Some(key) = msg["id"].as_str()
                 && self.callbacks.get(key).is_some_and(|c| c.client == id)
             {
@@ -273,6 +292,21 @@ impl Group {
                 self.upstream(msg);
             }
             return;
+        }
+        if matches!(
+            method.as_str(),
+            "textDocument/didOpen"
+                | "textDocument/didChange"
+                | "textDocument/didClose"
+                | "workspace/didChangeConfiguration"
+                | "workspace/didChangeWorkspaceFolders"
+        ) {
+            self.agent.revision += 1;
+            if method == "textDocument/didOpen"
+                && let Some(uri) = msg["params"]["textDocument"]["uri"].as_str()
+            {
+                self.release_agent_document(&uri_key(uri));
+            }
         }
         let peer = self.peers.get_mut(&id).unwrap();
         if method == "shutdown" {
@@ -333,6 +367,20 @@ impl Group {
                     msg["params"]["token"] = token.clone();
                 }
             }
+            "workspace/didChangeWorkspaceFolders" => {
+                let event = &msg["params"]["event"];
+                let mut folders = self.params["workspaceFolders"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(removed) = event["removed"].as_array() {
+                    folders.retain(|f| !removed.iter().any(|r| r["uri"] == f["uri"]));
+                }
+                if let Some(added) = event["added"].as_array() {
+                    folders.extend(added.iter().cloned());
+                }
+                self.params["workspaceFolders"] = Value::Array(folders);
+            }
             "workspace/didChangeConfiguration" => {
                 if self.configuration.as_ref() == Some(&msg) {
                     return;
@@ -375,13 +423,12 @@ impl Group {
                 let encoding = self.result.as_ref().unwrap()["capabilities"]["positionEncoding"]
                     .as_str()
                     .unwrap_or("utf-16");
-                if !self.private
-                    && update(
-                        &mut open["params"]["textDocument"]["text"],
-                        &msg["params"]["contentChanges"],
-                        encoding,
-                    )
-                    .is_none()
+                if update(
+                    &mut open["params"]["textDocument"]["text"],
+                    &msg["params"]["contentChanges"],
+                    encoding,
+                )
+                .is_none()
                 {
                     // A broken range invalidates this editor's replay state only.
                     peer.stalled = true;
@@ -389,7 +436,7 @@ impl Group {
                 }
                 let version = &mut msg["params"]["textDocument"]["version"];
                 open["params"]["textDocument"]["version"] = version.clone();
-                if let Some(old) = self.versions[&uri].as_i64()
+                if let Some(old) = self.version(&uri)
                     && version.as_i64().is_some_and(|v| v <= old)
                 {
                     *version = json!(old.saturating_add(1));
@@ -451,6 +498,7 @@ impl Group {
                     return;
                 }
                 self.result = Some(msg["result"].clone());
+                self.agent_initialized();
                 let mut replay = None;
                 for (&id, p) in &mut self.peers {
                     if p.ready {
@@ -465,6 +513,10 @@ impl Group {
                         self.client(id, msg);
                     }
                 }
+            } else if let Some(id) = msg["id"].as_u64()
+                && self.agent_reply(id, &mut msg)
+            {
+                return;
             } else if let Some(id) = msg["id"].as_u64()
                 && let Some(pending) = self.requests.remove(&id)
                 && let Some(peer) = self.peers.get_mut(&pending.client)
@@ -491,6 +543,12 @@ impl Group {
             return;
         }
         match method {
+            "experimental/serverStatus" => {
+                self.indexing(&msg);
+                for peer in self.peers.values_mut().filter(|p| p.ready) {
+                    peer.send(msg.clone());
+                }
+            }
             "$/cancelRequest" => {
                 if let Some((key, c)) = self
                     .callbacks
@@ -526,6 +584,7 @@ impl Group {
                         return;
                     }
                     self.diagnostics.insert(uri.to_owned(), msg.clone());
+                    self.deliver_diagnostics(&uri, &msg);
                 }
                 for peer in self.peers.values_mut().filter(|p| p.ready) {
                     Self::diagnostic(peer, msg.clone());
@@ -605,6 +664,10 @@ impl Group {
         let method = msg["method"].as_str().unwrap().to_owned();
         let original = msg["id"].take();
         let params = &msg["params"];
+        if self.headless() {
+            self.local_callback(&method, original, params);
+            return;
+        }
         match method.as_str() {
             "client/registerCapability" => {
                 for r in params["registrations"].as_array().into_iter().flatten() {
