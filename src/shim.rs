@@ -943,13 +943,17 @@ pub fn is_sync_eligible(spec: &ServerSpec) -> bool {
     if spec.command.len() == 1 {
         return true;
     }
-    if spec.command.len() == 2
-        && matches!(
-            spec.command[1].as_str(),
-            "--stdio" | "--languageserver" | "--lsp"
-        )
-    {
-        return true;
+    if spec.command.len() == 2 {
+        match spec.command[1].as_str() {
+            "--stdio" | "--languageserver" => return true,
+            "--lsp" => {
+                return matches!(
+                    lower.as_str(),
+                    "haskell-language-server-wrapper" | "mesonlsp"
+                );
+            }
+            _ => {}
+        }
     }
     DEDICATED_SUBCOMMAND_SERVERS.contains(&spec.name.as_str())
 }
@@ -2565,7 +2569,12 @@ mod tests {
             "dart",
             &["dart", "language-server", "--protocol=lsp"]
         )));
-        assert!(!is_sync_eligible(&spec("solc", &["solc", "--lsp"])));
+        for name in ["solc", "nu", "oxlint", "bass", "rubocop", "zizmor"] {
+            assert!(!is_sync_eligible(&spec(name, &[name, "--lsp"])), "{name}");
+        }
+        for name in ["haskell-language-server-wrapper", "mesonlsp"] {
+            assert!(is_sync_eligible(&spec(name, &[name, "--lsp"])), "{name}");
+        }
         assert!(!is_sync_eligible(&spec(
             "fortls",
             &["fortls", "--lowercase_intrinsics"]
