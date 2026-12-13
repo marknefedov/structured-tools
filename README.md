@@ -196,6 +196,18 @@ structured-tools shim status                # Show PATH order, shadowing, mise h
    *(Avoid `--prune` inside `postinstall`: `mise` can run `postinstall` before the initiating command finishes updating configuration. Run `structured-tools shim sync --prune` manually when you uninstall a server.)*
 5. **Verify your setup:** Run `structured-tools shim status` to confirm `PATH` order, check for shadowed executables, and inspect every managed shim. Because the broker inherits the first client's environment, restart your editor/MCP clients after `mise upgrade` if you want an already-running language server to switch to the newly upgraded version.
 
+#### Windows: standalone `rust-analyzer` with `mise`
+
+If `mise` manages both Rust and standalone `rust-analyzer`, list `rust-analyzer` **before** `rust` in `[tools]`. With `rust` first, the `mise` shim and `mise exec` can select rustup’s proxy even when activated PowerShell finds the standalone binary. If the toolchain lacks the `rust-analyzer` component, the proxy fails with `Unknown binary 'rust-analyzer.exe'` (see [jdx/mise#16738](https://github.com/jdx/mise/issues/16738)).
+
+```toml
+[tools]
+rust-analyzer = "latest"
+rust = "latest"
+```
+
+Keep your existing versions and options when reordering. Verify that `mise which rust-analyzer` points to the standalone install and `mise exec -- rust-analyzer --version` reports a standalone build.
+
 ### Setup for Non-`mise` Installs (Homebrew, Cargo/`rustup`, Mason, Scoop, npm/pnpm, uv/pipx, System Packages)
 
 Shims work identically without `mise`—anything installed on `PATH` or in standard tool directories (`~/.cargo/bin`, `~/go/bin`, Mason, Homebrew, Scoop, global `npm`/`pnpm`/`bun`/`yarn`, `uv`/`pipx`, `/usr/local/bin`, etc.) is discovered automatically:
