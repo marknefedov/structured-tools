@@ -75,11 +75,6 @@ pub struct Child {
     job: Option<win_job::Job>,
 }
 
-#[cfg(unix)]
-unsafe extern "C" {
-    fn kill(pid: i32, sig: i32) -> i32;
-}
-
 #[cfg(windows)]
 mod win_job {
     use std::ffi::c_void;
@@ -146,7 +141,7 @@ impl Child {
         let _ = self.job.take();
         #[cfg(unix)]
         if let Some(pid) = self.inner.id() {
-            unsafe { kill(-(pid as i32), 9) };
+            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
         }
         let _ = self.inner.start_kill();
     }
@@ -181,11 +176,14 @@ pub fn spawn(
         std_cmd.process_group(0);
         #[cfg(target_os = "linux")]
         unsafe {
-            unsafe extern "C" {
-                fn prctl(option: i32, ...) -> i32;
-            }
             std_cmd.pre_exec(|| {
-                unsafe { prctl(1, 9usize, 0usize, 0usize, 0usize) }; // PR_SET_PDEATHSIG, SIGKILL
+                libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0usize,
+                    0usize,
+                    0usize,
+                );
                 Ok(())
             });
         }
