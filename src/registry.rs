@@ -1,5 +1,5 @@
 //! Layered language-server catalog, user/project configuration, trust policy,
-//! and cached binary discovery across PATH, tool directories, and IDE extensions.
+//! and cached binary discovery across PATH and common tool directories.
 use crate::lsp::{file_uri, simplified};
 use crate::{Error, Result};
 use serde_json::{Value, json};
@@ -31,17 +31,18 @@ impl Role {
 #[derive(Clone, Debug, Default)]
 pub struct Env {
     pub path: Option<OsString>,
-    pub home: Option<PathBuf>,
     pub user_config: Option<PathBuf>,
-    pub scan_tool_dirs: bool,
     pub tool_dirs: Vec<PathBuf>,
     pub overrides: BTreeMap<String, OsString>,
 }
 
 impl Env {
     pub fn system() -> Self {
-        let home = user_home();
-        let tool_dirs = common_tool_dirs(home.as_deref());
+        let tool_dirs = if env::var_os("STRUCTURED_TOOLS_NO_TOOL_DIRS").is_some() {
+            vec![]
+        } else {
+            common_tool_dirs(user_home().as_deref())
+        };
         let mut overrides = BTreeMap::new();
         for (k, v) in env::vars_os() {
             if let Some(s) = k.to_str()
@@ -52,9 +53,7 @@ impl Env {
         }
         Self {
             path: env::var_os("PATH"),
-            home,
             user_config: user_config_path(),
-            scan_tool_dirs: env::var_os("STRUCTURED_TOOLS_NO_TOOL_DIRS").is_none(),
             tool_dirs,
             overrides,
         }
@@ -74,7 +73,6 @@ pub struct ServerSpec {
     pub priority: i32,
     pub initialization_options: Option<Value>,
     pub enabled: bool,
-    pub vscode_extensions: &'static [&'static str],
     pub aliases: &'static [&'static str],
 }
 
@@ -352,7 +350,6 @@ impl Registry {
             priority: 110,
             initialization_options: None,
             enabled: true,
-            vscode_extensions: &[],
             aliases: &[],
         });
 
@@ -842,11 +839,8 @@ impl Registry {
             return Ok((normalize_abs(&file)?, "path"));
         }
 
-        // 6. Common user-level tool directories & matching IDE extensions.
-        if self.env.scan_tool_dirs
-            && let Some(file) = programs
-                .find_map(|p| find_in_tool_dirs(p, spec.vscode_extensions, &self.env, &allow))
-        {
+        // 6. Common user-level tool directories.
+        if let Some(file) = programs.find_map(|p| find_in_tool_dirs(p, &self.env, &allow)) {
             return Ok((normalize_abs(&file)?, "tool_dir"));
         }
 
@@ -972,10 +966,7 @@ pub fn find_executable(key: &str) -> Result<PathBuf> {
     if let Some(file) = find_on_path(key, env.path.as_deref(), &|_| true) {
         return normalize_abs(&file);
     }
-    let extensions = builtin.map_or(&[][..], |b| b.vscode);
-    if env.scan_tool_dirs
-        && let Some(file) = find_in_tool_dirs(key, extensions, &env, &|_| true)
-    {
+    if let Some(file) = find_in_tool_dirs(key, &env, &|_| true) {
         return normalize_abs(&file);
     }
     let var = &env_keys[0];
@@ -1098,30 +1089,13 @@ fn find_on_path<F: Fn(&Path) -> bool>(
     None
 }
 
-fn find_in_tool_dirs<F: Fn(&Path) -> bool>(
-    key: &str,
-    vscode_extensions: &[&str],
-    env: &Env,
-    accept: &F,
-) -> Option<PathBuf> {
+fn find_in_tool_dirs<F: Fn(&Path) -> bool>(key: &str, env: &Env, accept: &F) -> Option<PathBuf> {
     for dir in &env.tool_dirs {
         if let Some(file) = resolve_in_dir(dir, key)
             && accept(&file)
         {
             return Some(file);
         }
-    }
-    // Only scan IDE extension folders when specific publisher.extension prefixes are known.
-    if !vscode_extensions.is_empty()
-        && let Some(home) = env.home.as_deref()
-        && let Some(file) = find_in_extension_roots(
-            &vscode_extension_roots(home),
-            key,
-            vscode_extensions,
-            accept,
-        )
-    {
-        return Some(file);
     }
     None
 }
@@ -1192,164 +1166,6 @@ fn common_tool_dirs(home: Option<&Path>) -> Vec<PathBuf> {
         push(home.join(".yarn").join("bin"));
     }
     dirs
-}
-
-fn vscode_extension_roots(home: &Path) -> Vec<PathBuf> {
-    [
-        ".vscode",
-        ".vscode-insiders",
-        ".cursor",
-        ".vscode-oss",
-        ".windsurf",
-    ]
-    .into_iter()
-    .map(|dir| home.join(dir).join("extensions"))
-    .filter(|p| p.is_dir())
-    .collect()
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PreSeg {
-    Num(u64),
-    Text(String),
-}
-
-fn parse_pre(s: &str) -> Vec<PreSeg> {
-    s.split(['.', '-', '_'])
-        .filter(|seg| !seg.is_empty())
-        .map(|seg| match seg.parse::<u64>() {
-            Ok(n) => PreSeg::Num(n),
-            Err(_) => PreSeg::Text(seg.to_owned()),
-        })
-        .collect()
-}
-
-/// Extract numeric version tuple, stability flag, and parsed prerelease segments.
-/// Returns `None` if an explicit platform suffix does not match the host OS/arch.
-fn parse_version_key(name: &str) -> Option<(Vec<u64>, bool, Vec<PreSeg>)> {
-    const PLATFORMS: &[&str] = &[
-        "win32-x64",
-        "win32-arm64",
-        "linux-x64",
-        "linux-arm64",
-        "darwin-x64",
-        "darwin-arm64",
-    ];
-    let current = match (env::consts::OS, env::consts::ARCH) {
-        ("windows", "x86_64") => "win32-x64",
-        ("windows", "aarch64") => "win32-arm64",
-        ("linux", "x86_64") => "linux-x64",
-        ("linux", "aarch64") => "linux-arm64",
-        ("macos", "x86_64") => "darwin-x64",
-        ("macos", "aarch64") => "darwin-arm64",
-        _ => "",
-    };
-    let starts = std::iter::once(0).chain(name.match_indices(['-', '_']).map(|(idx, _)| idx + 1));
-    for idx in starts {
-        let tail = &name[idx..];
-        if !tail.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            continue;
-        }
-        let (ver_part, rest) = tail.split_once('-').map_or((tail, ""), |(v, r)| (v, r));
-        let nums: Option<Vec<u64>> = ver_part.split('.').map(|p| p.parse::<u64>().ok()).collect();
-        if let Some(nums) = nums
-            && !nums.is_empty()
-        {
-            if rest.is_empty() {
-                return Some((nums, true, vec![]));
-            }
-            if PLATFORMS.contains(&rest) {
-                return (rest == current).then_some((nums, true, vec![]));
-            }
-            if let Some((pre, plat)) = PLATFORMS.iter().find_map(|plat| {
-                rest.strip_suffix(&format!("-{plat}"))
-                    .map(|pre| (pre, *plat))
-            }) {
-                return (plat == current).then_some((nums, pre.is_empty(), parse_pre(pre)));
-            }
-            return Some((nums, false, parse_pre(rest)));
-        }
-    }
-    Some((vec![], false, vec![]))
-}
-
-type VersionEntry = ((Vec<u64>, bool, Vec<PreSeg>, String), PathBuf);
-
-fn find_in_extension_roots<F: Fn(&Path) -> bool>(
-    ext_roots: &[PathBuf],
-    key: &str,
-    prefixes: &[&str],
-    accept: &F,
-) -> Option<PathBuf> {
-    let mut dirs: Vec<VersionEntry> = vec![];
-    for ext_root in ext_roots {
-        let Ok(entries) = fs::read_dir(ext_root) else {
-            continue;
-        };
-        for path in entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let lower = name.to_ascii_lowercase();
-            let Some(matched_pre) = prefixes
-                .iter()
-                .map(|p| p.to_ascii_lowercase())
-                .filter(|pre| lower == *pre || lower.starts_with(&format!("{pre}-")))
-                .max_by_key(|pre| pre.len())
-            else {
-                continue;
-            };
-            let tail = lower[matched_pre.len()..].trim_start_matches('-');
-            let Some((ver, stable, pre)) = parse_version_key(tail) else {
-                continue;
-            };
-            dirs.push(((ver, stable, pre, lower), path));
-        }
-    }
-    dirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    for (_, ext_dir) in dirs {
-        for sub in [
-            "",
-            "server",
-            "server/bin",
-            "bin",
-            "bundled/libs/bin",
-            "dist",
-        ] {
-            let candidate_dir = if sub.is_empty() {
-                ext_dir.clone()
-            } else {
-                ext_dir.join(sub)
-            };
-            if let Some(file) = resolve_in_dir(&candidate_dir, key)
-                && accept(&file)
-            {
-                return Some(file);
-            }
-        }
-        if let Ok(children) = fs::read_dir(&ext_dir) {
-            let mut subdirs: Vec<VersionEntry> = children
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .filter_map(|p| {
-                    let name = p.file_name()?.to_str()?.to_ascii_lowercase();
-                    let (ver, stable, pre) = parse_version_key(&name)?;
-                    Some(((ver, stable, pre, name), p))
-                })
-                .collect();
-            subdirs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            for (_, sub) in subdirs {
-                if let Some(file) = resolve_in_dir(&sub.join("bin"), key)
-                    && accept(&file)
-                {
-                    return Some(file);
-                }
-            }
-        }
-    }
-    None
 }
 
 fn resolve_in_dir(dir: &Path, key: &str) -> Option<PathBuf> {
@@ -1423,7 +1239,6 @@ struct Builtin {
     require_marker: bool,
     role: Role,
     priority: i32,
-    vscode: &'static [&'static str],
     aliases: &'static [&'static str],
 }
 
@@ -1447,7 +1262,6 @@ impl Builtin {
                 Role::Primary,
                 priority,
                 &[],
-                &[],
             )
         }
     }
@@ -1462,7 +1276,6 @@ const fn b(
     require_marker: bool,
     role: Role,
     priority: i32,
-    vscode: &'static [&'static str],
     aliases: &'static [&'static str],
 ) -> Builtin {
     Builtin {
@@ -1475,7 +1288,6 @@ const fn b(
         require_marker,
         role,
         priority,
-        vscode,
         aliases,
     }
 }
@@ -1517,58 +1329,58 @@ const BIOME_LANGS: &[(&str, &str)] = &[
 
 #[rustfmt::skip]
 const CURATED: &[Builtin] = &[
-    b("rust-analyzer", &["rust-analyzer"], &[("rs", "rust")], &["Cargo.toml"], false, Role::Primary, 100, &["rust-lang.rust-analyzer"], &[]),
-    b("gopls", &["gopls"], &[("go", "go")], &["go.work", "go.mod"], false, Role::Primary, 100, &["golang.go"], &[]),
-    b("basedpyright-langserver", &["basedpyright-langserver", "--stdio"], PYTHON, &["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"], false, Role::Primary, 100, &["detachhead.basedpyright"], &["basedpyright"]),
-    b("pyright-langserver", &["pyright-langserver", "--stdio"], PYTHON, &["pyrightconfig.json", "pyproject.toml", "setup.py", "requirements.txt"], false, Role::Primary, 90, &["ms-pyright.pyright"], &["pyright"]),
-    b("ty", &["ty", "server"], PYTHON, &["ty.toml", "pyproject.toml"], false, Role::Primary, 85, &["astral-sh.ty"], &[]),
-    b("pylsp", &["pylsp"], PYTHON, &["pyproject.toml", "setup.py"], false, Role::Primary, 70, &[], &[]),
-    b("jedi-language-server", &["jedi-language-server"], PYTHON, &["pyproject.toml", "setup.py"], false, Role::Primary, 60, &[], &[]),
-    b("ruff", &["ruff", "server"], PYTHON, &["ruff.toml", ".ruff.toml", "pyproject.toml"], false, Role::Auxiliary, 50, &["charliermarsh.ruff"], &[]),
-    b("vtsls", &["vtsls", "--stdio"], JS_TS, &["pnpm-workspace.yaml", "tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 100, &[], &[]),
-    b("typescript-language-server", &["typescript-language-server", "--stdio"], JS_TS, &["pnpm-workspace.yaml", "tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 90, &[], &["tsserver"]),
-    b("biome", &["biome", "lsp-proxy"], BIOME_LANGS, &["biome.json", "biome.jsonc"], true, Role::Auxiliary, 50, &["biomejs.biome"], &[]),
-    b("vscode-eslint-language-server", &["vscode-eslint-language-server", "--stdio"], JS_TS, &["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml"], true, Role::Auxiliary, 40, &["dbaeumer.vscode-eslint"], &["eslint"]),
-    b("clangd", &["clangd"], C_CPP, &["compile_commands.json", "CMakeLists.txt", ".clangd"], false, Role::Primary, 100, &["llvm-vs-code-extensions.vscode-clangd"], &[]),
-    b("postgres-language-server", &["postgres-language-server", "lsp-proxy"], &[("sql", "sql")], &["postgres-language-server.jsonc"], false, Role::Primary, 100, &["supabase.postgres-language-server"], &["postgres"]),
-    b("sqls", &["sqls"], &[("sql", "sql")], &[], false, Role::Primary, 90, &[], &[]),
-    b("sql-language-server", &["sql-language-server", "up", "--method", "stdio"], &[("sql", "sql")], &[], false, Role::Primary, 80, &[], &[]),
-    b("zls", &["zls"], &[("zig", "zig")], &["build.zig"], false, Role::Primary, 100, &["ziglang.vscode-zig"], &[]),
-    b("lua-language-server", &["lua-language-server"], &[("lua", "lua")], &[".luarc.json", ".luarc.jsonc"], false, Role::Primary, 100, &["sumneko.lua"], &["lua"]),
-    b("csharp-ls", &["csharp-ls"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 90, &[], &[]),
-    b("omnisharp", &["omnisharp", "--languageserver"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 80, &["ms-dotnettools.csharp"], &[]),
-    b("jdtls", &["jdtls"], &[("java", "java")], &["settings.gradle.kts", "settings.gradle", "pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 100, &["redhat.java"], &[]),
+    b("rust-analyzer", &["rust-analyzer"], &[("rs", "rust")], &["Cargo.toml"], false, Role::Primary, 100, &[]),
+    b("gopls", &["gopls"], &[("go", "go")], &["go.work", "go.mod"], false, Role::Primary, 100, &[]),
+    b("basedpyright-langserver", &["basedpyright-langserver", "--stdio"], PYTHON, &["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"], false, Role::Primary, 100, &["basedpyright"]),
+    b("pyright-langserver", &["pyright-langserver", "--stdio"], PYTHON, &["pyrightconfig.json", "pyproject.toml", "setup.py", "requirements.txt"], false, Role::Primary, 90, &["pyright"]),
+    b("ty", &["ty", "server"], PYTHON, &["ty.toml", "pyproject.toml"], false, Role::Primary, 85, &[]),
+    b("pylsp", &["pylsp"], PYTHON, &["pyproject.toml", "setup.py"], false, Role::Primary, 70, &[]),
+    b("jedi-language-server", &["jedi-language-server"], PYTHON, &["pyproject.toml", "setup.py"], false, Role::Primary, 60, &[]),
+    b("ruff", &["ruff", "server"], PYTHON, &["ruff.toml", ".ruff.toml", "pyproject.toml"], false, Role::Auxiliary, 50, &[]),
+    b("vtsls", &["vtsls", "--stdio"], JS_TS, &["pnpm-workspace.yaml", "tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 100, &[]),
+    b("typescript-language-server", &["typescript-language-server", "--stdio"], JS_TS, &["pnpm-workspace.yaml", "tsconfig.json", "jsconfig.json", "package.json"], false, Role::Primary, 90, &["tsserver"]),
+    b("biome", &["biome", "lsp-proxy"], BIOME_LANGS, &["biome.json", "biome.jsonc"], true, Role::Auxiliary, 50, &[]),
+    b("vscode-eslint-language-server", &["vscode-eslint-language-server", "--stdio"], JS_TS, &["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", ".eslintrc", ".eslintrc.js", ".eslintrc.cjs", ".eslintrc.json", ".eslintrc.yml", ".eslintrc.yaml"], true, Role::Auxiliary, 40, &["eslint"]),
+    b("clangd", &["clangd"], C_CPP, &["compile_commands.json", "CMakeLists.txt", ".clangd"], false, Role::Primary, 100, &[]),
+    b("postgres-language-server", &["postgres-language-server", "lsp-proxy"], &[("sql", "sql")], &["postgres-language-server.jsonc"], false, Role::Primary, 100, &["postgres"]),
+    b("sqls", &["sqls"], &[("sql", "sql")], &[], false, Role::Primary, 90, &[]),
+    b("sql-language-server", &["sql-language-server", "up", "--method", "stdio"], &[("sql", "sql")], &[], false, Role::Primary, 80, &[]),
+    b("zls", &["zls"], &[("zig", "zig")], &["build.zig"], false, Role::Primary, 100, &[]),
+    b("lua-language-server", &["lua-language-server"], &[("lua", "lua")], &[".luarc.json", ".luarc.jsonc"], false, Role::Primary, 100, &["lua"]),
+    b("csharp-ls", &["csharp-ls"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 90, &[]),
+    b("omnisharp", &["omnisharp", "--languageserver"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 80, &[]),
+    b("jdtls", &["jdtls"], &[("java", "java")], &["settings.gradle.kts", "settings.gradle", "pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 100, &[]),
     // Zed and mise use kotlin-lsp. Mason exposes JetBrains' upstream executable.
     Builtin {
         fallback: Some("intellij-server"),
-        ..b("kotlin-lsp", &["kotlin-lsp", "--stdio"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 105, &[], &["intellij-server"])
+        ..b("kotlin-lsp", &["kotlin-lsp", "--stdio"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 105, &["intellij-server"])
     },
-    b("kotlin-language-server", &["kotlin-language-server"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "build.gradle.kts"], false, Role::Primary, 100, &[], &[]),
-    b("sourcekit-lsp", &["sourcekit-lsp"], &[("swift", "swift")], &["Package.swift"], false, Role::Primary, 100, &[], &[]),
-    b("ruby-lsp", &["ruby-lsp"], &[("rb", "ruby")], &["Gemfile"], false, Role::Primary, 100, &["shopify.ruby-lsp"], &[]),
-    b("solargraph", &["solargraph", "stdio"], &[("rb", "ruby")], &["Gemfile"], false, Role::Primary, 80, &[], &[]),
-    b("intelephense", &["intelephense", "--stdio"], &[("php", "php")], &["composer.json"], false, Role::Primary, 100, &[], &[]),
-    b("phpactor", &["phpactor", "language-server"], &[("php", "php")], &["composer.json"], false, Role::Primary, 80, &[], &[]),
-    b("elixir-ls", &["elixir-ls"], &[("ex", "elixir"), ("exs", "elixir")], &["mix.exs"], false, Role::Primary, 90, &[], &[]),
-    b("nextls", &["nextls", "--stdio"], &[("ex", "elixir"), ("exs", "elixir")], &["mix.exs"], false, Role::Primary, 80, &[], &[]),
-    b("svelteserver", &["svelteserver", "--stdio"], &[("svelte", "svelte")], &["svelte.config.js", "svelte.config.ts", "package.json"], false, Role::Primary, 100, &[], &[]),
-    b("vue-language-server", &["vue-language-server", "--stdio"], &[("vue", "vue")], &["tsconfig.json", "package.json"], false, Role::Primary, 100, &[], &[]),
-    b("vscode-html-language-server", &["vscode-html-language-server", "--stdio"], &[("html", "html"), ("htm", "html")], &[], false, Role::Primary, 100, &[], &["html"]),
-    b("vscode-css-language-server", &["vscode-css-language-server", "--stdio"], &[("css", "css"), ("scss", "scss"), ("less", "less")], &[], false, Role::Primary, 100, &[], &["css"]),
-    b("vscode-json-language-server", &["vscode-json-language-server", "--stdio"], &[("json", "json"), ("jsonc", "jsonc")], &[], false, Role::Primary, 100, &[], &["json"]),
-    b("yaml-language-server", &["yaml-language-server", "--stdio"], &[("yaml", "yaml"), ("yml", "yaml")], &[], false, Role::Primary, 100, &[], &["yaml"]),
-    b("taplo", &["taplo", "lsp", "stdio"], &[("toml", "toml")], &[], false, Role::Primary, 100, &["tamasfe.even-better-toml"], &[]),
-    b("bash-language-server", &["bash-language-server", "start"], &[("sh", "shellscript"), ("bash", "shellscript")], &[], false, Role::Primary, 100, &[], &[]),
-    b("terraform-ls", &["terraform-ls", "serve"], &[("tf", "terraform"), ("tfvars", "terraform")], &[".terraform.lock.hcl"], false, Role::Primary, 100, &["hashicorp.terraform"], &[]),
-    b("nil", &["nil"], &[("nix", "nix")], &["flake.nix"], false, Role::Primary, 100, &[], &[]),
-    b("nixd", &["nixd"], &[("nix", "nix")], &["flake.nix"], false, Role::Primary, 90, &[], &[]),
-    b("docker-langserver", &["docker-langserver", "--stdio"], &[("dockerfile", "dockerfile")], &[], false, Role::Primary, 100, &[], &[]),
-    b("graphql-lsp", &["graphql-lsp", "server", "-m", "stream"], &[("graphql", "graphql"), ("gql", "graphql")], &[], false, Role::Primary, 100, &[], &[]),
-    b("protols", &["protols"], &[("proto", "proto")], &[], false, Role::Primary, 100, &[], &[]),
-    b("marksman", &["marksman", "server"], &[("md", "markdown")], &[], false, Role::Primary, 100, &[], &[]),
-    b("ocamllsp", &["ocamllsp"], &[("ml", "ocaml"), ("mli", "ocaml")], &["dune-project"], false, Role::Primary, 100, &[], &[]),
-    b("haskell-language-server-wrapper", &["haskell-language-server-wrapper", "--lsp"], &[("hs", "haskell")], &["stack.yaml", "cabal.project"], false, Role::Primary, 100, &[], &["hls"]),
-    b("dart", &["dart", "language-server", "--protocol=lsp"], &[("dart", "dart")], &["pubspec.yaml"], false, Role::Primary, 100, &[], &[]),
+    b("kotlin-language-server", &["kotlin-language-server"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "build.gradle.kts"], false, Role::Primary, 100, &[]),
+    b("sourcekit-lsp", &["sourcekit-lsp"], &[("swift", "swift")], &["Package.swift"], false, Role::Primary, 100, &[]),
+    b("ruby-lsp", &["ruby-lsp"], &[("rb", "ruby")], &["Gemfile"], false, Role::Primary, 100, &[]),
+    b("solargraph", &["solargraph", "stdio"], &[("rb", "ruby")], &["Gemfile"], false, Role::Primary, 80, &[]),
+    b("intelephense", &["intelephense", "--stdio"], &[("php", "php")], &["composer.json"], false, Role::Primary, 100, &[]),
+    b("phpactor", &["phpactor", "language-server"], &[("php", "php")], &["composer.json"], false, Role::Primary, 80, &[]),
+    b("elixir-ls", &["elixir-ls"], &[("ex", "elixir"), ("exs", "elixir")], &["mix.exs"], false, Role::Primary, 90, &[]),
+    b("nextls", &["nextls", "--stdio"], &[("ex", "elixir"), ("exs", "elixir")], &["mix.exs"], false, Role::Primary, 80, &[]),
+    b("svelteserver", &["svelteserver", "--stdio"], &[("svelte", "svelte")], &["svelte.config.js", "svelte.config.ts", "package.json"], false, Role::Primary, 100, &[]),
+    b("vue-language-server", &["vue-language-server", "--stdio"], &[("vue", "vue")], &["tsconfig.json", "package.json"], false, Role::Primary, 100, &[]),
+    b("vscode-html-language-server", &["vscode-html-language-server", "--stdio"], &[("html", "html"), ("htm", "html")], &[], false, Role::Primary, 100, &["html"]),
+    b("vscode-css-language-server", &["vscode-css-language-server", "--stdio"], &[("css", "css"), ("scss", "scss"), ("less", "less")], &[], false, Role::Primary, 100, &["css"]),
+    b("vscode-json-language-server", &["vscode-json-language-server", "--stdio"], &[("json", "json"), ("jsonc", "jsonc")], &[], false, Role::Primary, 100, &["json"]),
+    b("yaml-language-server", &["yaml-language-server", "--stdio"], &[("yaml", "yaml"), ("yml", "yaml")], &[], false, Role::Primary, 100, &["yaml"]),
+    b("taplo", &["taplo", "lsp", "stdio"], &[("toml", "toml")], &[], false, Role::Primary, 100, &[]),
+    b("bash-language-server", &["bash-language-server", "start"], &[("sh", "shellscript"), ("bash", "shellscript")], &[], false, Role::Primary, 100, &[]),
+    b("terraform-ls", &["terraform-ls", "serve"], &[("tf", "terraform"), ("tfvars", "terraform")], &[".terraform.lock.hcl"], false, Role::Primary, 100, &[]),
+    b("nil", &["nil"], &[("nix", "nix")], &["flake.nix"], false, Role::Primary, 100, &[]),
+    b("nixd", &["nixd"], &[("nix", "nix")], &["flake.nix"], false, Role::Primary, 90, &[]),
+    b("docker-langserver", &["docker-langserver", "--stdio"], &[("dockerfile", "dockerfile")], &[], false, Role::Primary, 100, &[]),
+    b("graphql-lsp", &["graphql-lsp", "server", "-m", "stream"], &[("graphql", "graphql"), ("gql", "graphql")], &[], false, Role::Primary, 100, &[]),
+    b("protols", &["protols"], &[("proto", "proto")], &[], false, Role::Primary, 100, &[]),
+    b("marksman", &["marksman", "server"], &[("md", "markdown")], &[], false, Role::Primary, 100, &[]),
+    b("ocamllsp", &["ocamllsp"], &[("ml", "ocaml"), ("mli", "ocaml")], &["dune-project"], false, Role::Primary, 100, &[]),
+    b("haskell-language-server-wrapper", &["haskell-language-server-wrapper", "--lsp"], &[("hs", "haskell")], &["stack.yaml", "cabal.project"], false, Role::Primary, 100, &["hls"]),
+    b("dart", &["dart", "language-server", "--protocol=lsp"], &[("dart", "dart")], &["pubspec.yaml"], false, Role::Primary, 100, &[]),
 ];
 
 fn builtins() -> impl Iterator<Item = &'static Builtin> {
@@ -1596,7 +1408,6 @@ fn builtin_catalog() -> BTreeMap<String, ServerSpec> {
                     priority: b.priority,
                     initialization_options: None,
                     enabled: true,
-                    vscode_extensions: b.vscode,
                     aliases: b.aliases,
                 },
             )
@@ -1996,74 +1807,8 @@ mod tests {
     }
 
     #[test]
-    fn discovers_semver_vscode_extensions_and_platform_executables() {
-        let tmp = TempDir::new("ext");
-        let home = tmp.0.join("home");
-        let proj = tmp.0.join("proj");
-        fs::create_dir_all(&proj).unwrap();
-
-        // 1.10.0 must beat 1.9.0 (lexicographic sort would fail here!).
-        let old_ext = home
-            .join(".vscode")
-            .join("extensions")
-            .join("acme.demo-1.9.0")
-            .join("server");
-        let new_ext = home
-            .join(".cursor")
-            .join("extensions")
-            .join("acme.demo-1.10.0")
-            .join("server");
-        make_exe(&old_ext, "demo-lsp");
-        let newer = make_exe(&new_ext, "demo-lsp");
-
-        let env = Env {
-            home: Some(home.clone()),
-            scan_tool_dirs: true,
-            ..Env::default()
-        };
-        let found = find_in_tool_dirs("demo-lsp", &["acme.demo"], &env, &|_| true).unwrap();
-        assert_eq!(found, newer);
-
-        // Check extension sorting edge cases: hyphen in extension id, bare numeric subdirs,
-        // numeric prerelease segments (`rc.10` > `rc.9`), and incompatible platform exclusion.
-        let wrong_plat = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-            "win32-x64"
-        } else {
-            "linux-arm64"
-        };
-        let ext_base = home.join(".vscode").join("extensions");
-        make_exe(
-            &ext_base.join("acme.tool-2-1.9.0").join("9.0.0").join("bin"),
-            "tool2",
-        );
-        let good_tool2 = make_exe(
-            &ext_base
-                .join("acme.tool-2-1.10.0")
-                .join("10.0.0")
-                .join("bin"),
-            "tool2",
-        );
-        make_exe(
-            &ext_base
-                .join(format!("acme.tool-2-2.0.0-{wrong_plat}"))
-                .join("bin"),
-            "tool2",
-        );
-        assert_eq!(
-            find_in_tool_dirs("tool2", &["acme.tool-2"], &env, &|_| true).unwrap(),
-            good_tool2
-        );
-        make_exe(&ext_base.join("acme.pre-1.0.0-rc.9").join("bin"), "pre-lsp");
-        let rc10 = make_exe(
-            &ext_base.join("acme.pre-1.0.0-rc.10").join("bin"),
-            "pre-lsp",
-        );
-        assert_eq!(
-            find_in_tool_dirs("pre-lsp", &["acme.pre"], &env, &|_| true).unwrap(),
-            rc10
-        );
-
-        // Platform checks: Windows .cmd vs Unix 0o644 non-executable rejection.
+    fn checks_platform_executables() {
+        let tmp = TempDir::new("bin");
         let bin = tmp.0.join("bin");
         fs::create_dir_all(&bin).unwrap();
         #[cfg(windows)]

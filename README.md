@@ -73,7 +73,7 @@ Configure `structured-tools` **once** as an MCP server—it automatically discov
 2. **Layered JSON config:** User global config (`STRUCTURED_TOOLS_CONFIG`, `%APPDATA%\structured-tools\config.json` on Windows, or `$XDG_CONFIG_HOME/structured-tools/config.json` / `~/.config/structured-tools/config.json` on Unix), merged with project-local `.structured-tools.json`.
 3. **Repo-local binaries (opt-in only):** `node_modules/.bin`, `.venv/bin` (`.venv\Scripts` on Windows), and `venv/...` are searched **only** when `"allow_project_bins": true` is explicitly set in config.
 4. **System `PATH`** (absolute entries only).
-5. **Common user tool & IDE extension directories:** Neovim Mason, `~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, global npm/pnpm/bun/yarn bins, and VS Code / Cursor / Windsurf / VSCodium extension directories.
+5. **Common user tool directories:** Neovim Mason, `~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, and global npm/pnpm/bun/yarn bins. The broker and proxy skip IDE extension directories unless you explicitly add them to `PATH` or `extra_paths`.
 6. **Live proxied editor sessions:** Any custom language server launched by an editor through `structured-tools lsp -- <server>` is automatically adopted for its open files and sibling files of the same extension—even with zero config.
 
 #### Built-in catalog & multi-LSP support
@@ -283,7 +283,7 @@ Every mutation is serialized inside the broker and fully validated before anythi
 | --- | --- |
 | `STRUCTURED_TOOLS_<SERVER>` | Override the executable for any language server (absolute file path, e.g. `STRUCTURED_TOOLS_RUST_ANALYZER`). |
 | `STRUCTURED_TOOLS_CONFIG` | Path to a global JSON config file (overrides the default OS config path). |
-| `STRUCTURED_TOOLS_NO_TOOL_DIRS` | When set, disables scanning common user tool and IDE extension directories. |
+| `STRUCTURED_TOOLS_NO_TOOL_DIRS` | When set, disables discovery in common user tool directories. |
 | `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout in seconds before global MCP mode drops an unused project broker connection (default `600`; `0` disables). Dropping the connection shuts down the broker if that agent was its last client. |
 | `STRUCTURED_TOOLS_MAX_PROJECTS` | Maximum concurrently connected project brokers kept open by one global MCP client (default `8`). |
 | `STRUCTURED_TOOLS_TIMEOUT_SECS` | Per-request timeout in seconds for MCP queries (`1`–`90`, default `40`). |
@@ -309,7 +309,7 @@ Run `python3 scripts/sync_catalog.py` with Python 3.11+ to refresh the generated
 
 The generator matches executables from [Mason's LSP packages](https://github.com/mason-org/mason-registry) ([Apache-2.0](https://github.com/mason-org/mason-registry/blob/main/LICENSE)) to commands in [Helix's languages.toml](https://github.com/helix-editor/helix/blob/master/languages.toml) ([MPL-2.0](https://github.com/helix-editor/helix/blob/master/LICENSE)). It imports arguments, language IDs, literal filenames, extensions and root markers. It skips wildcard patterns, installation recipes and editor-specific settings. A few explicit mappings cover launchers that Helix leaves disabled by default.
 
-The generator excludes server IDs in the curated table. Use that table for alternate executable names such as Kotlin's, auxiliary roles, required markers and IDE extension directories. Regenerate after adding a curated entry. User and trusted project overrides apply after both tables.
+The generator excludes server IDs in the curated table. Use that table for alternate executable names such as Kotlin's, auxiliary roles and required markers. Regenerate after adding a curated entry. User and trusted project overrides apply after both tables.
 
 ### Running checks
 

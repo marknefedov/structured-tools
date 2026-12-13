@@ -1129,6 +1129,46 @@ fn global_multi_project() {
     assert_eq!(h_rel["pid"], hb["pid"]);
 }
 
+fn discovery_ignores_editor_extensions() {
+    let tmp = TempDir::new("discovery");
+    let root = tmp.0.join("project");
+    let home = tmp.0.join("home");
+    fs::create_dir_all(&root).unwrap();
+    let install = |dir: &str, name: &str| {
+        let bin = home.join(dir);
+        fs::create_dir_all(&bin).unwrap();
+        fs::copy(
+            env::current_exe().unwrap(),
+            bin.join(format!("{name}{}", env::consts::EXE_SUFFIX)),
+        )
+        .unwrap();
+    };
+    install(
+        ".vscode/extensions/llvm-vs-code-extensions.vscode-clangd-1.0.0/bin",
+        "clangd",
+    );
+    install(".cargo/bin", "rust-analyzer");
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
+        scrub_command(&mut cmd, &tmp.0, &home);
+        cmd.env_remove("STRUCTURED_TOOLS_NO_TOOL_DIRS")
+            .current_dir(&root);
+        cmd
+    };
+    let mut cmd = command();
+    cmd.arg("--root").arg(&root);
+    let mut client = Client::spawn_cmd(cmd, true);
+    client.mcp_init(false);
+    let status = call_tool(&mut client, "status", json!({}), false);
+    let available = status["available"].as_array().unwrap();
+    assert_eq!(available.len(), 1, "{available:?}");
+    assert_eq!(available[0]["name"], "rust-analyzer");
+
+    let proxy = command().args(["lsp", "--", "clangd"]).output().unwrap();
+    assert!(!proxy.status.success());
+    assert!(String::from_utf8_lossy(&proxy.stderr).contains("cannot find clangd"));
+}
+
 fn sandbox_and_trust() {
     let tmp = TempDir::new("sandbox");
     let exe = env::current_exe().unwrap();
@@ -1915,6 +1955,7 @@ fn main() {
     tools(&root);
     polyglot_and_multi_lsp();
     global_multi_project();
+    discovery_ignores_editor_extensions();
     sandbox_and_trust();
     editor_adoption();
     executable_mismatch_warnings();
