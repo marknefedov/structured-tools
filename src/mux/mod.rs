@@ -4,24 +4,47 @@ mod agent;
 mod group;
 use crate::{
     Result, broker,
-    lsp::{self, discover_project_root, file_path, read_frame_bytes_sync},
+    lsp::{self, MAX_FRAME_BYTES, discover_project_root, file_path, read_frame_bytes_sync},
     registry::{Registry, find_executable, resolve_command_path, user_home},
 };
 pub use agent::Pool;
-use group::{Group, Peer};
+use group::{Group, GroupSpec, Peer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::{self, Sender};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{interval, timeout};
+
+const STREAM_LSP: u8 = 1;
+const STREAM_STDERR: u8 = 2;
+
+fn read_exact_or_eof(input: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
+    let mut read = 0;
+    while read < buf.len() {
+        match input.read(&mut buf[read..]) {
+            Ok(0) if read == 0 => return Ok(false),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated broker packet header",
+                ));
+            }
+            Ok(n) => read += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
 
 pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
     let program = Path::new(&command[0]);
@@ -59,17 +82,60 @@ pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
         let _ = io::copy(&mut io::stdin().lock(), &mut tx);
         let _ = tx.shutdown(Shutdown::Write);
     });
+    // Forward server stderr on a dedicated bounded channel so a slow or unread stderr
+    // pipe never blocks LSP frames on stdout.
+    let (err_tx, err_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+    let (err_done_tx, err_done_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut stderr = io::stderr().lock();
+        while let Ok(chunk) = err_rx.recv() {
+            if stderr.write_all(&chunk).is_err() || stderr.flush().is_err() {
+                break;
+            }
+        }
+        let _ = err_done_tx.send(());
+    });
     // Stdout may be line-buffered. Flush even when a frame ends without LF.
     let mut output = io::stdout().lock();
-    let mut buf = [0; 65536];
-    loop {
-        let n = conn.read(&mut buf)?;
-        if n == 0 {
-            return Ok(());
+    let mut header = [0u8; 5];
+    let mut lsp_buf = Vec::new();
+    let result: Result<()> = loop {
+        match read_exact_or_eof(&mut conn, &mut header) {
+            Ok(false) => break Ok(()),
+            Ok(true) => {}
+            Err(err) => break Err(err.into()),
         }
-        output.write_all(&buf[..n])?;
-        output.flush()?;
-    }
+        let kind = header[0];
+        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        if len > MAX_FRAME_BYTES {
+            break Err("broker packet exceeds 16 MiB".into());
+        }
+        match kind {
+            STREAM_LSP => {
+                lsp_buf.resize(len, 0);
+                if let Err(err) = conn.read_exact(&mut lsp_buf) {
+                    break Err(err.into());
+                }
+                if let Err(err) = write!(output, "Content-Length: {}\r\n\r\n", lsp_buf.len())
+                    .and_then(|()| output.write_all(&lsp_buf))
+                    .and_then(|()| output.flush())
+                {
+                    break Err(err.into());
+                }
+            }
+            STREAM_STDERR => {
+                let mut chunk = vec![0u8; len];
+                if let Err(err) = conn.read_exact(&mut chunk) {
+                    break Err(err.into());
+                }
+                let _ = err_tx.try_send(chunk);
+            }
+            _ => break Err(format!("invalid broker stream tag {kind}").into()),
+        }
+    };
+    drop(err_tx);
+    let _ = err_done_rx.recv_timeout(Duration::from_millis(200));
+    result
 }
 
 pub(super) fn same_executable(a: &OsStr, b: &OsStr) -> bool {
@@ -99,12 +165,14 @@ pub(super) fn command_starts_with(a: &[OsString], prefix: &[OsString]) -> bool {
 
 type Id = u64;
 type Out = Sender<Value>;
+type StderrOut = Sender<Arc<Vec<u8>>>;
 enum Event {
-    Connect(Id, Out, Value, Vec<OsString>),
+    Connect(Id, Out, StderrOut, Value, Vec<OsString>),
     Action(Box<dyn FnOnce(&mut Router) + Send>),
     Client(Id, Value),
     Disconnect(Id),
     Server(Id, Value),
+    ServerStderr(Id, Arc<Vec<u8>>),
     Stopped(Id, String),
     Shutdown,
 }
@@ -124,6 +192,19 @@ async fn write_frame(output: &mut (impl AsyncWrite + Unpin), value: Value) -> Re
     Ok(())
 }
 
+async fn write_packet(output: &mut (impl AsyncWrite + Unpin), kind: u8, data: &[u8]) -> Result<()> {
+    let len = u32::try_from(data.len()).map_err(|_| "broker packet exceeds u32::MAX")?;
+    let mut header = [0u8; 5];
+    header[0] = kind;
+    header[1..].copy_from_slice(&len.to_be_bytes());
+    timeout(Duration::from_secs(10), async {
+        output.write_all(&header).await?;
+        output.write_all(data).await
+    })
+    .await??;
+    Ok(())
+}
+
 impl Handle {
     pub async fn session(self, stream: TcpStream, command: Vec<OsString>) -> Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -137,9 +218,10 @@ impl Handle {
                 && init["params"].is_object(),
             "invalid initialize"
         );
-        let (tx, mut rx) = mpsc::channel(128);
+        let (tx, mut rx) = mpsc::channel(1024);
+        let (stderr_tx, mut stderr_rx) = mpsc::channel::<Arc<Vec<u8>>>(64);
         self.0
-            .send(Event::Connect(id, tx, init, command))
+            .send(Event::Connect(id, tx, stderr_tx, init, command))
             .await
             .map_err(|_| "router stopped")?;
         let read = async {
@@ -152,10 +234,34 @@ impl Handle {
             }
         };
         let write = async {
-            while let Some(msg) = rx.recv().await {
-                write_frame(&mut output, msg).await?;
+            let mut stderr_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    msg = rx.recv() => match msg {
+                        Some(msg) => {
+                            let data = serde_json::to_vec(&msg)?;
+                            write_packet(&mut output, STREAM_LSP, &data).await?;
+                        }
+                        None => {
+                            while let Ok(chunk) = stderr_rx.try_recv() {
+                                if !chunk.is_empty() {
+                                    let _ = write_packet(&mut output, STREAM_STDERR, &chunk).await;
+                                }
+                            }
+                            return Ok(());
+                        }
+                    },
+                    chunk = stderr_rx.recv(), if stderr_open => match chunk {
+                        Some(chunk) => {
+                            if !chunk.is_empty() {
+                                write_packet(&mut output, STREAM_STDERR, &chunk).await?;
+                            }
+                        }
+                        None => stderr_open = false,
+                    }
+                }
             }
-            Ok(())
         };
         let result = tokio::select! { r = read => r, r = write => r };
         let _ = self.0.send(Event::Disconnect(id)).await;
@@ -180,7 +286,7 @@ impl Hub {
             loop {
                 tokio::select! {
                     event = rx.recv() => match event {
-                        Some(Event::Connect(id, out, init, command)) => router.connect(id, out, init, command),
+                        Some(Event::Connect(id, out, stderr, init, command)) => router.connect(id, out, stderr, init, command),
                         Some(Event::Action(f)) => f(&mut router),
                         Some(Event::Disconnect(id)) => router.disconnect(id),
                         Some(Event::Client(id, msg)) => router.client(id, msg),
@@ -196,6 +302,9 @@ impl Hub {
                                 router.notify_executable_mismatches(gid);
                             }
                         }
+                        Some(Event::ServerStderr(gid, chunk)) => if let Some(group) = router.groups.get(&gid) {
+                            group.stderr(chunk);
+                        },
                         Some(Event::Stopped(gid, reason)) => if let Some(mut group) = router.groups.remove(&gid) {
                             group.stopped(&reason);
                         },
@@ -233,12 +342,23 @@ struct Router {
 }
 
 impl Router {
-    fn connect(&mut self, id: Id, out: Out, mut init: Value, command: Vec<OsString>) {
+    fn connect(
+        &mut self,
+        id: Id,
+        out: Out,
+        stderr: StderrOut,
+        mut init: Value,
+        command: Vec<OsString>,
+    ) {
         let request_id = init["id"].take();
         let params = &mut init["params"];
         params["processId"] = json!(std::process::id());
-        params.as_object_mut().unwrap().remove("workDoneToken");
-        let mut peer = Peer::new(out, request_id);
+        let init_token = params
+            .as_object_mut()
+            .unwrap()
+            .remove("workDoneToken")
+            .filter(|v| !v.is_null());
+        let mut peer = Peer::new(out, stderr, request_id);
         if let Some(gid) = self
             .groups
             .values()
@@ -271,6 +391,7 @@ impl Router {
             params.take(),
             false,
             workspace_root.clone(),
+            init_token.map(|token| (id, token)),
         ) {
             Ok(gid) => {
                 let mut name = None;
@@ -314,6 +435,7 @@ impl Router {
         params: Value,
         private: bool,
         workspace_root: PathBuf,
+        init_token: Option<(Id, Value)>,
     ) -> Result<Id> {
         self.next += 1;
         let gid = self.next;
@@ -325,6 +447,7 @@ impl Router {
         let task = async move {
             let mut input = BufReader::new(child.inner.stdout.take().unwrap());
             let mut output = child.inner.stdin.take().unwrap();
+            let mut stderr = child.inner.stderr.take().unwrap();
             let events = tx.clone();
             let mut reader = tokio::spawn(async move {
                 loop {
@@ -337,6 +460,19 @@ impl Router {
                     }
                     if events.send(Event::Server(gid, msg)).await.is_err() {
                         return "router stopped".to_owned();
+                    }
+                }
+            });
+            let err_events = tx.clone();
+            let mut stderr_reader = tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match stderr.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            let _ = err_events
+                                .try_send(Event::ServerStderr(gid, Arc::new(buf[..n].to_vec())));
+                        }
                     }
                 }
             });
@@ -353,6 +489,8 @@ impl Router {
             };
             reader.abort();
             drop(rx);
+            let _ = timeout(Duration::from_millis(50), &mut stderr_reader).await;
+            stderr_reader.abort();
             let _ = tx.send(Event::Stopped(gid, reason)).await;
             let _ = write_frame(&mut output, json!({"jsonrpc":"2.0","method":"exit"})).await;
             drop(output);
@@ -367,7 +505,18 @@ impl Router {
         self.tasks.spawn(task);
         self.groups.insert(
             gid,
-            Group::new(gid, out, command, pid, params, private, workspace_root),
+            Group::new(
+                gid,
+                out,
+                GroupSpec {
+                    command,
+                    pid,
+                    params,
+                    private,
+                    workspace_root,
+                    init_token,
+                },
+            ),
         );
         Ok(gid)
     }
@@ -389,11 +538,15 @@ impl Router {
             return;
         }
         if group.must_split(id, &msg) {
+            if group.has_unsynced(id) {
+                group.detach(id);
+                return;
+            }
             let params = group.params.clone();
             let workspace_root = group.workspace_root.clone();
             let peer = group.migrate(id, msg);
             let command = group.command.clone();
-            if let Ok(gid) = self.start(command, params, true, workspace_root) {
+            if let Ok(gid) = self.start(command, params, true, workspace_root, None) {
                 self.groups.get_mut(&gid).unwrap().attach(id, peer);
             }
         } else {

@@ -68,7 +68,7 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
     #[cfg(not(unix))]
     builder.recursive(true).create(&dir)?;
     let mut hash = DefaultHasher::new();
-    (root, VERSION, 4).hash(&mut hash);
+    (root, VERSION, 5).hash(&mut hash);
     Ok(dir.join(format!("{:016x}.addr", hash.finish())))
 }
 

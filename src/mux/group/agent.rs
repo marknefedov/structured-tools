@@ -1,6 +1,6 @@
 //! Agent state is owned by a Group, alongside editor versions and callbacks.
 //! Temporary disk opens only exist while at least one query uses them.
-use super::{Group, Id, notification, response};
+use super::{Group, Id, OpenDocument, notification, response};
 use crate::{
     Result, error,
     lsp::{MAX_SOURCE_BYTES, PositionEncoding, file_path, simplified, uri_key},
@@ -155,16 +155,25 @@ impl Group {
         PositionEncoding::from_capabilities(self.result.as_ref())
     }
 
-    pub fn document(&self, uri: &str) -> Option<&Value> {
-        self.peers
+    pub fn document(&self, uri: &str) -> Option<OpenDocument<'_>> {
+        if self
+            .peers
             .values()
-            .find_map(|p| p.open.get(uri).map(|m| &m["params"]["textDocument"]))
+            .any(|p| p.desynced.contains(uri) || p.open.get(uri).is_some_and(|doc| !doc.synced))
+        {
+            return Some(OpenDocument::Unsynced);
+        }
+        self.peers.values().find_map(|p| {
+            p.open
+                .get(uri)
+                .map(|d| OpenDocument::Synced(&d.msg["params"]["textDocument"]))
+        })
     }
 
     pub fn owners<'a>(&'a self, uri: &'a str) -> impl Iterator<Item = Id> + 'a {
         self.peers
             .iter()
-            .filter(move |(_, p)| p.open.contains_key(uri))
+            .filter(move |(_, p)| p.open.contains_key(uri) || p.desynced.contains(uri))
             .map(|(&id, _)| id)
     }
 
@@ -182,16 +191,26 @@ impl Group {
     }
 
     fn snapshot(&self, mut src: Source) -> Result<Source> {
-        if let Some(doc) = self.document(&src.uri) {
-            let text = doc["text"].as_str().ok_or("missing editor text")?;
-            ensure!(
-                text.len() as u64 <= MAX_SOURCE_BYTES,
-                "editor buffer exceeds 4 MiB"
-            );
-            ensure!(
-                text == *src.text,
-                "editor state changed during lookup, retry"
-            );
+        match self.document(&src.uri) {
+            Some(OpenDocument::Unsynced) => {
+                return Err(format!(
+                    "editor buffer for {} is out of sync with proxy; save or reopen the file",
+                    src.uri
+                )
+                .into());
+            }
+            Some(OpenDocument::Synced(doc)) => {
+                let text = doc["text"].as_str().ok_or("missing editor text")?;
+                ensure!(
+                    text.len() as u64 <= MAX_SOURCE_BYTES,
+                    "editor buffer exceeds 4 MiB"
+                );
+                ensure!(
+                    text == *src.text,
+                    "editor state changed during lookup, retry"
+                );
+            }
+            None => {}
         }
         src.group = self.gid;
         src.revision = self.agent.revision;
@@ -263,28 +282,40 @@ impl Group {
         self.next += 1;
         let id = self.next;
         if !uri.is_empty() {
-            if let Some(doc) = self.document(&uri) {
-                if doc["text"].as_str() != Some(q.source.text.as_str()) {
-                    let _ = reply.send(Err("editor state changed during lookup, retry".into()));
+            match self.document(&uri) {
+                Some(OpenDocument::Unsynced) => {
+                    let _ = reply.send(Err(
+                        "editor buffer is out of sync with proxy; save or reopen the file".into(),
+                    ));
                     return;
                 }
-                if q.params["textDocument"].is_object() {
-                    q.params["textDocument"]["uri"] = doc["uri"].clone();
+                Some(OpenDocument::Synced(doc)) => {
+                    if doc["text"].as_str() != Some(q.source.text.as_str()) {
+                        let _ = reply.send(Err("editor state changed during lookup, retry".into()));
+                        return;
+                    }
+                    if q.params["textDocument"].is_object() {
+                        q.params["textDocument"]["uri"] = doc["uri"].clone();
+                    }
                 }
-            } else if let Some(text) = self.agent.temporary.get(&uri) {
-                if text != &q.source.text {
-                    let _ = reply.send(Err("file changed during another query, retry".into()));
-                    return;
+                None => {
+                    if let Some(text) = self.agent.temporary.get(&uri) {
+                        if text != &q.source.text {
+                            let _ =
+                                reply.send(Err("file changed during another query, retry".into()));
+                            return;
+                        }
+                    } else {
+                        self.upstream(notification(
+                            "textDocument/didOpen",
+                            json!({"textDocument":{
+                                "uri":uri,"languageId":q.source.language_id,"version":id,"text":q.source.text.as_str()
+                            }}),
+                        ));
+                        self.versions.insert(uri.clone(), json!(id));
+                        self.agent.temporary.insert(uri.clone(), q.source.text);
+                    }
                 }
-            } else {
-                self.upstream(notification(
-                    "textDocument/didOpen",
-                    json!({"textDocument":{
-                        "uri":uri,"languageId":q.source.language_id,"version":id,"text":q.source.text.as_str()
-                    }}),
-                ));
-                self.versions.insert(uri.clone(), json!(id));
-                self.agent.temporary.insert(uri.clone(), q.source.text);
             }
         }
         let version = if uri.is_empty() {
@@ -449,7 +480,7 @@ impl Group {
             let doc = &mut change["textDocument"];
             let uri = doc["uri"].as_str().unwrap();
             if let Some(open) = peer.open.get(&uri_key(uri)) {
-                let editor_doc = &open["params"]["textDocument"];
+                let editor_doc = &open.msg["params"]["textDocument"];
                 *doc = json!({"uri":editor_doc["uri"],"version":editor_doc["version"]});
             }
             changes.insert(
