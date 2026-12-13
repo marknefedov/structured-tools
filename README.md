@@ -73,11 +73,10 @@ Configure `structured-tools` **once** as an MCP server—it automatically discov
 2. **Layered JSON config:** User global config (`STRUCTURED_TOOLS_CONFIG`, `%APPDATA%\structured-tools\config.json` on Windows, or `$XDG_CONFIG_HOME/structured-tools/config.json` / `~/.config/structured-tools/config.json` on Unix), merged with project-local `.structured-tools.json`.
 3. **Repo-local binaries (opt-in only):** `node_modules/.bin`, `.venv/bin` (`.venv\Scripts` on Windows), and `venv/...` are searched **only** when `"allow_project_bins": true` is explicitly set in config.
 4. **System `PATH`** (absolute entries only).
-5. **Common user tool directories:** Neovim Mason, `~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, and global npm/pnpm/bun/yarn bins. The broker and proxy skip IDE extension directories unless you explicitly add them to `PATH` or `extra_paths`.
-6. **Live proxied editor sessions:** Any custom language server launched by an editor through `structured-tools lsp -- <server>` is automatically adopted for its open files and sibling files of the same extension—even with zero config.
+5. **Common user tool directories:** Mason, `~/.cargo/bin`, `~/go/bin`, `~/.local/bin`, and global npm/pnpm/bun/yarn bins.
 
 #### Built-in catalog & multi-LSP support
-The [built-in registry](src/registry/catalog.rs) ships with `structured-tools`. Discovery is offline. The MCP `status` tool lists enabled servers whose executables it can find. Your editor or package manager handles installation and updates.
+`structured-tools` uses its [built-in registry](src/registry/catalog.rs) to find installed language servers offline. Run the MCP `status` tool to see which enabled servers it found.
 
 - **Monorepo sub-project roots:** Servers declare `root_markers` (e.g. `Cargo.toml`, `tsconfig.json`, `pyproject.toml`, `go.mod`) so `backend/` and `frontend/` initialize against their own sub-project roots inside one broker.
 - **Multiple LSPs per extension:** Each server has a `role` of `"primary"` (default) or `"auxiliary"` (e.g. linters such as `ruff`, `biome`, `vscode-eslint-language-server`). Navigation and editing tools route to the highest-priority primary server, while `diagnostics` and `code_actions` automatically merge results across primary and auxiliary servers. Pass the optional `"server"` argument to any file tool to target a specific server.
