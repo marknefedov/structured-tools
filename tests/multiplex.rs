@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 fn send(mut message: Value) {
@@ -117,8 +117,12 @@ impl Agent {
         cmd.args(["--root"])
             .arg(root)
             .env(
-                if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+                if cfg!(windows) { "TMP" } else { "TMPDIR" },
                 root.parent().unwrap(),
+            )
+            .env(
+                if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+                root.parent().unwrap().join("home"),
             )
             .env(
                 "STRUCTURED_TOOLS_RUST_ANALYZER",
@@ -230,16 +234,34 @@ fn position(line: u32) -> Value {
 fn scenario(name: &str, run: fn(&Path, &Path)) {
     println!("testing {name}");
     let root = env::temp_dir().join(format!(
-        "structured tools test {:016x}",
-        getrandom::u64().unwrap()
+        "structured tools test {:x}-{:x}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     fs::create_dir(&root).unwrap();
+    let home = root.join("home");
+    fs::create_dir(&home).unwrap();
     let project = root.join("project");
     fs::create_dir(&project).unwrap();
     fs::write(project.join("lib.rs"), ORIGINAL).unwrap();
-    let state = root.join(".structured-tools");
+    #[cfg(unix)]
+    let state = root.join(format!("structured-tools-{}", unsafe { libc::geteuid() }));
+    #[cfg(not(unix))]
+    let state = root.join("structured-tools");
     run(&project, &state);
     wait_empty(&state);
+    assert!(
+        fs::read_dir(home).unwrap().next().is_none(),
+        "broker wrote to the home directory"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(state.symlink_metadata().unwrap().mode() & 0o777, 0o700);
+    }
     wait_for(|| fs::remove_dir_all(&root).is_ok());
 }
 

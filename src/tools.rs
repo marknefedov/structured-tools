@@ -1,11 +1,8 @@
-use crate::mux::Pool;
-use anyhow::{Context, Result, bail, ensure};
+use crate::{Error, Result, edits, mux::Pool, symbols};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use url::Url;
-
-use crate::{edits, symbols};
 
 const TOOLS: &[(&str, &str, &str)] = &[
     (
@@ -246,7 +243,7 @@ fn language(path: &Path) -> Result<Language> {
         "cc" | "cpp" | "cxx" | "hpp" | "h" | "hh" | "hxx" => ("cpp", "clangd"),
         "zig" => ("zig", "zls"),
         "lua" => ("lua", "lua-language-server"),
-        _ => bail!("no language server configured for .{ext}"),
+        _ => return Err(format!("no language server configured for .{ext}").into()),
     };
     let args: &[&str] = match server {
         "pyright-langserver" | "typescript-language-server" => &["--stdio"],
@@ -255,27 +252,137 @@ fn language(path: &Path) -> Result<Language> {
     Ok(Language { id, server, args })
 }
 
+pub fn simplified(path: &Path) -> &Path {
+    #[cfg(windows)]
+    if let Some(s) = path.to_str()
+        && let Some(rest) = s.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return Path::new(rest);
+    }
+    path
+}
+
+fn push_percent_encoded(out: &mut String, bytes: &[u8]) {
+    for &b in bytes {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-'
+                    | b'_'
+                    | b'.'
+                    | b'~'
+                    | b':'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b'@'
+            )
+        {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+}
+
 pub fn file_uri(path: &Path) -> Result<String> {
-    let url = Url::from_file_path(dunce::simplified(path))
-        .map_err(|_| anyhow::anyhow!("invalid file path: {}", path.display()))?;
-    Ok(normalize_drive(url.as_str()))
+    let path = simplified(path);
+    ensure!(path.is_absolute(), "invalid file path: {}", path.display());
+    let mut uri = String::from("file://");
+    #[cfg(windows)]
+    {
+        let s = path
+            .to_str()
+            .ok_or_else(|| format!("invalid file path: {}", path.display()))?;
+        let bytes = s.as_bytes();
+        ensure!(
+            bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':'),
+            "invalid file path: {}",
+            path.display()
+        );
+        uri.push('/');
+        uri.push((bytes[0] as char).to_ascii_lowercase());
+        uri.push(':');
+        push_percent_encoded(&mut uri, s[2..].replace('\\', "/").as_bytes());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        push_percent_encoded(&mut uri, path.as_os_str().as_bytes());
+    }
+    Ok(uri)
+}
+
+pub fn file_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("file://"))
+        .map(|_| &uri[7..])?
+        .split(['?', '#'])
+        .next()?;
+    let (host, raw) = rest.split_once('/')?;
+    if (!host.is_empty() && !host.eq_ignore_ascii_case("localhost")) || raw.starts_with('/') {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len() + 1);
+    #[cfg(unix)]
+    decoded.push(b'/');
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = if bytes[i] == b'%' {
+            let hi = (*bytes.get(i + 1)? as char).to_digit(16)? as u8;
+            let lo = (*bytes.get(i + 2)? as char).to_digit(16)? as u8;
+            i += 3;
+            (hi << 4) | lo
+        } else {
+            i += 1;
+            bytes[i - 1]
+        };
+        if b == 0 {
+            return None;
+        }
+        decoded.push(b);
+    }
+    #[cfg(windows)]
+    {
+        let s = String::from_utf8(decoded).ok()?;
+        let b = s.as_bytes();
+        if !b.first().is_some_and(u8::is_ascii_alphabetic)
+            || b.get(1) != Some(&b':')
+            || b.get(2) != Some(&b'/')
+        {
+            return None;
+        }
+        Some(PathBuf::from(s.replace('/', "\\")))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+    }
 }
 
 // A worktree may be opened through a symlink, junction or a different
 // spelling of the drive. Preserve the editor URI on the wire, but key the
 // existing local document by the same canonical path as the MCP snapshot.
 pub fn uri_key(uri: &str) -> String {
-    let normalized = normalize_drive(uri);
-    if normalized.starts_with("file:///")
-        && !normalized.starts_with("file:////")
-        && let Ok(url) = Url::parse(&normalized)
-        && let Ok(path) = url.to_file_path()
+    if let Some(path) = file_path(uri)
         && let Ok(path) = path.canonicalize()
         && let Ok(key) = file_uri(&path)
     {
         return key;
     }
-    normalized
+    normalize_drive(uri)
 }
 
 // rust-analyzer lowercases drive letters. Editors also use percent-encoded colons.
@@ -309,8 +416,10 @@ pub struct Query {
     pub source: Source,
 }
 
-pub fn project_file(root: &Path, path: &Path) -> Result<std::path::PathBuf> {
-    let path = path.canonicalize().context("resolving file")?;
+pub fn project_file(root: &Path, path: &Path) -> Result<PathBuf> {
+    let path = path
+        .canonicalize()
+        .map_err(|e| Error::from(e).context("resolving file"))?;
     ensure!(
         path.starts_with(root) && path.is_file(),
         "expected a file inside the project"
@@ -322,10 +431,8 @@ pub fn project_file(root: &Path, path: &Path) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
-pub fn uri_path(root: &Path, uri: &str) -> Result<std::path::PathBuf> {
-    let path = Url::parse(uri)?
-        .to_file_path()
-        .map_err(|_| anyhow::anyhow!("expected local file URI"))?;
+pub fn uri_path(root: &Path, uri: &str) -> Result<PathBuf> {
+    let path = file_path(uri).ok_or("expected local file URI")?;
     project_file(root, &path)
 }
 
@@ -360,17 +467,17 @@ impl Source {
 }
 
 fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    args[key]
+    Ok(args[key]
         .as_str()
         .filter(|s| !s.is_empty())
-        .with_context(|| format!("expected nonempty {key}"))
+        .ok_or_else(|| format!("expected nonempty {key}"))?)
 }
 fn position(args: &Value, prefix: &str) -> Result<Value> {
-    let number = |key: &str| {
-        args[format!("{prefix}{key}")]
+    let number = |key: &str| -> Result<u64> {
+        Ok(args[format!("{prefix}{key}")]
             .as_u64()
             .filter(|&n| n <= i32::MAX as u64)
-            .with_context(|| format!("expected nonnegative integer {prefix}{key}"))
+            .ok_or_else(|| format!("expected nonnegative integer {prefix}{key}"))?)
     };
     Ok(json!({"line":number("line")?,"character":number("character")?}))
 }
@@ -378,12 +485,12 @@ fn position(args: &Value, prefix: &str) -> Result<Value> {
 fn coordinates(src: &Source, args: &Value, prefix: &str) -> Result<Value> {
     let mut pos = position(args, prefix)?;
     if src.encoding != "utf-16" {
-        let at = byte_offset(&src.text, &pos).context("invalid UTF-16 position")?;
+        let at = encoded_offset(&src.text, &pos, "utf-16").ok_or("invalid UTF-16 position")?;
         let line = src.text[..at].rsplit('\n').next().unwrap();
         pos["character"] = match src.encoding.as_str() {
             "utf-8" => json!(line.len()),
             "utf-32" => json!(line.chars().count()),
-            _ => bail!("unknown position encoding"),
+            _ => return Err("unknown position encoding".into()),
         };
     }
     Ok(pos)
@@ -391,11 +498,7 @@ fn coordinates(src: &Source, args: &Value, prefix: &str) -> Result<Value> {
 
 pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
     let name = string(&call, "name")?;
-    let method = TOOLS
-        .iter()
-        .find(|t| t.0 == name)
-        .context("unknown tool")?
-        .1;
+    let method = TOOLS.iter().find(|t| t.0 == name).ok_or("unknown tool")?.1;
     if name == "status" {
         return pool.status().await;
     }
@@ -411,7 +514,7 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
     };
     let relative = Path::new(string(args, "path")?);
     ensure!(relative.is_relative(), "expected a project-relative path");
-    let path = project_file(&pool.root, &dunce::simplified(&pool.root).join(relative))?;
+    let path = project_file(&pool.root, &simplified(&pool.root).join(relative))?;
     if name == "restart_language_server" {
         return pool.restart(&language(&path)?).await;
     }
@@ -440,7 +543,7 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
             .get("items")
             .unwrap_or(&data)
             .as_array()
-            .context("expected diagnostic items")?
+            .ok_or("expected diagnostic items")?
             .clone();
         if let Some(s) = symbol {
             items.retain(|d| symbols::intersects(&s["range"], &d["range"]));
@@ -455,7 +558,7 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
             | "replace_symbol_body"
             | "safe_delete_symbol"
     ) {
-        let s = symbol.context("expected name")?;
+        let s = symbol.ok_or("expected name")?;
         if name == "read_symbol" {
             return symbols::with_source(&src.text, &src.encoding, s);
         }
@@ -538,10 +641,6 @@ async fn hierarchy(
     Ok(Value::Array(results))
 }
 
-pub fn byte_offset(text: &str, pos: &Value) -> Option<usize> {
-    encoded_offset(text, pos, "utf-16")
-}
-
 pub fn encoded_offset(text: &str, pos: &Value, encoding: &str) -> Option<usize> {
     let line = usize::try_from(pos["line"].as_u64()?).ok()?;
     let mut units = usize::try_from(pos["character"].as_u64()?).ok()?;
@@ -584,7 +683,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result["source"], "fn f() {\r\n}");
-        assert!(byte_offset("🦀", &json!({"line":0,"character":1})).is_none());
+        assert!(encoded_offset("🦀", &json!({"line":0,"character":1}), "utf-16").is_none());
     }
 
     #[test]
@@ -614,5 +713,28 @@ mod tests {
         let ts = language(Path::new("x.tsx")).unwrap();
         assert_eq!(js.server, ts.server);
         assert_ne!(js.id, ts.id);
+    }
+
+    #[test]
+    fn file_uri_round_trips_and_rejects_non_local() {
+        let sample = if cfg!(windows) {
+            Path::new(r"C:\my project\🦀\lib.rs")
+        } else {
+            Path::new("/my project/🦀/lib.rs")
+        };
+        let uri = file_uri(sample).unwrap();
+        assert!(uri.contains("my%20project/%F0%9F%A6%80/lib.rs"), "{uri}");
+        assert_eq!(file_path(&uri).unwrap(), sample);
+        assert!(file_path("https://example.com/lib.rs").is_none());
+        assert!(file_path("file://remote/share/lib.rs").is_none());
+        assert!(file_path("file:////remote/share/lib.rs").is_none());
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                file_path("file:///C%3A/my%20project/l%69b.rs").unwrap(),
+                Path::new(r"C:\my project\lib.rs")
+            );
+            assert_eq!(simplified(Path::new(r"\\?\C:\foo")), Path::new(r"C:\foo"));
+        }
     }
 }

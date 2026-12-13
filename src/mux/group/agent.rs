@@ -2,19 +2,17 @@
 //! Temporary disk opens only exist while at least one query uses them.
 use super::{Group, Id, notification, response};
 use crate::{
-    error,
+    Result, error,
     mux::agent::Response,
-    tools::{Query, Source, uri_key},
+    tools::{Query, Source, file_path, uri_key},
 };
-use anyhow::{Context, Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
 
 struct Read {
     reply: Response<(Value, i64)>,
@@ -27,7 +25,7 @@ struct Read {
 
 pub(super) struct Edit {
     pub client: Id,
-    reply: Response<Value>,
+    pub(super) reply: Response<Value>,
     deadline: Instant,
 }
 
@@ -53,13 +51,22 @@ fn request_limit() -> Duration {
     )
 }
 
+fn local_path(uri: &Value) -> Option<PathBuf> {
+    file_path(uri.as_str()?)?.canonicalize().ok()
+}
+
 impl Group {
     pub fn stopped(&mut self, reason: &str) {
         for (_, reply) in self.agent.waiting.drain(..) {
-            let _ = reply.send(Err(anyhow!("{reason}")));
+            let _ = reply.send(Err(reason.to_owned().into()));
         }
         for (_, read) in self.agent.pending.drain() {
-            let _ = read.reply.send(Err(anyhow!("{reason}")));
+            let _ = read.reply.send(Err(reason.to_owned().into()));
+        }
+        for (_, edit) in self.agent.edits.drain() {
+            let _ = edit.reply.send(Err(
+                "editor disconnected, edit outcome unknown. Check before retrying".into(),
+            ));
         }
     }
 
@@ -100,27 +107,15 @@ impl Group {
         } else {
             &params["rootUri"]
         };
-        uri.as_str()
-            .and_then(|v| url::Url::parse(v).ok())
-            .and_then(|u| u.to_file_path().ok())
-            .and_then(|p| p.canonicalize().ok())
-            .is_some_and(|p| p == root)
+        local_path(uri).is_some_and(|p| p == root)
     }
     pub fn covers(&self, root: &Path) -> bool {
-        let local = |uri: &Value| {
-            url::Url::parse(uri.as_str()?)
-                .ok()?
-                .to_file_path()
-                .ok()?
-                .canonicalize()
-                .ok()
-        };
         if let Some(folders) = self.params["workspaceFolders"].as_array() {
             return folders
                 .iter()
-                .any(|f| local(&f["uri"]).is_some_and(|p| p == root));
+                .any(|f| local_path(&f["uri"]).is_some_and(|p| p == root));
         }
-        local(&self.params["rootUri"]).is_none_or(|p| p == root)
+        local_path(&self.params["rootUri"]).is_none_or(|p| p == root)
     }
     pub fn server_name(&self) -> Option<&str> {
         self.agent
@@ -163,7 +158,7 @@ impl Group {
     }
     fn snapshot(&self, mut src: Source) -> Result<Source> {
         if let Some(doc) = self.document(&src.uri) {
-            let text = doc["text"].as_str().context("missing editor text")?;
+            let text = doc["text"].as_str().ok_or("missing editor text")?;
             ensure!(text.len() <= 4 * 1024 * 1024, "editor buffer exceeds 4 MiB");
             src.text = Arc::new(text.to_owned());
         }
@@ -185,7 +180,7 @@ impl Group {
         }
         for (src, reply) in std::mem::take(&mut self.agent.waiting) {
             let result = if self.agent.indexing {
-                Err(anyhow!("workspace still indexing, retry shortly"))
+                Err("workspace still indexing, retry shortly".into())
             } else {
                 self.snapshot(src)
             };
@@ -238,7 +233,7 @@ impl Group {
             }
         } else if let Some(text) = self.agent.temporary.get(&uri) {
             if text != &q.source.text {
-                let _ = reply.send(Err(anyhow!("file changed during another query, retry")));
+                let _ = reply.send(Err("file changed during another query, retry".into()));
                 return;
             }
         } else {
@@ -278,7 +273,7 @@ impl Group {
         let result = if msg["error"].is_null() {
             Ok(msg["result"].take())
         } else {
-            Err(anyhow!("LSP error: {}", msg["error"]))
+            Err(format!("LSP error: {}", msg["error"]).into())
         };
         self.finish(id, result);
         true
@@ -300,7 +295,7 @@ impl Group {
             return;
         };
         let result = if read.revision != self.agent.revision {
-            Err(anyhow!("editor state changed during lookup, retry"))
+            Err("editor state changed during lookup, retry".into())
         } else {
             result.map(|value| (value, read.version))
         };
@@ -333,7 +328,7 @@ impl Group {
             self.upstream(notification("$/cancelRequest", json!({"id":id})));
             "language server request timed out"
         };
-        self.finish(id, Err(anyhow!(reason)));
+        self.finish(id, Err(reason.into()));
     }
     pub(super) fn tick(&mut self) {
         self.flush();
@@ -351,18 +346,15 @@ impl Group {
         let late: Vec<_> = self
             .agent
             .edits
-            .iter()
-            .filter(|(_, edit)| now >= edit.deadline)
-            .map(|(key, _)| key.clone())
+            .extract_if(|_, edit| now >= edit.deadline)
             .collect();
-        for key in late {
-            let edit = self.agent.edits.remove(&key).unwrap();
+        for (key, edit) in late {
             if let Some(peer) = self.peers.get_mut(&edit.client) {
                 peer.send(notification("$/cancelRequest", json!({"id":key})));
             }
-            let _ = edit.reply.send(Err(anyhow!(
-                "workspace/applyEdit timed out, outcome unknown. Check before retrying"
-            )));
+            let _ = edit.reply.send(Err(
+                "workspace/applyEdit timed out, outcome unknown. Check before retrying".into(),
+            ));
         }
     }
 
@@ -385,11 +377,7 @@ impl Group {
         })
     }
 
-    pub fn apply_edit(
-        &mut self,
-        client: Id,
-        mut payload: Value,
-    ) -> Result<oneshot::Receiver<Result<Value>>> {
+    pub fn apply_edit(&mut self, client: Id, mut payload: Value, reply: Response<Value>) {
         self.next += 1;
         let key = format!("mcp-edit/{}/{}", self.gid, self.next);
         let peer = self.peers.get_mut(&client).unwrap();
@@ -409,7 +397,6 @@ impl Group {
         if self.params["capabilities"]["workspace"]["workspaceEdit"]["documentChanges"] != true {
             payload = json!({"changes":changes});
         }
-        let (reply, result) = oneshot::channel();
         peer.send(
             json!({"jsonrpc":"2.0","id":key,"method":"workspace/applyEdit",
             "params":{"label":"structured-tools","edit":payload}}),
@@ -422,7 +409,6 @@ impl Group {
                 deadline: Instant::now() + Duration::from_secs(30),
             },
         );
-        Ok(result)
     }
 
     pub(super) fn edit_reply(&mut self, client: Id, msg: &Value) -> bool {
@@ -440,7 +426,7 @@ impl Group {
                 .as_str()
                 .or_else(|| msg["error"]["message"].as_str())
                 .unwrap_or("edit declined");
-            Err(anyhow!("workspace/applyEdit: {why}"))
+            Err(format!("workspace/applyEdit: {why}").into())
         };
         let _ = edit.reply.send(result);
         true

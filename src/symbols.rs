@@ -1,9 +1,9 @@
 //! Normalize both hierarchical DocumentSymbol and flat SymbolInformation replies.
 use crate::{
+    Result,
     mux::Pool,
     tools::{Source, encoded_offset, uri_path},
 };
-use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -46,7 +46,7 @@ pub fn resolve(list: &Value, target: &str) -> Result<Value> {
     let mut found = rows(list).into_iter().filter(|s| matches(s, target));
     let item = found
         .next()
-        .with_context(|| format!("no symbol named {target}"))?;
+        .ok_or_else(|| format!("no symbol named {target}"))?;
     ensure!(
         found.next().is_none(),
         "multiple symbols named {target}, use a unique parent/child path"
@@ -58,16 +58,16 @@ pub fn selection(s: &Value) -> Result<Value> {
     let start = s["selectionRange"]
         .get("start")
         .unwrap_or(&s["range"]["start"]);
-    coord(start).context("missing symbol position")?;
+    coord(start).ok_or("missing symbol position")?;
     Ok(start.clone())
 }
 
 pub fn with_source(text: &str, encoding: &str, mut symbol: Value) -> Result<Value> {
-    let start = encoded_offset(text, &symbol["range"]["start"], encoding)
-        .context("invalid symbol start")?;
+    let start =
+        encoded_offset(text, &symbol["range"]["start"], encoding).ok_or("invalid symbol start")?;
     let end =
-        encoded_offset(text, &symbol["range"]["end"], encoding).context("invalid symbol end")?;
-    symbol["source"] = json!(text.get(start..end).context("invalid symbol range")?);
+        encoded_offset(text, &symbol["range"]["end"], encoding).ok_or("invalid symbol end")?;
+    symbol["source"] = json!(text.get(start..end).ok_or("invalid symbol range")?);
     Ok(symbol)
 }
 fn coord(p: &Value) -> Option<(u64, u64)> {
@@ -190,7 +190,7 @@ pub async fn enclosing(pool: &Pool, locations: Value) -> Result<Value> {
     let mut cache = HashMap::new();
     let mut result = vec![];
     for loc in locations.as_array().into_iter().flatten() {
-        let uri = loc["uri"].as_str().context("missing reference URI")?;
+        let uri = loc["uri"].as_str().ok_or("missing reference URI")?;
         if !cache.contains_key(uri) {
             let mut outline = vec![];
             if let Ok(path) = uri_path(&pool.root, uri)
