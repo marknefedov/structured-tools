@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use std::io::Read;
 use std::io::{IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
@@ -514,7 +514,7 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     h.finish_hex()
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn sha256_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)
         .map_err(|e| Error::from(e).context(format!("reading {}", path.display())))?;
