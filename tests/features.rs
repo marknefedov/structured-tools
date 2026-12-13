@@ -65,6 +65,12 @@ fn fake() {
                 folders = params["workspaceFolders"].clone();
                 init_root = params["rootUri"].clone();
                 init_opts = params["initializationOptions"].clone();
+                if let Some(tok) = params.get("workDoneToken").filter(|v| !v.is_null()) {
+                    write_lsp_frame(
+                        &mut output,
+                        json!({"method":"$/progress","params":{"token":tok,"value":{"kind":"begin","title":"starting"}}}),
+                    );
+                }
                 let mut caps = json!({
                     "textDocumentSync": 2,
                     "diagnosticProvider": !opts.silent_diag && (opts.tag.is_some() || Path::new("pull").exists()),
@@ -115,10 +121,22 @@ fn fake() {
             }
             "textDocument/didChange" => {
                 let change = &params["contentChanges"][0];
-                assert_eq!(doc["text"], "fn f() {}");
-                assert_eq!(change["range"], range(3, 4));
-                doc["text"] = json!(format!("fn {}() {{}}", change["text"].as_str().unwrap()));
+                if change.get("range").is_none() {
+                    doc["text"] = change["text"].clone();
+                } else if change["range"]["start"]["line"] == 99 {
+                    doc["text"] = json!("fn desynced() {}");
+                } else {
+                    assert_eq!(doc["text"], "fn f() {}");
+                    assert_eq!(change["range"], range(3, 4));
+                    doc["text"] = json!(format!("fn {}() {{}}", change["text"].as_str().unwrap()));
+                }
                 doc["version"] = params["textDocument"]["version"].clone();
+                continue;
+            }
+            "test/stderr" => {
+                let mut err = io::stderr().lock();
+                writeln!(err, "{}", params["text"].as_str().unwrap_or_default()).unwrap();
+                err.flush().unwrap();
                 continue;
             }
             "workspace/didChangeWorkspaceFolders" => {
@@ -1318,6 +1336,156 @@ fn executable_mismatch_warnings() {
     }
 }
 
+fn proxy_transparency() {
+    let tmp = TempDir::new("transparency");
+    let root = tmp.0.join("proj");
+    fs::create_dir_all(&root).unwrap();
+    let a_file = root.join("a.rs");
+    let b_file = root.join("b.rs");
+    fs::write(&a_file, "fn f() {}").unwrap();
+    fs::write(&b_file, "fn b() {}").unwrap();
+
+    let spawn_editor_with_stderr = |root: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
+        scrub_command(&mut cmd, &tmp.0, &tmp.0.join("home"));
+        cmd.current_dir(root)
+            .env("STRUCTURED_TOOLS_TIMEOUT_SECS", "2")
+            .env("SCRIPT_SERVER", "1")
+            .env(
+                "STRUCTURED_TOOLS_RUST_ANALYZER",
+                env::current_exe().unwrap(),
+            )
+            .args(["lsp", "--"])
+            .arg(env::current_exe().unwrap())
+            .args(["--tag", "transparent"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut out_reader = BufReader::new(child.stdout.take().unwrap());
+        let mut err_reader = BufReader::new(child.stderr.take().unwrap());
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            while let Some(msg) = read_lsp_frame(&mut out_reader) {
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        let (etx, erx) = mpsc::channel();
+        thread::spawn(move || {
+            loop {
+                let mut line = String::new();
+                match err_reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {
+                        if etx.send(line).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        (Client(child, rx), erx)
+    };
+
+    let root_uri = file_uri(&root);
+    let (mut e1, err1) = spawn_editor_with_stderr(&root);
+    e1.send(json!({
+        "id": "init-1",
+        "method": "initialize",
+        "params": {
+            "workDoneToken": "tok-editor-1",
+            "rootUri": root_uri,
+            "workspaceFolders": [{"name": "proj", "uri": root_uri}],
+            "capabilities": {}
+        }
+    }));
+    // Starting editor must receive initialize-time $/progress with its original workDoneToken.
+    let prog = e1.recv();
+    assert_eq!(prog["method"], "$/progress", "{prog}");
+    assert_eq!(prog["params"]["token"], "tok-editor-1", "{prog}");
+    assert_eq!(prog["params"]["value"]["kind"], "begin", "{prog}");
+    let init1 = e1.recv();
+    assert_eq!(init1["id"], "init-1", "{init1}");
+    let pid1 = init1["result"]["pid"].clone();
+    e1.send(json!({"method": "initialized", "params": {}}));
+
+    // Second editor with a different workDoneToken must still share the same LSP session.
+    let (mut e2, err2) = spawn_editor_with_stderr(&root);
+    let init2 = e2.request(
+        "initialize",
+        json!({
+            "workDoneToken": "tok-editor-2",
+            "rootUri": root_uri,
+            "workspaceFolders": [{"name": "proj", "uri": root_uri}],
+            "capabilities": {}
+        }),
+    );
+    assert_eq!(init2["pid"], pid1);
+    e2.send(json!({"method": "initialized", "params": {}}));
+
+    // Server stderr must fan out to all attached editors.
+    e1.send(json!({"method": "test/stderr", "params": {"text": "hello-from-server-stderr"}}));
+    assert_eq!(
+        err1.recv_timeout(Duration::from_secs(5)).unwrap().trim(),
+        "hello-from-server-stderr"
+    );
+    assert_eq!(
+        err2.recv_timeout(Duration::from_secs(5)).unwrap().trim(),
+        "hello-from-server-stderr"
+    );
+
+    // Detach e2 so e1 is the sole editor, then test graceful didChange sync degradation + recovery.
+    e2.send(json!({"method": "exit"}));
+    drop(e2);
+    assert_eq!(e1.status()["pid"], pid1);
+
+    let a_uri = file_uri(&a_file);
+    let b_uri = file_uri(&b_file);
+    e1.send(json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":a_uri,"languageId":"rust","version":1,"text":"fn f() {}"}}}));
+    e1.send(json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":b_uri,"languageId":"rust","version":1,"text":"fn b() {}"}}}));
+    // Send an out-of-range incremental change on a.rs: editor stays alive and upstream receives it.
+    e1.send(json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":a_uri,"version":2},"contentChanges":[{"range":{"start":{"line":99,"character":0},"end":{"line":99,"character":1}},"text":"x"}]}}));
+    let st = e1.status();
+    assert_eq!(st["pid"], pid1);
+    assert_eq!(st["doc"]["version"], 2);
+
+    // MCP must refuse reading the out-of-sync buffer a.rs, while b.rs still works cleanly.
+    let mut m = Client::mcp_pinned(&root, None, false);
+    let err = call_tool(
+        &mut m,
+        "read_symbol",
+        json!({"path": "a.rs", "name": "Outer/f"}),
+        true,
+    );
+    assert!(
+        err.as_str().unwrap().contains("out of sync"),
+        "expected out-of-sync error, got: {err}"
+    );
+    let b_sym = call_tool(
+        &mut m,
+        "read_symbol",
+        json!({"path": "b.rs", "name": "Outer/f"}),
+        false,
+    );
+    assert_eq!(b_sym["source"], "fn b() {}");
+
+    // Full-document didChange on a.rs recovers MCP buffer tracking without reconnecting the editor.
+    e1.send(json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":a_uri,"version":3},"contentChanges":[{"text":"fn f() {}"}]}}));
+    assert_eq!(e1.status()["doc"]["version"], 3);
+    let a_sym = call_tool(
+        &mut m,
+        "read_symbol",
+        json!({"path": "a.rs", "name": "Outer/f"}),
+        false,
+    );
+    assert_eq!(a_sym["source"], "fn f() {}");
+
+    e1.send(json!({"method": "exit"}));
+    drop(e1);
+}
+
 fn main() {
     if env::var_os("SCRIPT_SERVER").is_some() {
         return fake();
@@ -1336,7 +1504,8 @@ fn main() {
     sandbox_and_trust();
     editor_adoption();
     executable_mismatch_warnings();
+    proxy_transparency();
     println!(
-        "passed plain LSP sharing, callback routing, isolation, MCP queries, guarded writes, polyglot/multi-LSP, global routing, trust, editor adoption and mismatch warnings"
+        "passed plain LSP sharing, callback routing, isolation, MCP queries, guarded writes, polyglot/multi-LSP, global routing, trust, editor adoption, mismatch warnings and proxy transparency"
     );
 }

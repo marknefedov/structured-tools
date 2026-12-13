@@ -1,6 +1,9 @@
 //! MCP calls enter the same event loop as editor frames. A tool binds its
 //! authoritative snapshot and group revisions once per invocation.
-use super::{Event, Group, Handle, Id, Router, command_starts_with, same_command, same_executable};
+use super::{
+    Event, Group, Handle, Id, Router, command_starts_with, group::OpenDocument, same_command,
+    same_executable,
+};
 use crate::{
     Result,
     lsp::{self, MAX_SOURCE_BYTES, PositionEncoding, file_uri, simplified, uri_key},
@@ -319,22 +322,31 @@ impl Router {
             "editor is moving between sessions, retry"
         );
         let name = g.server_name().unwrap_or("lsp").to_owned();
-        let (text, language_id) = if let Some(doc) = g.document(&uri) {
-            let t = doc["text"].as_str().ok_or("missing editor text")?;
-            ensure!(
-                t.len() as u64 <= MAX_SOURCE_BYTES,
-                "editor buffer exceeds 4 MiB"
-            );
-            let l = doc["languageId"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| "plaintext".into());
-            (Arc::new(t.to_owned()), l)
-        } else {
-            let l = self.registry.fallback_language_id(
-                &lsp::file_path(&uri).unwrap_or_else(|| PathBuf::from("file")),
-            );
-            (disk_text, l)
+        let (text, language_id) = match g.document(&uri) {
+            Some(OpenDocument::Unsynced) => {
+                return Err(format!(
+                    "editor buffer for {uri} is out of sync with proxy; save or reopen the file"
+                )
+                .into());
+            }
+            Some(OpenDocument::Synced(doc)) => {
+                let t = doc["text"].as_str().ok_or("missing editor text")?;
+                ensure!(
+                    t.len() as u64 <= MAX_SOURCE_BYTES,
+                    "editor buffer exceeds 4 MiB"
+                );
+                let l = doc["languageId"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "plaintext".into());
+                (Arc::new(t.to_owned()), l)
+            }
+            None => {
+                let l = self.registry.fallback_language_id(
+                    &lsp::file_path(&uri).unwrap_or_else(|| PathBuf::from("file")),
+                );
+                (disk_text, l)
+            }
         };
         let src = Source {
             server_name: name,
@@ -441,33 +453,42 @@ impl Router {
     ) -> Result<Vec<oneshot::Receiver<Result<Source>>>> {
         let mut open_groups = vec![];
         for g in self.groups.values() {
-            if let Some(doc) = g.document(&uri) {
-                let text = doc["text"].as_str().ok_or("missing editor text")?;
-                ensure!(
-                    text.len() as u64 <= MAX_SOURCE_BYTES,
-                    "editor buffer exceeds 4 MiB"
-                );
-                let language_id = doc["languageId"].as_str().map(str::to_owned);
-                let spec = self.registry.spec_by_executable(Path::new(&g.command[0]));
-                let name = g
-                    .agent
-                    .name
-                    .clone()
-                    .or_else(|| spec.map(|s| s.name.clone()))
-                    .or_else(|| g.server_name().map(str::to_owned))
-                    .unwrap_or_else(|| "lsp".to_owned());
-                let role = g
-                    .agent
-                    .role
-                    .or_else(|| spec.map(|s| s.role))
-                    .unwrap_or(Role::Primary);
-                open_groups.push(OpenGroup {
-                    gid: g.gid,
-                    name,
-                    text: text.to_owned(),
-                    language_id,
-                    role,
-                });
+            match g.document(&uri) {
+                Some(OpenDocument::Unsynced) => {
+                    return Err(format!(
+                        "editor buffer for {uri} is out of sync with proxy; save or reopen the file"
+                    )
+                    .into());
+                }
+                Some(OpenDocument::Synced(doc)) => {
+                    let text = doc["text"].as_str().ok_or("missing editor text")?;
+                    ensure!(
+                        text.len() as u64 <= MAX_SOURCE_BYTES,
+                        "editor buffer exceeds 4 MiB"
+                    );
+                    let language_id = doc["languageId"].as_str().map(str::to_owned);
+                    let spec = self.registry.spec_by_executable(Path::new(&g.command[0]));
+                    let name = g
+                        .agent
+                        .name
+                        .clone()
+                        .or_else(|| spec.map(|s| s.name.clone()))
+                        .or_else(|| g.server_name().map(str::to_owned))
+                        .unwrap_or_else(|| "lsp".to_owned());
+                    let role = g
+                        .agent
+                        .role
+                        .or_else(|| spec.map(|s| s.role))
+                        .unwrap_or(Role::Primary);
+                    open_groups.push(OpenGroup {
+                        gid: g.gid,
+                        name,
+                        text: text.to_owned(),
+                        language_id,
+                        role,
+                    });
+                }
+                None => {}
             }
         }
 
@@ -739,6 +760,7 @@ impl Router {
                 )?,
                 false,
                 server.workspace_root.clone(),
+                None,
             )?;
             self.groups.get_mut(&gid).unwrap().agent.name = Some(server.name.clone());
             gid
@@ -816,6 +838,7 @@ impl Router {
             )?,
             false,
             server.workspace_root.clone(),
+            None,
         )?;
         let name = server.name.clone();
         let role = server.role;
@@ -871,7 +894,17 @@ impl Router {
                     owner = Some(id);
                 }
             }
-            open.push(self.groups[&plan.source.group].document(&key).cloned());
+            match self.groups[&plan.source.group].document(&key) {
+                Some(OpenDocument::Unsynced) => {
+                    return Err(format!(
+                        "editor buffer for {} is out of sync with proxy; save or reopen the file",
+                        change.uri
+                    )
+                    .into());
+                }
+                Some(OpenDocument::Synced(doc)) => open.push(Some(doc.clone())),
+                None => open.push(None),
+            }
         }
         let group = self.bound(&plan.source)?;
         let payload = plan.validate(&open, |uri| group.version(uri))?;

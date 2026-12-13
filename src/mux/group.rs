@@ -1,22 +1,37 @@
 mod agent;
-use super::{Id, Out};
+use super::{Id, Out, StderrOut};
 use crate::{
     error,
     lsp::{PositionEncoding, file_path, uri_key},
 };
 use agent::Agent;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::error::TrySendError;
+
+pub(super) struct OpenDoc {
+    pub msg: Value,
+    pub synced: bool,
+}
+
+pub(super) enum OpenDocument<'a> {
+    Synced(&'a Value),
+    Unsynced,
+}
 
 pub(super) struct Peer {
     out: Out,
+    stderr: StderrOut,
+    overflow: VecDeque<Value>,
     pub init_id: Value,
     ready: bool,
     shutdown: bool,
-    open: BTreeMap<String, Value>,
+    open: BTreeMap<String, OpenDoc>,
+    desynced: HashSet<String>,
     queued: Vec<Value>,
     pending_warnings: Vec<String>,
     sent_warnings: HashSet<String>,
@@ -24,28 +39,64 @@ pub(super) struct Peer {
 }
 
 impl Peer {
-    pub fn new(out: Out, init_id: Value) -> Self {
+    pub fn new(out: Out, stderr: StderrOut, init_id: Value) -> Self {
         Self {
             out,
+            stderr,
+            overflow: VecDeque::new(),
             init_id,
             ready: false,
             shutdown: false,
             open: BTreeMap::new(),
+            desynced: HashSet::new(),
             queued: vec![],
             pending_warnings: vec![],
             sent_warnings: HashSet::new(),
             stalled: false,
         }
     }
-    pub fn send(&mut self, msg: Value) {
-        if self.out.try_send(msg).is_err() {
-            self.stalled = true;
+    pub fn drain_overflow(&mut self) {
+        while let Some(msg) = self.overflow.pop_front() {
+            match self.out.try_send(msg) {
+                Ok(()) => {}
+                Err(TrySendError::Full(msg)) => {
+                    self.overflow.push_front(msg);
+                    break;
+                }
+                Err(TrySendError::Closed(_)) => {
+                    self.stalled = true;
+                    break;
+                }
+            }
         }
+    }
+    pub fn send(&mut self, msg: Value) {
+        if self.stalled {
+            return;
+        }
+        self.drain_overflow();
+        if self.overflow.is_empty() {
+            match self.out.try_send(msg) {
+                Ok(()) => {}
+                Err(TrySendError::Full(msg)) => self.overflow.push_back(msg),
+                Err(TrySendError::Closed(_)) => self.stalled = true,
+            }
+        } else {
+            self.overflow.push_back(msg);
+        }
+    }
+    pub fn send_stderr(&self, chunk: &Arc<Vec<u8>>) {
+        if !self.shutdown && !self.stalled {
+            let _ = self.stderr.try_send(Arc::clone(chunk));
+        }
+    }
+    pub fn has_unsynced(&self) -> bool {
+        !self.desynced.is_empty() || self.open.values().any(|doc| !doc.synced)
     }
     fn replay(&mut self, config: Option<Value>, msg: Value) {
         self.queued.extend(config);
         self.queued
-            .extend(std::mem::take(&mut self.open).into_values());
+            .extend(std::mem::take(&mut self.open).into_values().map(|d| d.msg));
         self.queued.push(msg);
     }
 }
@@ -61,8 +112,15 @@ struct Callback {
     client: Id,
     original: Value,
     method: String,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
+
+fn is_interactive_callback(method: &str) -> bool {
+    matches!(method, "window/showMessageRequest" | "window/showDocument")
+}
+
+const SOLE_PEER_OVERFLOW_LIMIT: usize = 8192;
+const SHARED_PEER_OVERFLOW_LIMIT: usize = 1024;
 
 pub(super) struct Group {
     pub gid: Id,
@@ -76,6 +134,7 @@ pub(super) struct Group {
     out: Out,
     peers: BTreeMap<Id, Peer>,
     initialized: bool,
+    init_progress: Option<(Id, Value, Value)>,
     result: Option<Value>,
     configuration: Option<Value>,
     next: Id,
@@ -95,27 +154,37 @@ fn response(id: Value, result: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 
+pub(super) struct GroupSpec {
+    pub command: Vec<OsString>,
+    pub pid: u32,
+    pub params: Value,
+    pub private: bool,
+    pub workspace_root: PathBuf,
+    pub init_token: Option<(Id, Value)>,
+}
+
 impl Group {
-    pub fn new(
-        gid: Id,
-        out: Out,
-        command: Vec<OsString>,
-        pid: u32,
-        params: Value,
-        private: bool,
-        workspace_root: PathBuf,
-    ) -> Self {
+    pub fn new(gid: Id, out: Out, spec: GroupSpec) -> Self {
+        let mut wire_params = spec.params.clone();
+        let init_progress = spec.init_token.map(|(peer_id, original)| {
+            let upstream = json!(format!("mux/{gid}/0/workDoneToken"));
+            if let Some(obj) = wire_params.as_object_mut() {
+                obj.insert("workDoneToken".into(), upstream.clone());
+            }
+            (peer_id, upstream, original)
+        });
         let mut group = Self {
             gid,
-            command,
-            pid,
-            workspace_root,
+            command: spec.command,
+            pid: spec.pid,
+            workspace_root: spec.workspace_root,
             seen_languages: BTreeMap::new(),
             agent: Agent::default(),
-            params,
+            params: spec.params,
             out,
-            private,
+            private: spec.private,
             initialized: false,
+            init_progress,
             peers: BTreeMap::new(),
             result: None,
             configuration: None,
@@ -128,7 +197,7 @@ impl Group {
             failed: false,
             started: Instant::now(),
         };
-        group.upstream(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":group.params}));
+        group.upstream(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":wire_params}));
         group
     }
 
@@ -139,12 +208,21 @@ impl Group {
     }
 
     pub fn alive(&mut self) -> bool {
-        let stale: Vec<_> = self
-            .peers
-            .iter()
-            .filter(|(_, p)| p.stalled)
-            .map(|(&id, _)| id)
-            .collect();
+        let limit = if self.peers.len() <= 1 {
+            SOLE_PEER_OVERFLOW_LIMIT
+        } else {
+            SHARED_PEER_OVERFLOW_LIMIT
+        };
+        let mut stale = vec![];
+        for (&id, peer) in &mut self.peers {
+            peer.drain_overflow();
+            if peer.overflow.len() > limit {
+                peer.stalled = true;
+            }
+            if peer.stalled {
+                stale.push(id);
+            }
+        }
         for id in stale {
             self.detach(id);
         }
@@ -153,6 +231,16 @@ impl Group {
 
     pub fn has(&self, id: Id) -> bool {
         self.peers.contains_key(&id)
+    }
+
+    pub fn has_unsynced(&self, id: Id) -> bool {
+        self.peers.get(&id).is_some_and(Peer::has_unsynced)
+    }
+
+    pub fn stderr(&self, chunk: Arc<Vec<u8>>) {
+        for peer in self.peers.values() {
+            peer.send_stderr(&chunk);
+        }
     }
 
     pub fn has_result(&self) -> bool {
@@ -182,11 +270,18 @@ impl Group {
         self.peers.insert(id, peer);
     }
 
-    fn other_open(&self, id: Id, uri: &str) -> Option<&Value> {
+    fn other_open(&self, id: Id, uri: &str) -> Option<&OpenDoc> {
         self.peers
             .iter()
             .filter(|(other, _)| **other != id)
             .find_map(|(_, p)| p.open.get(uri))
+    }
+
+    fn other_desynced(&self, id: Id, uri: &str) -> bool {
+        self.peers
+            .iter()
+            .filter(|(other, _)| **other != id)
+            .any(|(_, p)| p.desynced.contains(uri))
     }
 
     pub fn must_split(&mut self, id: Id, msg: &Value) -> bool {
@@ -195,18 +290,22 @@ impl Group {
         }
         let doc = &msg["params"]["textDocument"];
         let diverged = match msg["method"].as_str().unwrap_or_default() {
-            "textDocument/didOpen" => doc["uri"]
-                .as_str()
-                .and_then(|uri| self.other_open(id, &uri_key(uri)))
-                .is_some_and(|other| {
-                    let old = &other["params"]["textDocument"];
-                    old["uri"] != doc["uri"]
-                        || old["text"] != doc["text"]
-                        || old["languageId"] != doc["languageId"]
-                }),
-            "textDocument/didChange" => doc["uri"]
-                .as_str()
-                .is_some_and(|uri| self.other_open(id, &uri_key(uri)).is_some()),
+            "textDocument/didOpen" => doc["uri"].as_str().is_some_and(|uri| {
+                let key = uri_key(uri);
+                self.other_desynced(id, &key)
+                    || self.other_open(id, &key).is_some_and(|other| {
+                        !other.synced || {
+                            let old = &other.msg["params"]["textDocument"];
+                            old["uri"] != doc["uri"]
+                                || old["text"] != doc["text"]
+                                || old["languageId"] != doc["languageId"]
+                        }
+                    })
+            }),
+            "textDocument/didChange" => doc["uri"].as_str().is_some_and(|uri| {
+                let key = uri_key(uri);
+                self.other_desynced(id, &key) || self.other_open(id, &key).is_some()
+            }),
             "workspace/didChangeWorkspaceFolders" => true,
             "workspace/didChangeConfiguration" => {
                 self.configuration.as_ref().is_some_and(|c| c != msg)
@@ -251,6 +350,13 @@ impl Group {
 
     pub fn detach(&mut self, id: Id) -> Peer {
         self.agent.revision += 1;
+        if self
+            .init_progress
+            .as_ref()
+            .is_some_and(|(peer_id, _, _)| *peer_id == id)
+        {
+            self.init_progress = None;
+        }
         for (_, edit) in self.agent.edits.extract_if(|_, e| e.client == id) {
             let _ = edit.reply.send(Err(
                 "editor disconnected, edit outcome unknown. Check before retrying".into(),
@@ -259,7 +365,7 @@ impl Group {
         let mut peer = self.peers.remove(&id).unwrap();
         for (uri, open) in &peer.open {
             if self.other_open(id, uri).is_none() {
-                self.close(uri, &open["params"]["textDocument"]["uri"]);
+                self.close(uri, &open.msg["params"]["textDocument"]["uri"]);
             }
         }
         let cancel: Vec<_> = self
@@ -278,7 +384,8 @@ impl Group {
         if !self.initialized && self.started.elapsed() > Duration::from_secs(90) {
             self.failed = true;
         }
-        self.fail_callbacks(|c| Instant::now() >= c.deadline);
+        let now = Instant::now();
+        self.fail_callbacks(|c| c.deadline.is_some_and(|deadline| now >= deadline));
         self.tick();
     }
 
@@ -344,12 +451,22 @@ impl Group {
         if method == "shutdown" {
             peer.shutdown = true;
             peer.send(response(msg["id"].take(), Value::Null));
+            self.fail_callbacks(|c| c.client == id);
             return;
         }
         if peer.shutdown {
             return;
         }
         if self.result.is_none() {
+            if method == "window/workDoneProgress/cancel"
+                && let Some((peer_id, upstream, original)) = &self.init_progress
+                && *peer_id == id
+                && msg["params"]["token"] == *original
+            {
+                msg["params"]["token"] = upstream.clone();
+                self.upstream(msg);
+                return;
+            }
             if peer.ready && peer.queued.len() < 256 {
                 peer.queued.push(msg);
             } else if let Some(id) = msg.get("id") {
@@ -443,7 +560,14 @@ impl Group {
                     self.seen_languages.insert(ext, lang.to_owned());
                 }
                 let uri = uri_key(uri);
-                peer.open.insert(uri.clone(), msg.clone());
+                peer.desynced.remove(&uri);
+                peer.open.insert(
+                    uri.clone(),
+                    OpenDoc {
+                        msg: msg.clone(),
+                        synced: true,
+                    },
+                );
                 if self.versions.contains_key(&uri) {
                     if let Some(d) = self.diagnostics.get(&uri) {
                         Self::diagnostic(peer, d.clone());
@@ -457,6 +581,7 @@ impl Group {
                     return;
                 };
                 let key = uri_key(uri);
+                peer.desynced.remove(&key);
                 if peer.open.remove(&key).is_some() && self.other_open(id, &key).is_none() {
                     self.close(&key, &msg["params"]["textDocument"]["uri"]);
                 }
@@ -466,23 +591,28 @@ impl Group {
                 let Some(uri) = msg["params"]["textDocument"]["uri"].as_str().map(uri_key) else {
                     return;
                 };
-                let Some(open) = peer.open.get_mut(&uri) else {
-                    peer.stalled = true;
-                    return;
-                };
                 let encoding = PositionEncoding::from_capabilities(self.result.as_ref());
-                if update(
-                    &mut open["params"]["textDocument"]["text"],
-                    &msg["params"]["contentChanges"],
-                    encoding,
-                )
-                .is_none()
-                {
-                    peer.stalled = true;
-                    return;
-                }
+                let changes = msg["params"]["contentChanges"].clone();
                 let version = &mut msg["params"]["textDocument"]["version"];
-                open["params"]["textDocument"]["version"] = version.clone();
+                if let Some(open) = peer.open.get_mut(&uri) {
+                    if open.synced {
+                        if update(
+                            &mut open.msg["params"]["textDocument"]["text"],
+                            &changes,
+                            encoding,
+                        )
+                        .is_none()
+                        {
+                            open.synced = false;
+                        }
+                    } else if let Some(restored) = recover_full_sync(&changes, encoding) {
+                        open.msg["params"]["textDocument"]["text"] = Value::String(restored);
+                        open.synced = true;
+                    }
+                    open.msg["params"]["textDocument"]["version"] = version.clone();
+                } else {
+                    peer.desynced.insert(uri.clone());
+                }
                 if let Some(old) = self.version(&uri)
                     && version.as_i64().is_some_and(|v| v <= old)
                 {
@@ -523,9 +653,10 @@ impl Group {
         if let Some(uri) = msg["params"]["uri"].as_str()
             && let Some(open) = peer.open.get(&uri_key(uri))
         {
-            msg["params"]["uri"] = open["params"]["textDocument"]["uri"].clone();
+            let doc = &open.msg["params"]["textDocument"];
+            msg["params"]["uri"] = doc["uri"].clone();
             if !msg["params"]["version"].is_null() {
-                msg["params"]["version"] = open["params"]["textDocument"]["version"].clone();
+                msg["params"]["version"] = doc["version"].clone();
             }
         }
         peer.send(msg);
@@ -534,6 +665,7 @@ impl Group {
     pub fn server(&mut self, mut msg: Value) {
         let Some(method) = msg["method"].as_str() else {
             if msg["id"] == 0 {
+                self.init_progress = None;
                 if !msg["error"].is_null() {
                     for p in self.peers.values_mut() {
                         if !p.ready {
@@ -619,6 +751,16 @@ impl Group {
                     .as_str()
                     .is_some_and(|s| s.starts_with("mux/")) =>
             {
+                if let Some((peer_id, upstream, original)) = &self.init_progress
+                    && *upstream == msg["params"]["token"]
+                {
+                    let peer_id = *peer_id;
+                    msg["params"]["token"] = original.clone();
+                    if let Some(peer) = self.peers.get_mut(&peer_id) {
+                        peer.send(msg);
+                    }
+                    return;
+                }
                 for r in self.requests.values() {
                     if let Some((_, token)) =
                         r.tokens.iter().find(|(t, _)| *t == msg["params"]["token"])
@@ -689,7 +831,7 @@ impl Group {
                 continue;
             };
             if let Some(open) = peer.open.get(&uri_key(uri)) {
-                doc["version"] = open["params"]["textDocument"]["version"].clone();
+                doc["version"] = open.msg["params"]["textDocument"]["version"].clone();
             }
         }
         true
@@ -828,10 +970,22 @@ impl Group {
             Callback {
                 client: id,
                 original,
+                deadline: (!is_interactive_callback(&method))
+                    .then(|| Instant::now() + Duration::from_secs(30)),
                 method,
-                deadline: Instant::now() + Duration::from_secs(30),
             },
         );
+    }
+}
+
+fn recover_full_sync(changes: &Value, encoding: PositionEncoding) -> Option<String> {
+    let arr = changes.as_array()?;
+    let start = arr.iter().rposition(|c| c.get("range").is_none())?;
+    let mut buf = Value::String(String::new());
+    update(&mut buf, &Value::Array(arr[start..].to_vec()), encoding)?;
+    match buf {
+        Value::String(s) => Some(s),
+        _ => None,
     }
 }
 
@@ -876,14 +1030,21 @@ mod tests {
     #[test]
     fn rejects_stale_upstream_edit_matching_local_version() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let mut peer = Peer::new(tx.clone(), json!(1));
+        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
+        let mut peer = Peer::new(tx.clone(), err_tx, json!(1));
         peer.open.insert(
             "file:///x.rs".into(),
-            json!({"params":{"textDocument":{"uri":"file:///x.rs","version":2}}}),
+            OpenDoc {
+                msg: json!({"params":{"textDocument":{"uri":"file:///x.rs","version":2}}}),
+                synced: true,
+            },
         );
         peer.open.insert(
             "file:///y.rs".into(),
-            json!({"params":{"textDocument":{"uri":"file:///y.rs","version":1}}}),
+            OpenDoc {
+                msg: json!({"params":{"textDocument":{"uri":"file:///y.rs","version":1}}}),
+                synced: true,
+            },
         );
         let mut versions = HashMap::new();
         versions.insert("file:///x.rs".into(), json!(3)); // Upstream is at v3.
@@ -904,11 +1065,14 @@ mod tests {
         let mut group = Group::new(
             1,
             up_tx,
-            vec!["lsp".into()],
-            1,
-            json!({}),
-            false,
-            PathBuf::from("."),
+            GroupSpec {
+                command: vec!["lsp".into()],
+                pid: 1,
+                params: json!({}),
+                private: false,
+                workspace_root: PathBuf::from("."),
+                init_token: None,
+            },
         );
         group.versions = versions;
         group.attach(7, peer);
@@ -956,5 +1120,226 @@ mod tests {
         );
         let r_resolve = rx.try_recv().unwrap();
         assert_eq!(r_resolve["error"]["code"], -32801);
+    }
+
+    #[test]
+    fn interactive_callbacks_have_no_timeout_and_fail_on_shutdown() {
+        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(16);
+        let mut group = Group::new(
+            1,
+            up_tx,
+            GroupSpec {
+                command: vec!["lsp".into()],
+                pid: 1,
+                params: json!({}),
+                private: false,
+                workspace_root: PathBuf::from("."),
+                init_token: None,
+            },
+        );
+        let _ = up_rx.try_recv().unwrap(); // initialize
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
+        let mut peer = Peer::new(tx, err_tx, json!(1));
+        peer.ready = true;
+        group.result = Some(json!({"capabilities": {}}));
+        group.initialized = true;
+        group.attach(7, peer);
+        let _ = rx.try_recv().unwrap(); // init response
+
+        group.server(json!({"id":"cb-msg","method":"window/showMessageRequest","params":{"type":3,"message":"choose"}}));
+        group.server(
+            json!({"id":"cb-doc","method":"window/showDocument","params":{"uri":"file:///x.rs"}}),
+        );
+        group.server(
+            json!({"id":"cb-cfg","method":"workspace/configuration","params":{"items":[]}}),
+        );
+
+        assert_eq!(group.callbacks.len(), 3);
+        let interactive_count = group
+            .callbacks
+            .values()
+            .filter(|c| c.deadline.is_none())
+            .count();
+        assert_eq!(interactive_count, 2);
+        assert!(
+            group
+                .callbacks
+                .values()
+                .any(|c| c.method == "workspace/configuration" && c.deadline.is_some())
+        );
+
+        group.expire();
+        assert_eq!(group.callbacks.len(), 3);
+
+        // Shutting down the peer cancels and answers all pending callbacks upstream.
+        group.client(7, json!({"id":99,"method":"shutdown","params":null}));
+        assert!(group.callbacks.is_empty());
+        let mut replies = vec![];
+        while let Ok(msg) = up_rx.try_recv() {
+            replies.push(msg);
+        }
+        assert!(
+            replies
+                .iter()
+                .any(|m| m["id"] == "cb-msg" && m["result"].is_null()),
+            "{replies:?}"
+        );
+        assert!(
+            replies
+                .iter()
+                .any(|m| m["id"] == "cb-doc" && m["result"]["success"] == false),
+            "{replies:?}"
+        );
+        assert!(
+            replies
+                .iter()
+                .any(|m| m["id"] == "cb-cfg" && m["error"]["code"] == -32800),
+            "{replies:?}"
+        );
+    }
+
+    #[test]
+    fn initialize_work_done_token_rewritten_and_forwarded() {
+        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(16);
+        let mut group = Group::new(
+            1,
+            up_tx,
+            GroupSpec {
+                command: vec!["lsp".into()],
+                pid: 1,
+                params: json!({"capabilities": {}}),
+                private: false,
+                workspace_root: PathBuf::from("."),
+                init_token: Some((7, json!("editor-init-tok"))),
+            },
+        );
+        assert!(group.params.get("workDoneToken").is_none());
+        let init_req = up_rx.try_recv().unwrap();
+        let upstream_tok = init_req["params"]["workDoneToken"].clone();
+        assert_eq!(upstream_tok, "mux/1/0/workDoneToken");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
+        group.attach(7, Peer::new(tx, err_tx, json!(1)));
+
+        group.server(json!({
+            "method": "$/progress",
+            "params": {"token": upstream_tok, "value": {"kind": "begin", "title": "indexing"}}
+        }));
+        let progress = rx.try_recv().unwrap();
+        assert_eq!(progress["method"], "$/progress");
+        assert_eq!(progress["params"]["token"], "editor-init-tok");
+
+        group.client(
+            7,
+            json!({"method": "window/workDoneProgress/cancel", "params": {"token": "editor-init-tok"}}),
+        );
+        let cancel = up_rx.try_recv().unwrap();
+        assert_eq!(cancel["method"], "window/workDoneProgress/cancel");
+        assert_eq!(cancel["params"]["token"], "mux/1/0/workDoneToken");
+
+        group.server(json!({"id": 0, "result": {"capabilities": {}}}));
+        assert!(group.init_progress.is_none());
+    }
+
+    #[test]
+    fn did_change_replay_failure_degrades_gracefully_and_recovers() {
+        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(16);
+        let mut group = Group::new(
+            1,
+            up_tx,
+            GroupSpec {
+                command: vec!["lsp".into()],
+                pid: 1,
+                params: json!({}),
+                private: false,
+                workspace_root: PathBuf::from("."),
+                init_token: None,
+            },
+        );
+        let _ = up_rx.try_recv().unwrap(); // initialize
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
+        let mut peer = Peer::new(tx, err_tx, json!(1));
+        peer.ready = true;
+        group.result = Some(json!({"capabilities": {}}));
+        group.initialized = true;
+        group.attach(7, peer);
+        let _ = rx.try_recv().unwrap();
+
+        let uri = "file:///a.rs";
+        group.client(
+            7,
+            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"rust","version":1,"text":"fn f() {}"}}}),
+        );
+        let _ = up_rx.try_recv().unwrap();
+
+        // Invalid out-of-range incremental edit must NOT stall/disconnect the peer and MUST forward upstream.
+        group.client(
+            7,
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"range":{"start":{"line":99,"character":0},"end":{"line":99,"character":1}},"text":"bad"}]}}),
+        );
+        assert!(group.alive());
+        assert!(group.has(7));
+        let forwarded = up_rx.try_recv().unwrap();
+        assert_eq!(forwarded["method"], "textDocument/didChange");
+        assert!(matches!(group.document(uri), Some(OpenDocument::Unsynced)));
+
+        // Full-document sync recovers tracking cleanly.
+        group.client(
+            7,
+            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":"fn recovered() {}"}]}}),
+        );
+        match group.document(uri) {
+            Some(OpenDocument::Synced(doc)) => {
+                assert_eq!(doc["text"], "fn recovered() {}");
+                assert_eq!(doc["version"], 3);
+            }
+            _ => panic!("expected recovered synced document"),
+        }
+    }
+
+    #[test]
+    fn sole_peer_absorbs_burst_in_overflow_and_drains_in_order() {
+        let (up_tx, _up_rx) = tokio::sync::mpsc::channel(8);
+        let mut group = Group::new(
+            1,
+            up_tx,
+            GroupSpec {
+                command: vec!["lsp".into()],
+                pid: 1,
+                params: json!({}),
+                private: false,
+                workspace_root: PathBuf::from("."),
+                init_token: None,
+            },
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
+        let mut peer = Peer::new(tx, err_tx, json!(1));
+        peer.ready = true;
+        group.result = Some(json!({"capabilities": {}}));
+        group.attach(7, peer);
+
+        for i in 0..10 {
+            group.server(json!({"method":"test/burst","params":i}));
+        }
+        assert!(group.alive());
+        assert!(group.has(7));
+
+        let mut received = vec![];
+        while received.len() < 11 {
+            while let Ok(msg) = rx.try_recv() {
+                received.push(msg);
+            }
+            assert!(group.alive());
+        }
+        // First message is initialize response, followed by 0..10 in exact FIFO order.
+        let burst: Vec<_> = received[1..]
+            .iter()
+            .map(|m| m["params"].as_i64().unwrap())
+            .collect();
+        assert_eq!(burst, (0..10).collect::<Vec<_>>());
     }
 }
