@@ -1,7 +1,6 @@
 //! One authenticated endpoint per project. A length-prefixed command after
 //! the handshake distinguishes editor connections from MCP (empty command).
-use crate::{VERSION, mux::Pool, tools};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{Result, VERSION, mux::Pool, tools};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
@@ -20,20 +19,51 @@ use tokio::time::{sleep, timeout};
 
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const HELLO: Duration = Duration::from_secs(2);
+const MAX_CLIENTS: usize = 64;
+
+fn fill_random(buf: &mut [u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        File::open("/dev/urandom")?.read_exact(buf)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                length: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x2
+        let status =
+            unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 2) };
+        ensure!(status == 0, "BCryptGenRandom failed: {status:#x}");
+        Ok(())
+    }
+}
 
 fn endpoint(root: &Path) -> Result<PathBuf> {
-    let dir = env::home_dir()
-        .context("missing home directory")?
-        .join(".structured-tools");
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(unix)]
+    let dir = env::temp_dir().join(format!("structured-tools-{uid}"));
+    #[cfg(not(unix))]
+    let dir = env::temp_dir().join("structured-tools");
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
         builder.mode(0o700);
         builder.recursive(true).create(&dir)?;
+        // A shared temp directory can contain entries created by other users.
+        let meta = dir.symlink_metadata()?;
         ensure!(
-            dir.metadata()?.permissions().mode() & 0o077 == 0,
-            "set permissions on {} to 0700",
+            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+            "expected a private directory owned by the current user at {}",
             dir.display()
         );
     }
@@ -91,7 +121,7 @@ fn start(root: &Path, path: &Path) -> Result<TcpStream> {
                 return Ok(conn);
             }
             Err(err) if Instant::now() >= deadline => {
-                return Err(err).context("could not connect to project broker");
+                return Err(err.context("could not connect to project broker"));
             }
             Err(_) => (),
         }
@@ -136,12 +166,12 @@ impl Client {
         let mut reply = self.exchange(params).or_else(|err| {
             *self = Self::open(self.root.clone())?;
             if tools::mutating(params["name"].as_str().unwrap_or_default()) {
-                return Err(err).context("outcome unknown, check state before retrying");
+                return Err(err.context("outcome unknown, check state before retrying"));
             }
             self.exchange(params)
         })?;
         if let Some(message) = reply["error"].as_str() {
-            bail!("{message}");
+            return Err(message.to_owned().into());
         }
         Ok(reply["result"].take())
     }
@@ -217,7 +247,7 @@ async fn listen(root: PathBuf, path: &Path) -> Result<()> {
     let listener = TcpListener::bind((LOCAL, 0)).await?;
     let mut record = [0; 34];
     record[..2].copy_from_slice(&listener.local_addr()?.port().to_be_bytes());
-    getrandom::fill(&mut record[2..]).map_err(|e| anyhow::anyhow!("{e}"))?;
+    fill_random(&mut record[2..])?;
     let staging = path.with_extension("tmp");
     fs::write(&staging, record)?;
     fs::rename(staging, path)?;
@@ -227,7 +257,7 @@ async fn listen(root: PathBuf, path: &Path) -> Result<()> {
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
-            incoming = listener.accept(), if clients.len() < crate::MAX_CLIENTS => {
+            incoming = listener.accept(), if clients.len() < MAX_CLIENTS => {
                 clients.spawn(session(incoming?.0, pool.clone(), record));
             }
             _ = clients.join_next(), if !clients.is_empty() => {
@@ -245,14 +275,18 @@ async fn listen(root: PathBuf, path: &Path) -> Result<()> {
 
 async fn session(mut conn: tokio::net::TcpStream, pool: Pool, record: [u8; 34]) -> Result<()> {
     conn.set_nodelay(true)?;
-    conn.write_all(&record[2..18]).await?;
-    let mut proof = [0; 16];
-    timeout(HELLO, conn.read_exact(&mut proof)).await??;
-    ensure!(proof == record[18..], "unauthorized");
-    let size = timeout(HELLO, conn.read_u32()).await?? as usize;
-    ensure!(size <= 65536, "oversized command");
-    let mut header = vec![0; size];
-    timeout(HELLO, conn.read_exact(&mut header)).await??;
+    let header = timeout(HELLO, async {
+        conn.write_all(&record[2..18]).await?;
+        let mut proof = [0; 16];
+        conn.read_exact(&mut proof).await?;
+        ensure!(proof == record[18..], "unauthorized");
+        let size = conn.read_u32().await? as usize;
+        ensure!(size <= 65536, "oversized command");
+        let mut header = vec![0; size];
+        conn.read_exact(&mut header).await?;
+        Ok::<_, crate::Error>(header)
+    })
+    .await??;
     let command: Vec<OsString> = serde_json::from_slice(&header)?;
     if let Some(program) = command.first() {
         ensure!(
@@ -280,7 +314,7 @@ async fn session(mut conn: tokio::net::TcpStream, pool: Pool, record: [u8; 34]) 
             _ = stream.fill_buf() => return Ok(()),
             result = tools::run(&pool,call) => match result {
                 Ok(data) => json!({"result":data}),
-                Err(err) => json!({"error":format!("{err:#}")}),
+                Err(err) => json!({"error":err.to_string()}),
             }
         };
         timeout(

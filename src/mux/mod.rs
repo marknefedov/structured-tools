@@ -2,9 +2,8 @@
 //! both protocols. I/O tasks exchange frames with it over bounded channels.
 mod agent;
 mod group;
-use crate::{broker, lsp};
+use crate::{Result, broker, lsp, tools::file_path};
 pub use agent::Pool;
-use anyhow::{Context, Result, ensure};
 use group::{Group, Peer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -38,7 +37,7 @@ fn first_frame(input: &mut impl BufRead) -> Result<Vec<u8>> {
             length = Some(n.trim().parse::<usize>()?);
         }
     }
-    let n = length.context("missing Content-Length")?;
+    let n = length.ok_or("missing Content-Length")?;
     ensure!(n <= 16 * 1024 * 1024, "initialize exceeds 16 MiB");
     let mut body = vec![0; n];
     input.read_exact(&mut body)?;
@@ -50,20 +49,14 @@ pub fn proxy(root: Option<PathBuf>, mut command: Vec<OsString>) -> Result<()> {
     command[0] = if program.components().count() > 1 {
         std::path::absolute(program)?
     } else {
-        lsp::executable(program.to_str().context("invalid command name")?)?
+        lsp::executable(program.to_str().ok_or("invalid command name")?)?
     }
     .into_os_string();
     let body = first_frame(&mut io::stdin().lock())?;
     let init: Value = serde_json::from_slice(&body)?;
     ensure!(init["method"] == "initialize", "expected initialize");
     let params = &init["params"];
-    let folder = |uri: &Value| {
-        url::Url::parse(uri.as_str()?)
-            .ok()?
-            .to_file_path()
-            .ok()
-            .filter(|p| p.is_dir())
-    };
+    let folder = |uri: &Value| uri.as_str().and_then(file_path).filter(|p| p.is_dir());
     let root = root
         .or_else(|| folder(&params["workspaceFolders"][0]["uri"]))
         .or_else(|| folder(&params["rootUri"]))
@@ -137,14 +130,14 @@ impl Handle {
         self.0
             .send(Event::Connect(id, tx, init, command))
             .await
-            .map_err(|_| anyhow::anyhow!("router stopped"))?;
+            .map_err(|_| "router stopped")?;
         let read = async {
             loop {
                 let msg = lsp::read_frame(&mut input).await?;
                 self.0
                     .send(Event::Client(id, msg))
                     .await
-                    .map_err(|_| anyhow::anyhow!("router stopped"))?;
+                    .map_err(|_| "router stopped")?;
             }
         };
         let write = async {
@@ -243,11 +236,7 @@ impl Router {
                 group.agent.language = language;
                 group.attach(id, peer);
             }
-            Err(e) => peer.send(crate::error(
-                peer.init_id.clone(),
-                -32603,
-                &format!("{e:#}"),
-            )),
+            Err(e) => peer.send(crate::error(peer.init_id.clone(), -32603, &e.to_string())),
         }
     }
 
@@ -258,20 +247,16 @@ impl Router {
         let tx = self.tx.clone();
         let program = Path::new(&command[0]);
         let mut child = lsp::spawn(&self.root, program, &command[1..])?;
-        let pid = child.id().context("missing child PID")?;
+        let pid = child.inner.id().ok_or("missing child PID")?;
         let task = async move {
-            let mut input = BufReader::new(child.stdout().take().unwrap());
-            let mut output = child.stdin().take().unwrap();
-            let mut stderr = child.stderr().take().unwrap();
-            let drain = tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-            });
+            let mut input = BufReader::new(child.inner.stdout.take().unwrap());
+            let mut output = child.inner.stdin.take().unwrap();
             let events = tx.clone();
             let mut reader = tokio::spawn(async move {
                 loop {
                     let msg = match lsp::read_frame(&mut input).await {
                         Ok(msg) => msg,
-                        Err(err) => return format!("{err:#}"),
+                        Err(err) => return err.to_string(),
                     };
                     if msg["id"] == "mux/shutdown" && msg.get("method").is_none() {
                         return "language server shut down".to_owned();
@@ -297,11 +282,13 @@ impl Router {
             let _ = tx.send(Event::Stopped(gid, reason)).await;
             let _ = write_frame(&mut output, json!({"jsonrpc":"2.0","method":"exit"})).await;
             drop(output);
-            if timeout(Duration::from_secs(1), child.wait()).await.is_err() {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+            if timeout(Duration::from_secs(1), child.inner.wait())
+                .await
+                .is_err()
+            {
+                child.kill_tree();
+                let _ = child.inner.wait().await;
             }
-            drain.abort();
         };
         self.tasks.spawn(task);
         self.groups

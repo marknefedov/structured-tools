@@ -218,7 +218,11 @@ impl Group {
     }
     pub fn detach(&mut self, id: Id) -> Peer {
         self.agent.revision += 1;
-        self.agent.edits.retain(|_, edit| edit.client != id);
+        for (_, edit) in self.agent.edits.extract_if(|_, e| e.client == id) {
+            let _ = edit.reply.send(Err(
+                "editor disconnected, edit outcome unknown. Check before retrying".into(),
+            ));
+        }
         let mut peer = self.peers.remove(&id).unwrap();
         for (uri, open) in &peer.open {
             if self.other_open(id, uri).is_none() {
@@ -227,12 +231,9 @@ impl Group {
         }
         let cancel: Vec<_> = self
             .requests
-            .iter()
-            .filter(|(_, r)| r.client == id)
-            .map(|(&n, _)| n)
+            .extract_if(.., |_, r| r.client == id)
             .collect();
-        for n in cancel {
-            let pending = self.requests.remove(&n).unwrap();
+        for (n, pending) in cancel {
             self.upstream(notification("$/cancelRequest", json!({"id":n})));
             peer.send(error(pending.original, -32801, "editor session changed"));
         }
@@ -247,14 +248,8 @@ impl Group {
         self.tick();
     }
     fn fail_callbacks(&mut self, predicate: impl Fn(&Callback) -> bool) {
-        let keys: Vec<_> = self
-            .callbacks
-            .iter()
-            .filter(|(_, c)| predicate(c))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in keys {
-            let c = self.callbacks.remove(&key).unwrap();
+        let expired: Vec<_> = self.callbacks.extract_if(|_, c| predicate(c)).collect();
+        for (key, c) in expired {
             if let Some(p) = self.peers.get_mut(&c.client) {
                 p.send(notification("$/cancelRequest", json!({"id":key})));
             }

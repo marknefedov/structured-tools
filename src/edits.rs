@@ -1,20 +1,20 @@
 //! Validate an entire WorkspaceEdit before publishing any file. The broker
 //! serializes mutations. Other programs may still modify a file concurrently.
 use crate::{
+    Result,
     mux::Pool,
     symbols,
     tools::{Source, encoded_offset, file_uri, uri_key, uri_path},
 };
-use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
 };
-use tempfile::NamedTempFile;
 
 pub async fn structural(
     pool: &Pool,
@@ -50,7 +50,7 @@ pub async fn structural(
             .await?;
         let refs = refs
             .as_array()
-            .context("server could not verify references")?;
+            .ok_or("server could not verify references")?;
         let mut declaration = false;
         for r in refs {
             ensure!(
@@ -71,7 +71,7 @@ pub async fn structural(
         args["content"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .context("expected nonempty content")?
+            .ok_or("expected nonempty content")?
     };
     let edit = json!({"changes":{(src.uri.clone()):[{"range":range,"newText":content}]}});
     apply(pool, src, edit, args, started, 0).await
@@ -79,17 +79,17 @@ pub async fn structural(
 
 fn transform(text: &str, edits: &Value, encoding: &str) -> Result<String> {
     let mut changes = vec![];
-    for edit in edits.as_array().context("expected text edits")? {
+    for edit in edits.as_array().ok_or("expected text edits")? {
         ensure!(
             edit.get("annotationId").is_none(),
             "annotated edits require review"
         );
-        let start = encoded_offset(text, &edit["range"]["start"], encoding)
-            .context("invalid edit start")?;
+        let start =
+            encoded_offset(text, &edit["range"]["start"], encoding).ok_or("invalid edit start")?;
         let end =
-            encoded_offset(text, &edit["range"]["end"], encoding).context("invalid edit end")?;
+            encoded_offset(text, &edit["range"]["end"], encoding).ok_or("invalid edit end")?;
         ensure!(start <= end, "reversed edit");
-        let replacement = edit["newText"].as_str().context("missing newText")?;
+        let replacement = edit["newText"].as_str().ok_or("missing newText")?;
         changes.push((start, end, replacement));
     }
     changes.sort_by_key(|&(start, end, _)| (start, end));
@@ -105,13 +105,51 @@ fn transform(text: &str, edits: &Value, encoding: &str) -> Result<String> {
     Ok(result)
 }
 
-fn stage(path: &Path, text: &str) -> Result<NamedTempFile> {
-    let mut file = NamedTempFile::new_in(path.parent().context("no parent")?)?;
-    file.write_all(text.as_bytes())?;
-    file.as_file()
-        .set_permissions(path.metadata()?.permissions())?;
-    file.as_file().sync_all()?;
-    Ok(file)
+struct Staged(PathBuf);
+
+impl Staged {
+    fn create(path: &Path, text: &str) -> Result<Self> {
+        let dir = path.parent().ok_or("no parent")?;
+        let permissions = path.metadata()?.permissions();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".structured-tools-{pid}-{n}.tmp"));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&tmp) {
+                Ok(mut file) => {
+                    let staged = Self(tmp);
+                    file.write_all(text.as_bytes())?;
+                    file.set_permissions(permissions)?;
+                    file.sync_all()?;
+                    return Ok(staged);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn persist(mut self, target: &Path) -> Result<()> {
+        fs::rename(&self.0, target)?;
+        self.0.clear();
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
 }
 
 pub struct Plan {
@@ -164,7 +202,7 @@ pub async fn apply(
                 "resource operations are unsupported"
             );
             let doc = &change["textDocument"];
-            let uri = doc["uri"].as_str().context("missing edit URI")?;
+            let uri = doc["uri"].as_str().ok_or("missing edit URI")?;
             ensure!(
                 uri_key(uri) != src.uri || doc["version"].is_null() || doc["version"] == version,
                 "unverified document version"
@@ -172,7 +210,7 @@ pub async fn apply(
             files.push((uri, &change["edits"], doc["version"].clone()));
         }
     } else {
-        bail!("no workspace edit returned");
+        return Err("no workspace edit returned".into());
     }
     ensure!(!files.is_empty(), "no files to edit");
     let mut paths = HashSet::new();
@@ -218,7 +256,7 @@ impl Plan {
                 );
                 doc["text"]
                     .as_str()
-                    .context("missing editor text")?
+                    .ok_or("missing editor text")?
                     .to_owned()
             } else {
                 ensure!(
@@ -248,24 +286,19 @@ impl Plan {
         let changes = &self.changes;
         let staged = changes
             .iter()
-            .map(|c| stage(&c.path, &c.after))
+            .map(|c| Staged::create(&c.path, &c.after))
             .collect::<Result<Vec<_>>>()?;
         for (index, (c, tmp)) in changes.iter().zip(staged).enumerate() {
-            let publish = || -> Result<()> {
-                c.check()?;
-                tmp.persist(&c.path)?;
-                Ok(())
-            };
-            if let Err(err) = publish() {
+            if let Err(err) = c.check().and_then(|()| tmp.persist(&c.path)) {
                 for previous in changes[..index].iter().rev() {
                     ensure!(
                         fs::read_to_string(&previous.path)? == previous.after,
                         "{err}. Concurrent change prevented rollback of {}",
                         previous.path.display()
                     );
-                    stage(&previous.path, &previous.before)?
+                    Staged::create(&previous.path, &previous.before)?
                         .persist(&previous.path)
-                        .context("rollback failed")?;
+                        .map_err(|e| e.context("rollback failed"))?;
                 }
                 return Err(err);
             }
@@ -288,12 +321,19 @@ mod tests {
     }
     #[tokio::test]
     async fn validate_before_publishing() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("project");
-        fs::create_dir(&root).unwrap();
+        let temp = std::env::temp_dir().join(format!(
+            "structured-tools-edits-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = temp.join("project");
+        fs::create_dir_all(&root).unwrap();
         let file = root.join("lib.rs");
         fs::write(&file, "abc").unwrap();
-        let outside = temp.path().join("other.rs");
+        let outside = temp.join("other.rs");
         fs::write(&outside, "def").unwrap();
         let hub = crate::mux::Hub::new(root.canonicalize().unwrap());
         let pool = Pool::new(root.canonicalize().unwrap(), hub.handle());
@@ -307,5 +347,6 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(file).unwrap(), "abc");
         hub.shutdown().await;
+        let _ = fs::remove_dir_all(&temp);
     }
 }

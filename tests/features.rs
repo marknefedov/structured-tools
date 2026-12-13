@@ -5,9 +5,27 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
-use url::Url;
+
+fn file_uri(path: &Path) -> String {
+    let s = path.to_str().unwrap().replace('\\', "/");
+    let encoded: String = s
+        .bytes()
+        .map(|b| {
+            if b == b' ' {
+                "%20".into()
+            } else {
+                (b as char).to_string()
+            }
+        })
+        .collect();
+    if cfg!(windows) {
+        format!("file:///{encoded}")
+    } else {
+        format!("file://{encoded}")
+    }
+}
 
 fn send(out: &mut impl Write, mut msg: Value) {
     msg["jsonrpc"] = json!("2.0");
@@ -204,6 +222,10 @@ impl Client {
             if cfg!(windows) { "USERPROFILE" } else { "HOME" },
             root.parent().unwrap(),
         )
+        .env(
+            if cfg!(windows) { "TMP" } else { "TMPDIR" },
+            root.parent().unwrap(),
+        )
         .env("STRUCTURED_TOOLS_TIMEOUT_SECS", "2")
         .env("SCRIPT_SERVER", "1");
         cmd.env("STRUCTURED_TOOLS_RUST_ANALYZER", &exe);
@@ -280,10 +302,8 @@ impl Drop for Client {
 }
 
 fn editors(root: &Path) {
-    let uri = Url::from_file_path(root.join("lib.rs"))
-        .unwrap()
-        .to_string();
-    let folders = json!([{"name":"first","uri":Url::from_directory_path(root).unwrap().to_string()},{"name":"second","uri":Url::from_directory_path(root.parent().unwrap()).unwrap().to_string()}]);
+    let uri = file_uri(&root.join("lib.rs"));
+    let folders = json!([{"name":"first","uri":format!("{}/", file_uri(root))},{"name":"second","uri":format!("{}/", file_uri(root.parent().unwrap()))}]);
     let init = |version: u32| {
         let mut c = Client::new(root, false);
         let pid = c.request(
@@ -363,10 +383,10 @@ fn mixed(root: &Path, agent_first: bool, custom: bool) {
     let file = root.join("lib.rs");
     fs::write(&file, "fn d() {}").unwrap();
     fs::write(root.join("mixed"), "").unwrap();
-    let uri = Url::from_file_path(&file).unwrap().to_string();
+    let uri = file_uri(&file);
     // Editors may spell an existing file URI differently from the agent.
     let uri = uri.replace("lib.rs", "l%69b.rs");
-    let root_uri = Url::from_directory_path(root).unwrap().to_string();
+    let root_uri = format!("{}/", file_uri(root));
     let init = json!({"rootUri":root_uri,"workspaceFolders":[{"name":"project","uri":root_uri}],
         "capabilities":{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true}}},
         "initializationOptions":if custom{json!({"config":"test"})}else{Value::Null}});
@@ -540,15 +560,23 @@ fn main() {
     if env::var_os("SCRIPT_SERVER").is_some() {
         return fake();
     }
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("project");
-    fs::create_dir(&root).unwrap();
+    let temp = env::temp_dir().join(format!(
+        "structured-tools-features-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let root = temp.join("project");
+    fs::create_dir_all(&root).unwrap();
     fs::write(root.join("lib.rs"), "fn f() {}").unwrap();
-    mixed(&temp.path().join("ide-first"), false, false);
-    mixed(&temp.path().join("agent-first"), true, false);
-    mixed(&temp.path().join("custom"), true, true);
+    mixed(&temp.join("ide-first"), false, false);
+    mixed(&temp.join("agent-first"), true, false);
+    mixed(&temp.join("custom"), true, true);
     editors(&root);
     tools(&root);
+    let _ = fs::remove_dir_all(&temp);
     println!(
         "passed plain LSP sharing, callback routing, isolation, MCP queries and guarded writes"
     );

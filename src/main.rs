@@ -1,3 +1,11 @@
+macro_rules! ensure {
+    ($cond:expr, $($arg:tt)+) => {
+        if !$cond {
+            return Err($crate::Error::from(format!($($arg)+)));
+        }
+    };
+}
+
 mod broker;
 mod edits;
 mod lsp;
@@ -5,16 +13,60 @@ mod mux;
 mod symbols;
 mod tools;
 
-use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const MAX_CLIENTS: usize = 64;
 
-fn main() -> Result<()> {
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Message(Cow<'static, str>),
+    #[error("{0}: {1}")]
+    Context(Cow<'static, str>, #[source] Box<Error>),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Int(#[from] std::num::ParseIntError),
+    #[error("timed out")]
+    Timeout(#[from] tokio::time::error::Elapsed),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    pub fn context(self, context: impl Into<Cow<'static, str>>) -> Self {
+        Self::Context(context.into(), Box::new(self))
+    }
+}
+
+impl From<&'static str> for Error {
+    fn from(s: &'static str) -> Self {
+        Self::Message(Cow::Borrowed(s))
+    }
+}
+
+impl From<String> for Error {
+    fn from(s: String) -> Self {
+        Self::Message(Cow::Owned(s))
+    }
+}
+
+fn main() -> ExitCode {
+    if let Err(err) = run() {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn run() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let mut root: Option<PathBuf> = None;
     let mut serve = false;
@@ -22,7 +74,7 @@ fn main() -> Result<()> {
     let mut command = vec![];
     while let Some(arg) = args.next() {
         if arg == "--root" {
-            root = Some(args.next().context("--root needs a directory")?.into());
+            root = Some(args.next().ok_or("--root needs a directory")?.into());
         } else if arg == "lsp" {
             lsp_mode = true;
         } else if lsp_mode && arg == "--" {
@@ -30,13 +82,16 @@ fn main() -> Result<()> {
             break;
         } else if arg == "--broker" {
             serve = true;
+        } else if arg == "--version" || arg == "-V" {
+            println!("structured-tools {VERSION}");
+            return Ok(());
         } else if arg == "--help" || arg == "-h" {
             println!(
-                "structured-tools [--root DIRECTORY]\nRun the MCP server over stdio. Defaults to the nearest Git root or current directory.\n\nstructured-tools lsp [--root DIRECTORY] -- SERVER [ARGS...]\nShare a language server over standard LSP stdio."
+                "structured-tools [--root DIRECTORY]\nRun the MCP server over stdio. Defaults to the nearest Git root or current directory.\n\nstructured-tools lsp [--root DIRECTORY] -- SERVER [ARGS...]\nShare a language server over standard LSP stdio.\n\nstructured-tools --version, -V\nPrint the version and exit."
             );
             return Ok(());
         } else {
-            anyhow::bail!("unknown argument {arg:?}");
+            return Err(format!("unknown argument {arg:?}").into());
         }
     }
     if lsp_mode {
@@ -56,7 +111,7 @@ fn main() -> Result<()> {
         }
     }
     .canonicalize()
-    .context("resolving project root")?;
+    .map_err(|e| Error::from(e).context("resolving project root"))?;
     ensure!(root.is_dir(), "project root must be a directory");
     if serve {
         return broker::serve(root);
@@ -104,7 +159,7 @@ fn handle(client: &mut broker::Client, msg: Value) -> Option<Value> {
             }
             let (failed, text) = match client.call(params) {
                 Ok(data) => (false, data.to_string()),
-                Err(err) => (true, format!("{err:#}")),
+                Err(err) => (true, err.to_string()),
             };
             json!({"content":[{"type":"text","text":text}],"isError":failed})
         }

@@ -13,7 +13,7 @@ Download a binary from the [latest release](https://github.com/marknefedov/struc
 | Linux ARM64 | [tar.gz](https://github.com/marknefedov/structured-tools/releases/latest/download/structured-tools-linux-arm64.tar.gz) |
 | macOS ARM64 | [tar.gz](https://github.com/marknefedov/structured-tools/releases/latest/download/structured-tools-macos-arm64.tar.gz) |
 
-Each release includes [SHA-256 checksums](https://github.com/marknefedov/structured-tools/releases/latest/download/SHA256SUMS).
+Each release includes [SHA-256 checksums](https://github.com/marknefedov/structured-tools/releases/latest/download/SHA256SUMS). Run `structured-tools --version` to check the installed version.
 
 Build with a recent stable Rust toolchain.
 
@@ -114,16 +114,16 @@ The broker serializes mutations and validates the source snapshot, project conta
 
 ## MCP sharing and limits
 
-- The broker listens on loopback. A per-project file lock prevents simultaneous startup races. A random handshake and port are stored under `~/.structured-tools`. Keep that directory private. Only use trusted projects and tools. Language servers can run build scripts or access dependencies outside the root.
+- The broker listens on loopback. A per-project file lock prevents simultaneous startup races. The broker stores its port, random handshake and locks in the OS temporary directory, under `structured-tools` on Windows or `structured-tools-<uid>` on Unix. Use a private temp directory on Windows. Clients must use the same temp directory to share a broker. Only use trusted projects and tools. Language servers can run build scripts or access dependencies outside the root.
 - Each agent processes its own MCP calls in order. Separate agents can have queries in flight concurrently, even against one server. The broker assigns fresh LSP IDs, handles server requests and routes out-of-order replies back to the caller.
 - MCP addresses existing UTF-8 project files up to 4 MiB. The broker uses the editor's unsaved snapshot when open, with the same size limit. Otherwise overlapping requests share a temporary open until the last reply. Retry a query if the editor changed state while it ran. Other files depend on the language server's workspace indexing and file watching.
 - Slow requests are individually cancelled after 40 seconds. Set `STRUCTURED_TOOLS_TIMEOUT_SECS` to 1–90 to adjust this. A crashed server fails its outstanding requests and restarts on the next call. Rust queries wait for initial indexing when rust-analyzer reports progress. Retry if the first call reports that indexing continues.
 - Each stdio client holds one connection to the project broker, including between calls. When the last client disconnects or crashes, the broker immediately starts shutting down all language servers and removes its endpoint and lock files. There is no idle timer.
-- If the broker crashes, the next startup reclaims abandoned state under `~/.structured-tools` after obtaining the corresponding OS lock. Live projects keep their locks. An existing client reconnects and retries a read-only call once if the connection is lost.
+- If the broker crashes, the next startup reclaims abandoned state in the temporary directory after obtaining the corresponding OS lock. Live projects keep their locks. An existing client reconnects and retries a read-only call once if the connection is lost.
 
 ## Development
 
-Create a `feature/<name>` branch from `master` and open a pull request back to `master`. GitHub Actions uses the latest stable Rust toolchain and [mr-boxington](https://github.com/jdx/mr-boxington) for linting, tests and release builds on each platform. Feature branches and pull requests run CI only. Each successful push to `master` publishes a numbered GitHub release with all four archives.
+Create a `feature/<name>` branch from `master` and open a pull request back to `master`. GitHub Actions uses the latest stable Rust toolchain and [mr-boxington](https://github.com/jdx/mr-boxington) for linting, tests and release builds on each platform. Branch pushes and pull requests run CI only.
 
 Run the checks locally with Cargo.
 
@@ -139,3 +139,17 @@ CI runs the full suite with debug assertions and repeats the broker tests agains
 The mixed-client suite covers hierarchical lookup, diagnostics, guarded writes, both client startup orders, editor-mediated changes, stale lookups, requests in both directions, conflicting buffers and multi-root folder changes.
 
 For a live check, launch several clients against a small Rust crate with `rust-analyzer` on their shared `PATH`. Request the same function with `read_symbol` concurrently, then compare `status` results. A Windows release smoke test with 20 clients returned the expected source to all 20 and reported a single broker PID and a single rust-analyzer PID. This checks process sharing. Actual memory use depends on the workspace and language server.
+
+## Publishing a release
+
+Set `package.version` in `Cargo.toml` according to [Semantic Versioning](https://semver.org/). Run `cargo check` to refresh `Cargo.lock` and commit both files. The CLI and MCP server report this same version.
+
+After merging, tag the release commit on `master` with `vMAJOR.MINOR.PATCH`. For example, to release version `0.1.2` from the tip of `master`, run
+
+```sh
+git fetch origin master
+git tag v0.1.2 origin/master
+git push origin v0.1.2
+```
+
+CI checks the tag against each binary's version and publishes the four archives and `SHA256SUMS` only after all platforms pass. Use a new version for each release.

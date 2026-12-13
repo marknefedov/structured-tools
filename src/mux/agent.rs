@@ -2,10 +2,9 @@
 //! source to a group and revision once, even when it makes several LSP calls.
 use super::{Event, Group, Handle, Id, Router};
 use crate::{
-    lsp,
-    tools::{Language, Query, Source, uri_key},
+    Result, lsp,
+    tools::{Language, Query, Source, simplified, uri_key},
 };
-use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -14,11 +13,6 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::{Mutex, oneshot};
-
-enum Commit {
-    Done(Value),
-    Editor(oneshot::Receiver<Result<Value>>),
-}
 
 pub type Response<T> = oneshot::Sender<Result<T>>;
 
@@ -47,10 +41,10 @@ impl Pool {
             .0
             .send(Event::Action(Box::new(move |router| f(router, reply))))
             .await
-            .map_err(|_| anyhow::anyhow!("broker stopped"))?;
+            .map_err(|_| "broker stopped")?;
         result
             .await
-            .context("language server session stopped before replying")?
+            .map_err(|_| "language server session stopped before replying")?
     }
 
     pub async fn source(&self, path: &Path) -> Result<Source> {
@@ -88,7 +82,7 @@ impl Pool {
                 sessions.push(group.status());
             }
             let status = json!({
-                "root":dunce::simplified(&router.root),
+                "root":simplified(&router.root),
                 "broker_pid":std::process::id(),
                 "servers":servers,
                 "sessions":sessions
@@ -108,28 +102,8 @@ impl Pool {
     }
 
     pub async fn apply(&self, plan: crate::edits::Plan) -> Result<Value> {
-        self.call(move |router, reply| {
-            let result = router.apply(plan);
-            match result {
-                Ok(Commit::Editor(pending)) => {
-                    tokio::spawn(async move {
-                        let result = pending.await.unwrap_or_else(|_| {
-                            Err(anyhow::anyhow!(
-                                "editor disconnected, edit outcome unknown. Check before retrying"
-                            ))
-                        });
-                        let _ = reply.send(result);
-                    });
-                }
-                Ok(Commit::Done(result)) => {
-                    let _ = reply.send(Ok(result));
-                }
-                Err(e) => {
-                    let _ = reply.send(Err(e));
-                }
-            }
-        })
-        .await
+        self.call(move |router, reply| router.apply(plan, reply))
+            .await
     }
 }
 
@@ -188,7 +162,7 @@ impl Router {
         let group = self
             .groups
             .get_mut(&src.group)
-            .context("session changed, retry")?;
+            .ok_or("session changed, retry")?;
         ensure!(
             group.agent.revision == src.revision,
             "editor state changed during lookup, retry"
@@ -213,7 +187,24 @@ impl Router {
         Ok(json!({"server":server,"pid":group.pid}))
     }
 
-    fn apply(&mut self, mut plan: crate::edits::Plan) -> Result<Commit> {
+    fn apply(&mut self, mut plan: crate::edits::Plan, reply: Response<Value>) {
+        match self.prepare_apply(&mut plan) {
+            Ok((Some(id), payload)) => {
+                self.groups
+                    .get_mut(&plan.source.group)
+                    .unwrap()
+                    .apply_edit(id, payload, reply);
+            }
+            Ok((None, result)) => {
+                let _ = reply.send(Ok(result));
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e));
+            }
+        }
+    }
+
+    fn prepare_apply(&mut self, plan: &mut crate::edits::Plan) -> Result<(Option<Id>, Value)> {
         ensure!(
             !self.groups.values().any(Group::transitioning),
             "editor buffers are moving between sessions, retry"
@@ -241,15 +232,15 @@ impl Router {
         let group = self.bound(&plan.source)?;
         let payload = plan.validate(&open, |uri| group.version(uri))?;
         if plan.preview {
-            return Ok(Commit::Done(payload));
+            return Ok((None, payload));
         }
-        let target = group.edit_target(owner)?;
-        if let Some(id) = target {
-            return Ok(Commit::Editor(group.apply_edit(id, payload)?));
+        if let Some(id) = group.edit_target(owner)? {
+            return Ok((Some(id), payload));
         }
         ensure!(owner.is_none(), "cannot write an open file directly");
         plan.publish()?;
-        Ok(Commit::Done(
+        Ok((
+            None,
             json!({"applied":true,"via":"disk","files":plan.changes.iter().map(|c|&c.uri).collect::<Vec<_>>()}),
         ))
     }
