@@ -62,7 +62,7 @@ Register `structured-tools` **once globally** as a stdio MCP server in Codex, Cl
   - An optional `"root"` argument on any tool, or
   - Client `roots/list` (including `notifications/roots/list_changed`) when using relative paths.
 - **Strict single-project sandbox (`--root DIR`):** Pass `args: ["--root", "/path/to/repo"]` if you want to pin and lock an MCP server instance strictly to one project directory.
-- **No manual daemon:** Each active project gets its own isolated broker started on demand; idle connections are evicted automatically (`STRUCTURED_TOOLS_IDLE_SECS`, default `600`, and `STRUCTURED_TOOLS_MAX_PROJECTS`, default `8`).
+- **No manual daemon:** Each active project gets its own isolated broker started on demand; in global MCP mode, idle connections are evicted automatically (`STRUCTURED_TOOLS_IDLE_SECS`, default `600` s, and `STRUCTURED_TOOLS_MAX_PROJECTS`, default `8`), closing the broker when that agent was its last client.
 
 ### Language Server Discovery & Configuration
 
@@ -156,7 +156,7 @@ To let coding agents reuse your editor's live language server and unsaved buffer
 - **Session selection:** MCP adopts live editor sessions holding the target file (even for custom LSPs not in the config) and prefers live sessions with matching arguments for closed files. Conflicting open buffers or ambiguous sessions return an error.
 - **Editor disconnect:** If MCP clients are still connected when an editor exits, a server used by MCP stays warm and releases only the editor's open documents.
 - **Git worktrees:** Each canonical worktree root gets its own broker and index. Pass matching `--root` paths if an editor opens a subdirectory or multi-root workspace.
-- **Position encoding:** Requires LSP 3.17 `capabilities.positionEncoding` (defaulting to `utf-16`). MCP coordinate inputs are always zero-based lines and **UTF-16** columns; the broker converts them to the server's negotiated encoding (`utf-8`, `utf-16`, or `utf-32`), and returned LSP ranges use the negotiated encoding.
+- **Position encoding:** Requires LSP 3.17 `capabilities.positionEncoding` (defaulting to `utf-16`). MCP coordinate inputs (`line`/`character`, `end_line`/`end_character`) are always zero-based lines and **UTF-16** columns; the broker converts them to each server's negotiated encoding (`utf-8`, `utf-16`, or `utf-32`). Single-server LSP responses return ranges in that server's negotiated encoding (`diagnostics` also tags `"_server"`, and `"_encoding"` when non-UTF-16, so diagnostics can be safely passed to `code_actions`). When `diagnostics` or `code_actions` merges results across multiple servers, each returned item is tagged with `"_server"` and target-file ranges (diagnostic ranges and target-file code-action diagnostic/edit ranges) are normalized to **UTF-16**; passing those diagnostics back into `code_actions` routes each item to its originating server, strips `_server`/`_encoding`, and converts ranges back to the server's negotiated encoding.
 
 ### Matching Executables with Version Managers & Shims
 
@@ -189,7 +189,7 @@ All responses are JSON encoded as MCP text content. Tool availability and comple
 
 ### Targeting Rules
 
-Every tool except `status` accepts an optional `root` directory, an optional `server` name (when multiple servers handle a file), and a `path` (absolute recommended, or relative to the active workspace/project root; up to 4 MiB UTF-8). `find_symbol` (in `"workspace"` scope) and `restart_language_server` can also omit `path` when `root`/`server` or a single workspace root identifies the target.
+Every tool except `status` accepts an optional `root` directory, an optional `server` name (when multiple servers handle a file), and a `path` (absolute recommended, or relative to the active workspace/project root; up to 4 MiB UTF-8). `find_symbol` (in `"workspace"` scope) can omit `path` when `root`/`server` or a single workspace root identifies the target; `restart_language_server` requires either `path` or `server` (and `path` when multiple workspace instances of the same server are running).
 
 Tools marked **Target** accept *either*:
 - **`name`**: a unique symbol name or hierarchical `parent/child` path (e.g., `impl Group/attach`). Prefix with `/` to require an exact full path from the file root. Ambiguous names return an error. The broker resolves the position from the symbol's `selectionRange`, falling back to `range.start`.
@@ -199,8 +199,8 @@ Tools marked **Target** accept *either*:
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
-| `status` | optional `root`, optional `path` | In global mode with no arguments, lists connected `projects`, `client_roots`, and `shim_pid` without spawning brokers. With `root`/`path` (or `--root`), returns that project's `broker_pid`, active `servers`, `sessions` (including resolved `executable`), `warnings` (when present), and `available` discovered servers. |
-| `restart_language_server` | optional `root`, `path`, `server` | Restart a headless language server for `path` (or the named `server`). Refused while an editor is attached. |
+| `status` | optional `root`, optional `path`, optional `include_available` (`bool`, default `true`) | In global mode with no arguments, lists connected `projects`, `client_roots`, and `shim_pid` without spawning brokers. With `root`/`path` (or `--root`), returns that project's `broker_pid`, active `servers`, `sessions` (including resolved `executable`), `warnings` (when present), and (unless `include_available` is `false`) `available` discovered servers. |
+| `restart_language_server` | `path` or `server` (at least one required), optional `root` | Restart a headless language server selected by `path` or `server` name (pass `path` if multiple workspace instances of the same server are running). Refused while an editor is attached. |
 
 ### Symbols & Search
 
@@ -230,8 +230,8 @@ Tools marked **Target** accept *either*:
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
-| `diagnostics` | `path`, optional `name`, optional `server` | Diagnostics for a file, or filtered to a symbol's range. Merges results across primary and auxiliary servers unless `server` is specified. Uses pull diagnostics (`textDocument/diagnostic`) when advertised, otherwise waits for `publishDiagnostics`. |
-| `code_actions` | `path`, Target, optional `end_line`, `end_character`, `diagnostics`, `only`, `server` | List available code actions at a position or range without executing them. Merges actions across primary and auxiliary servers unless `server` is specified. |
+| `diagnostics` | `path`, optional `name`, optional `server` | Diagnostics for a file, or filtered to a symbol's range. Merges results across primary and auxiliary servers (5 s cap per auxiliary) unless `server` is specified, tagging `"_server"` and normalizing multi-server ranges to UTF-16. Uses pull diagnostics (`textDocument/diagnostic`) when advertised, otherwise waits for `publishDiagnostics`. |
+| `code_actions` | `path`, Target, optional `end_line`, `end_character`, `diagnostics`, `only`, `server` | List available code actions at a position or range without executing them. Merges actions across primary and auxiliary servers (5 s cap per auxiliary) unless `server` is specified, tagging `"_server"` and normalizing target-file diagnostic/edit ranges to UTF-16 when merging across multiple servers. |
 
 ### Guarded Editing
 
@@ -282,14 +282,14 @@ Every mutation is serialized inside the broker and fully validated before anythi
 | `STRUCTURED_TOOLS_<SERVER>` | Override the executable for any language server (absolute file path, e.g. `STRUCTURED_TOOLS_RUST_ANALYZER`). |
 | `STRUCTURED_TOOLS_CONFIG` | Path to a global JSON config file (overrides the default OS config path). |
 | `STRUCTURED_TOOLS_NO_TOOL_DIRS` | When set, disables scanning common user tool and IDE extension directories. |
-| `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout before global MCP mode drops an unused project broker connection (default `600`; `0` disables). |
+| `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout in seconds before global MCP mode drops an unused project broker connection (default `600`; `0` disables). Dropping the connection shuts down the broker if that agent was its last client. |
 | `STRUCTURED_TOOLS_MAX_PROJECTS` | Maximum concurrently connected project brokers kept open by one global MCP client (default `8`). |
 | `STRUCTURED_TOOLS_TIMEOUT_SECS` | Per-request timeout in seconds for MCP queries (`1`–`90`, default `40`). |
 
 ### Architecture & Operational Details
 
 - **Authentication & state directory:** Each broker binds an ephemeral `127.0.0.1` port and performs a mutual 32-byte random handshake with clients. Endpoint records (`*.addr`) and OS file locks (`*.lock`) live in the OS temporary directory under `structured-tools` (Windows) or `structured-tools-<uid>` with `0700` ownership verification (Unix). Clients must share the same temp directory and binary version to share a broker.
-- **Zero idle timer:** Each MCP or LSP proxy process holds an open connection to the broker. When the last client disconnects or crashes, the broker immediately shuts down all language servers (reaping process trees via Windows Job Objects or Unix process groups / `PR_SET_PDEATHSIG` on Linux) and removes its state files.
+- **Broker shutdown & idle eviction:** The broker itself has no idle timer—each MCP or LSP proxy process holds an open connection, and when the last client disconnects or crashes, the broker immediately shuts down all language servers (reaping process trees via Windows Job Objects or Unix process groups / `PR_SET_PDEATHSIG` on Linux) and removes its state files. In global MCP mode, `STRUCTURED_TOOLS_IDLE_SECS` (default `600` s; `0` disables) automatically evicts unused per-project broker connections (checked periodically and before tool calls), which closes the broker if that agent was its last client.
 - **Crash recovery:** If a broker dies unexpectedly, the next startup reclaims unlocked stale state files. Live MCP clients automatically reconnect and retry read-only calls once.
 - **Concurrency & indexing:** Each MCP client executes its own calls sequentially, while separate agents run concurrently against the same language server with out-of-order reply routing. For files not open in an editor, overlapping MCP queries share a temporary `didOpen` until the last in-flight request completes. On `rust-analyzer`, initial headless MCP queries wait briefly (up to 25 seconds) while `experimental/serverStatus` reports active indexing; retry if the server is still indexing.
 - **Limits:** Up to 64 concurrent broker clients; 4 MiB max file/buffer size for MCP tools; 16 MiB max LSP frame size.
@@ -313,7 +313,7 @@ cargo test --release --locked --test multiplex --test features
 All tests are self-contained and require **no installed language servers**—the integration binaries double as scripted language servers:
 
 - **Unit tests (`src/`):** UTF-8/UTF-16/UTF-32 offset math, incremental buffer replay, symbol path resolution, URI encoding, LSP framing, and pre-publish edit validation.
-- **Broker lifecycle (`tests/multiplex.rs`):** Concurrent multiplexing, reverse reply ordering, request timeout isolation, mid-request disconnects, broker crash recovery, lock contention, and last-client shutdown (re-run against the release binary in CI).
+- **Broker lifecycle (`tests/multiplex.rs`):** Concurrent multiplexing, reverse reply ordering, external file-change detection during active lookups, project containment and worktree isolation, LSP crash restart, request timeout isolation, mid-request and init-time disconnects, broker crash recovery, lock contention, and last-client shutdown (re-run against the release binary in CI).
 - **MCP & LSP features (`tests/features.rs`):** Editor-first and agent-first sharing, custom editor handoff, live unsaved buffers, `workspace/applyEdit` routing, callback forwarding, conflict splitting, diagnostics (push and pull), hierarchical lookup, and guarded writes.
 
 CI runs on Windows x64, Linux x64, Linux ARM64, and macOS ARM64 with the latest stable Rust toolchain and [mr-boxington](https://github.com/jdx/mr-boxington).

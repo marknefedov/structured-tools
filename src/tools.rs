@@ -1,6 +1,6 @@
 use crate::{
     Result, edits,
-    lsp::{PositionEncoding, is_truly_relative, project_file, simplified},
+    lsp::{PositionEncoding, is_truly_relative, project_file, simplified, uri_key},
     mux::Pool,
     symbols,
 };
@@ -19,7 +19,7 @@ const TOOLS: &[(&str, &str, &str)] = &[
     (
         "restart_language_server",
         "",
-        "Restart a headless language server selected by path or server name. Refused while an editor is attached.",
+        "Restart a headless language server. Requires 'path' or 'server'. Refused while an editor is attached.",
     ),
     (
         "symbols",
@@ -199,9 +199,29 @@ fn schema(name: &str, description: &str) -> Value {
         "minLength": 1,
         "description": "Unique name or parent/child path (prefix / for full path). Provide either 'name' OR both 'line' and 'character'."
     });
+    let name_only_selector = json!({
+        "type": "string",
+        "minLength": 1,
+        "description": "Unique symbol name or parent/child path (prefix / for full path)."
+    });
 
     match name {
-        "status" | "symbols" | "restart_language_server" => (),
+        "status" => {
+            props["include_available"] = json!({
+                "type": "boolean",
+                "default": true,
+                "description": "Include discovered available servers in single-project status output (default true)."
+            });
+        }
+        "symbols" => (),
+        "restart_language_server" => {
+            props["path"]["description"] = json!(
+                "File path (absolute recommended, or relative to project root). Required unless 'server' is provided."
+            );
+            props["server"]["description"] = json!(
+                "Language server name (call status to see available servers). Required unless 'path' is provided."
+            );
+        }
         "find_symbol" => {
             props["query"] = json!({"type": "string", "minLength": 1, "description": "Substring or symbol path query."});
             required.push("query");
@@ -218,7 +238,15 @@ fn schema(name: &str, description: &str) -> Value {
         | "insert_before_symbol"
         | "insert_after_symbol"
         | "diagnostics" => {
-            props["name"] = selector;
+            props["name"] = if name == "diagnostics" {
+                json!({
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional unique symbol name or parent/child path (prefix / for full path) to filter diagnostics to that symbol's range."
+                })
+            } else {
+                name_only_selector
+            };
             if name != "diagnostics" {
                 required.push("name");
             }
@@ -382,6 +410,11 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
     let method = TOOLS.iter().find(|t| t.0 == name).ok_or("unknown tool")?.1;
     let args = &call["arguments"];
     if name == "status" {
+        ensure!(
+            args.get("include_available")
+                .is_none_or(|v| v.is_null() || v.is_boolean()),
+            "expected boolean include_available"
+        );
         let include_available = args
             .get("include_available")
             .and_then(Value::as_bool)
@@ -609,7 +642,14 @@ async fn run_diagnostics(
                     {
                         item["range"] = norm;
                     }
-                    item["_server"] = json!(src.server_name);
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("_server".into(), json!(src.server_name));
+                    }
+                } else if let Some(obj) = item.as_object_mut() {
+                    obj.insert("_server".into(), json!(src.server_name));
+                    if src.encoding != PositionEncoding::Utf16 {
+                        obj.insert("_encoding".into(), json!(src.encoding.as_str()));
+                    }
                 }
                 merged.push(item);
             }
@@ -626,12 +666,147 @@ async fn run_diagnostics(
     Ok(Value::Array(merged))
 }
 
+fn parse_code_action_diagnostics(args: &Value) -> Result<Vec<Value>> {
+    match args.get("diagnostics") {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(items)) => {
+            ensure!(
+                items.iter().all(Value::is_object),
+                "expected diagnostics to be an array of objects"
+            );
+            Ok(items.clone())
+        }
+        Some(_) => Err("expected diagnostics to be an array of objects".into()),
+    }
+}
+
+fn parse_code_action_only(args: &Value) -> Result<Option<Value>> {
+    match args.get("only") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            ensure!(
+                items
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.is_empty())),
+                "expected only to be an array of nonempty strings"
+            );
+            Ok(Some(Value::Array(items.clone())))
+        }
+        Some(_) => Err("expected only to be an array of nonempty strings".into()),
+    }
+}
+
+fn prepare_server_diagnostics(
+    src: &Source,
+    diagnostics: &[Value],
+    multi: bool,
+) -> Result<Vec<Value>> {
+    let mut server_diags = Vec::with_capacity(diagnostics.len());
+    for d in diagnostics {
+        let mut clean = d.clone();
+        let obj = clean
+            .as_object_mut()
+            .ok_or("expected diagnostics to be an array of objects")?;
+        let diag_server = match obj.remove("_server") {
+            Some(Value::String(s)) if !s.is_empty() => Some(s),
+            Some(Value::Null) | None => None,
+            Some(_) => return Err("diagnostic _server must be a nonempty string".into()),
+        };
+        let explicit_encoding = match obj.remove("_encoding") {
+            Some(Value::String(s)) => Some(PositionEncoding::parse(&s)?),
+            Some(Value::Null) | None => None,
+            Some(_) => return Err("diagnostic _encoding must be a position encoding string".into()),
+        };
+        if diag_server.as_deref().is_some_and(|s| s != src.server_name) {
+            continue;
+        }
+        let source_encoding = match explicit_encoding {
+            Some(enc) => Some(enc),
+            None if diag_server.is_some() || multi => Some(PositionEncoding::Utf16),
+            None => None,
+        };
+        if let Some(from) = source_encoding
+            && from != src.encoding
+            && clean.get("range").is_some_and(|r| !r.is_null())
+        {
+            clean["range"] = from
+                .convert_range_clamped(&src.text, &clean["range"], src.encoding)
+                .ok_or("invalid diagnostic range")?;
+        }
+        server_diags.push(clean);
+    }
+    Ok(server_diags)
+}
+
+fn normalize_text_edits(src: &Source, edits: &mut [Value]) {
+    for edit in edits {
+        if let Some(range) = edit.get("range")
+            && let Some(norm) =
+                src.encoding
+                    .convert_range_clamped(&src.text, range, PositionEncoding::Utf16)
+        {
+            edit["range"] = norm;
+        }
+    }
+}
+
+fn normalize_code_action(src: &Source, mut action: Value) -> Value {
+    let Some(obj) = action.as_object_mut() else {
+        return action;
+    };
+    if src.encoding != PositionEncoding::Utf16 {
+        if let Some(diags) = obj.get_mut("diagnostics").and_then(Value::as_array_mut) {
+            for diag in diags {
+                if let Some(range) = diag.get("range")
+                    && let Some(norm) = src.encoding.convert_range_clamped(
+                        &src.text,
+                        range,
+                        PositionEncoding::Utf16,
+                    )
+                {
+                    diag["range"] = norm;
+                }
+            }
+        }
+        if let Some(edit) = obj.get_mut("edit").and_then(Value::as_object_mut) {
+            let target_key = uri_key(&src.uri);
+            if let Some(changes) = edit.get_mut("changes").and_then(Value::as_object_mut) {
+                for (uri, edits) in changes {
+                    if uri_key(uri) == target_key
+                        && let Some(arr) = edits.as_array_mut()
+                    {
+                        normalize_text_edits(src, arr);
+                    }
+                }
+            }
+            if let Some(doc_changes) = edit
+                .get_mut("documentChanges")
+                .and_then(Value::as_array_mut)
+            {
+                for change in doc_changes {
+                    if change["textDocument"]["uri"]
+                        .as_str()
+                        .is_some_and(|u| uri_key(u) == target_key)
+                        && let Some(arr) = change.get_mut("edits").and_then(Value::as_array_mut)
+                    {
+                        normalize_text_edits(src, arr);
+                    }
+                }
+            }
+        }
+    }
+    obj.insert("_server".into(), json!(src.server_name));
+    action
+}
+
 async fn run_code_actions(
     pool: &Pool,
     path: &Path,
     server: Option<&str>,
     args: &Value,
 ) -> Result<Value> {
+    let diagnostics = parse_code_action_diagnostics(args)?;
+    let only = parse_code_action_only(args)?;
     let sources = pool.sources(path, server).await?;
     let primary = &sources[0];
     let pos = if args.get("name").is_some() {
@@ -663,13 +838,7 @@ async fn run_code_actions(
         .ok_or("invalid end position")?;
     ensure!(start_byte <= end_byte, "reversed range");
 
-    let diagnostics = args
-        .get("diagnostics")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let only = args.get("only").cloned();
-
+    let multi = sources.len() > 1;
     let mut tasks = tokio::task::JoinSet::new();
     for (idx, src) in sources.iter().cloned().enumerate() {
         let pool = pool.clone();
@@ -689,29 +858,8 @@ async fn run_code_actions(
             };
             p
         };
-        let mut server_diags = vec![];
-        for d in &diagnostics {
-            if d.get("_server")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s != src.server_name)
-            {
-                continue;
-            }
-            let mut clean = d.clone();
-            let had_server = clean
-                .as_object_mut()
-                .and_then(|obj| obj.remove("_server"))
-                .is_some();
-            if src.encoding != PositionEncoding::Utf16
-                && (had_server || sources.len() > 1)
-                && clean.get("range").is_some_and(|r| !r.is_null())
-            {
-                clean["range"] = PositionEncoding::Utf16
-                    .convert_range_clamped(&src.text, &clean["range"], src.encoding)
-                    .ok_or("invalid diagnostic range")?;
-            }
-            server_diags.push(clean);
-        }
+        let server_diags = prepare_server_diagnostics(&src, &diagnostics, multi)?;
+        let aux_limit = (idx > 0).then_some(Duration::from_secs(5));
         let only = only.clone();
         tasks.spawn(async move {
             let mut params = json!({
@@ -722,8 +870,10 @@ async fn run_code_actions(
             if let Some(only) = only {
                 params["context"]["only"] = only;
             }
-            let res = src.request(&pool, "textDocument/codeAction", params).await;
-            (idx, res)
+            let res = src
+                .request_with_timeout(&pool, "textDocument/codeAction", params, aux_limit)
+                .await;
+            (idx, src, res)
         });
     }
 
@@ -731,17 +881,21 @@ async fn run_code_actions(
     while let Some(joined) = tasks.join_next().await {
         responses.push(joined.map_err(|e| format!("codeAction task failed: {e}"))?);
     }
-    responses.sort_by_key(|(idx, _)| *idx);
+    responses.sort_by_key(|(idx, _, _)| *idx);
 
     let mut merged = vec![];
-    for (idx, res) in responses {
+    for (idx, src, res) in responses {
         let data = match res {
             Ok(data) => data,
             Err(err) if idx == 0 => return Err(err),
             Err(_) => continue,
         };
         if let Some(arr) = data.as_array() {
-            merged.extend(arr.iter().cloned());
+            if multi {
+                merged.extend(arr.iter().cloned().map(|a| normalize_code_action(&src, a)));
+            } else {
+                merged.extend(arr.iter().cloned());
+            }
         }
     }
     Ok(Value::Array(merged))
@@ -819,5 +973,261 @@ mod tests {
         );
         src.encoding = PositionEncoding::Utf32;
         assert_eq!(coordinates(&src, &args, "").unwrap()["character"], 2);
+    }
+
+    #[test]
+    fn name_only_tool_schemas_omit_line_and_character() {
+        let tools = list();
+        for name in [
+            "read_symbol",
+            "safe_delete_symbol",
+            "replace_symbol_body",
+            "insert_before_symbol",
+            "insert_after_symbol",
+            "diagnostics",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let props = &tool["inputSchema"]["properties"];
+            assert!(
+                props.get("line").is_none(),
+                "{name} should not declare line"
+            );
+            assert!(
+                props.get("character").is_none(),
+                "{name} should not declare character"
+            );
+            let desc = props["name"]["description"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing name description for {name}"));
+            assert!(
+                !desc.contains("line") && !desc.contains("character"),
+                "{name} name description must not mention line/character: {desc}"
+            );
+            let required = tool["inputSchema"]["required"].as_array().unwrap();
+            let requires_name = required.iter().any(|r| r == "name");
+            assert_eq!(requires_name, name != "diagnostics", "{name}");
+        }
+    }
+
+    #[test]
+    fn status_and_restart_schemas_match_handlers() {
+        let tools = list();
+        let status = tools.iter().find(|t| t["name"] == "status").unwrap();
+        assert_eq!(
+            status["inputSchema"]["properties"]["include_available"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            status["inputSchema"]["properties"]["include_available"]["default"],
+            true
+        );
+
+        let restart = tools
+            .iter()
+            .find(|t| t["name"] == "restart_language_server")
+            .unwrap();
+        let desc = restart["description"].as_str().unwrap();
+        assert!(
+            desc.contains("path") && desc.contains("server") && desc.contains("Requires"),
+            "restart_language_server description should state path or server is required: {desc}"
+        );
+    }
+
+    #[test]
+    fn code_action_input_validation_rejects_malformed_args() {
+        assert!(
+            parse_code_action_diagnostics(&json!({}))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_code_action_diagnostics(&json!({"diagnostics": null}))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            parse_code_action_diagnostics(&json!({"diagnostics": [{"message": "ok"}]})).unwrap(),
+            vec![json!({"message": "ok"})]
+        );
+        for bad in [
+            json!({"diagnostics": "not-an-array"}),
+            json!({"diagnostics": 42}),
+            json!({"diagnostics": {}}),
+            json!({"diagnostics": ["not-an-object"]}),
+            json!({"diagnostics": [null]}),
+            json!({"diagnostics": [{"message": "ok"}, 7]}),
+        ] {
+            assert!(
+                parse_code_action_diagnostics(&bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+
+        assert_eq!(parse_code_action_only(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_code_action_only(&json!({"only": null})).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_code_action_only(&json!({"only": ["quickfix", "refactor"]})).unwrap(),
+            Some(json!(["quickfix", "refactor"]))
+        );
+        for bad in [
+            json!({"only": "quickfix"}),
+            json!({"only": 42}),
+            json!({"only": {}}),
+            json!({"only": [""]}),
+            json!({"only": ["quickfix", ""]}),
+            json!({"only": [123]}),
+            json!({"only": [null]}),
+        ] {
+            assert!(
+                parse_code_action_only(&bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_action_diagnostics_handoff_preserves_attribution_and_encoding() {
+        let utf8_src = Source {
+            server_name: "uni-utf8".into(),
+            language_id: "plaintext".into(),
+            uri: "file:///repo/unicode.txt".into(),
+            text: Arc::new("🦀 fn".into()),
+            encoding: PositionEncoding::Utf8,
+            group: 1,
+            revision: 0,
+        };
+        let utf16_src = Source {
+            server_name: "uni-utf16".into(),
+            encoding: PositionEncoding::Utf16,
+            ..utf8_src.clone()
+        };
+
+        // Single-server UTF-8 diagnostic handed off to multi-server code_actions keeps native range
+        // and is not leaked to the UTF-16 server.
+        let single_diag = vec![json!({
+            "message": "utf8",
+            "range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}},
+            "_server": "uni-utf8",
+            "_encoding": "utf-8"
+        })];
+        let for_utf8 = prepare_server_diagnostics(&utf8_src, &single_diag, true).unwrap();
+        assert_eq!(for_utf8.len(), 1);
+        assert_eq!(
+            for_utf8[0]["range"],
+            json!({"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}})
+        );
+        assert!(for_utf8[0].get("_server").is_none());
+        assert!(for_utf8[0].get("_encoding").is_none());
+        assert!(
+            prepare_server_diagnostics(&utf16_src, &single_diag, true)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Multi-server UTF-16-normalized diagnostic converts back to UTF-8 for the UTF-8 server.
+        let multi_diag = vec![json!({
+            "message": "utf8",
+            "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 5}},
+            "_server": "uni-utf8"
+        })];
+        let converted = prepare_server_diagnostics(&utf8_src, &multi_diag, false).unwrap();
+        assert_eq!(
+            converted[0]["range"],
+            json!({"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}})
+        );
+
+        // Unattributed diagnostic passed to a single non-UTF-16 server is not blindly assumed UTF-16.
+        let raw_native = vec![json!({
+            "message": "raw",
+            "range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}}
+        })];
+        let kept = prepare_server_diagnostics(&utf8_src, &raw_native, false).unwrap();
+        assert_eq!(
+            kept[0]["range"],
+            json!({"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}})
+        );
+
+        // Unattributed diagnostic passed to multi-server code_actions assumes MCP UTF-16 input.
+        let raw_utf16 = vec![json!({
+            "message": "manual",
+            "range": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 5}}
+        })];
+        let from_utf16 = prepare_server_diagnostics(&utf8_src, &raw_utf16, true).unwrap();
+        assert_eq!(
+            from_utf16[0]["range"],
+            json!({"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}})
+        );
+
+        // Invalid _server / _encoding metadata is rejected.
+        assert!(prepare_server_diagnostics(&utf8_src, &[json!({"_server": 123})], true).is_err());
+        assert!(
+            prepare_server_diagnostics(&utf8_src, &[json!({"_encoding": "latin1"})], true).is_err()
+        );
+    }
+
+    #[test]
+    fn multi_server_code_action_normalization_tags_server_and_converts_target_ranges() {
+        let utf8_src = Source {
+            server_name: "uni-utf8".into(),
+            language_id: "plaintext".into(),
+            uri: "file:///repo/unicode.txt".into(),
+            text: Arc::new("🦀 fn".into()),
+            encoding: PositionEncoding::Utf8,
+            group: 1,
+            revision: 0,
+        };
+        let utf8_range =
+            json!({"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 7}});
+        let utf16_range =
+            json!({"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 5}});
+        let other_range =
+            json!({"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 10}});
+
+        let action = json!({
+            "title": "Rename fn",
+            "diagnostics": [{"message": "utf8", "range": utf8_range}],
+            "edit": {
+                "changes": {
+                    "file:///repo/unicode.txt": [{"range": utf8_range, "newText": "ok"}],
+                    "file:///repo/other.txt": [{"range": other_range, "newText": "x"}]
+                },
+                "documentChanges": [
+                    {
+                        "textDocument": {"uri": "file:///repo/unicode.txt", "version": 1},
+                        "edits": [{"range": utf8_range, "newText": "ok"}]
+                    },
+                    {
+                        "textDocument": {"uri": "file:///repo/other.txt", "version": 1},
+                        "edits": [{"range": other_range, "newText": "x"}]
+                    }
+                ]
+            }
+        });
+
+        let normalized = normalize_code_action(&utf8_src, action);
+        assert_eq!(normalized["_server"], "uni-utf8");
+        assert_eq!(normalized["diagnostics"][0]["range"], utf16_range);
+        assert_eq!(
+            normalized["edit"]["changes"]["file:///repo/unicode.txt"][0]["range"],
+            utf16_range
+        );
+        assert_eq!(
+            normalized["edit"]["changes"]["file:///repo/other.txt"][0]["range"],
+            other_range
+        );
+        assert_eq!(
+            normalized["edit"]["documentChanges"][0]["edits"][0]["range"],
+            utf16_range
+        );
+        assert_eq!(
+            normalized["edit"]["documentChanges"][1]["edits"][0]["range"],
+            other_range
+        );
     }
 }
