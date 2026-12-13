@@ -9,6 +9,7 @@ dunce = "1"
 getrandom = "0.4"
 process-wrap = { version = "11.1", features = ["tokio1", "propagate-thread-death"] }
 serde_json = "1"
+tempfile = "3"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 url = "2"
 
@@ -19,4 +20,8 @@ strip = true
 # The integration test executable doubles as a scripted language server.
 [[test]]
 name = "multiplex"
+harness = false
+
+[[test]]
+name = "features"
 harness = false

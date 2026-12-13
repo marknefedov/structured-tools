@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 
 const LIMIT: Duration = Duration::from_secs(40);
-type Reply = oneshot::Sender<Result<Value>>;
+type Reply = oneshot::Sender<Result<(Value, u64)>>;
 
 struct Worker {
     pid: u32,
@@ -30,6 +30,7 @@ struct Worker {
 #[derive(Clone)]
 pub struct Pool {
     pub root: Arc<PathBuf>,
+    pub edits: Arc<tokio::sync::Mutex<()>>,
     workers: Arc<Mutex<BTreeMap<&'static str, Worker>>>,
 }
 
@@ -37,6 +38,7 @@ impl Pool {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root: Arc::new(root),
+            edits: Arc::default(),
             workers: Arc::default(),
         }
     }
@@ -51,13 +53,13 @@ impl Pool {
         json!({"root":dunce::simplified(&self.root),"broker_pid":std::process::id(),"servers":servers})
     }
 
-    pub async fn request(&self, query: Query) -> Result<Value> {
-        let key = query.language.server;
+    pub async fn request(&self, query: Query) -> Result<(Value, u64)> {
+        let key = query.source.language.server;
         let (reply, result) = oneshot::channel();
         {
             let mut workers = self.workers.lock().unwrap();
             if workers.get(key).is_none_or(|w| w.calls.is_closed()) {
-                workers.insert(key, Worker::start(&self.root, &query.language)?);
+                workers.insert(key, Worker::start(&self.root, &query.source.language)?);
             }
             workers[key]
                 .calls
@@ -67,6 +69,17 @@ impl Pool {
         result
             .await
             .with_context(|| format!("{key} stopped before replying"))?
+    }
+
+    pub async fn restart(&self, language: &Language) -> Result<Value> {
+        let worker = Worker::start(&self.root, language)?;
+        let pid = worker.pid;
+        let old = self.workers.lock().unwrap().insert(language.server, worker);
+        if let Some(worker) = old {
+            drop(worker._stop);
+            let _ = worker.task.await;
+        }
+        Ok(json!({"server":language.server,"pid":pid}))
     }
 
     pub async fn shutdown(self) {
@@ -79,7 +92,7 @@ impl Pool {
     }
 }
 
-fn executable(key: &str) -> Result<PathBuf> {
+pub fn executable(key: &str) -> Result<PathBuf> {
     let var = format!(
         "STRUCTURED_TOOLS_{}",
         key.replace('-', "_").to_ascii_uppercase()
@@ -120,29 +133,39 @@ fn executable(key: &str) -> Result<PathBuf> {
     bail!("cannot find {key} on PATH. Install it or set {var} to its absolute path")
 }
 
+pub fn spawn(
+    root: &Path,
+    program: &Path,
+    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+) -> Result<Box<dyn ChildWrapper>> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(dunce::simplified(root))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut cmd = CommandWrap::from(cmd);
+    cmd.wrap(KillOnDrop);
+    #[cfg(windows)]
+    cmd.wrap(process_wrap::tokio::CreationFlags(0x08000000))
+        .wrap(process_wrap::tokio::JobObject);
+    #[cfg(unix)]
+    cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
+    #[cfg(target_os = "linux")]
+    cmd.wrap(process_wrap::tokio::PropagateThreadDeath::default());
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("starting {}", program.display()))?;
+
+    Ok(child)
+}
+
 impl Worker {
     fn start(root: &Path, lang: &Language) -> Result<Self> {
         let key = lang.server;
         let folder = json!({"uri":file_uri(root)?,"name":root.file_name().unwrap_or_default().to_string_lossy()});
         let program = executable(key)?;
-        let mut cmd = Command::new(&program);
-        cmd.args(lang.args)
-            .current_dir(dunce::simplified(root))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut cmd = CommandWrap::from(cmd);
-        cmd.wrap(KillOnDrop);
-        #[cfg(windows)]
-        cmd.wrap(process_wrap::tokio::CreationFlags(0x08000000))
-            .wrap(process_wrap::tokio::JobObject);
-        #[cfg(unix)]
-        cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
-        #[cfg(target_os = "linux")]
-        cmd.wrap(process_wrap::tokio::PropagateThreadDeath::default());
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("starting {}", program.display()))?;
+        let mut child = spawn(root, &program, lang.args)?;
         let pid = child.id().context("missing child PID")?;
         let (calls, mut queue) = mpsc::channel(crate::MAX_CLIENTS);
         let (stop, stopped) = oneshot::channel();
@@ -198,6 +221,7 @@ struct Pending {
     uri: String,
     reply: Reply,
     deadline: Instant,
+    await_push: bool,
 }
 
 struct Session {
@@ -206,7 +230,9 @@ struct Session {
     folder: Value,
     pending: BTreeMap<u64, Pending>,
     // Only keep snapshots while a request is actually using the file.
-    documents: HashMap<String, Arc<String>>,
+    documents: HashMap<String, (Arc<String>, u64)>,
+    pull_diagnostics: bool,
+    diagnostics: HashMap<String, Value>,
     indexing: bool,
     request_limit: Duration,
 }
@@ -231,6 +257,8 @@ impl Session {
             folder,
             pending: BTreeMap::new(),
             documents: HashMap::new(),
+            pull_diagnostics: false,
+            diagnostics: HashMap::new(),
             indexing: false,
             request_limit: env::var("STRUCTURED_TOOLS_TIMEOUT_SECS")
                 .ok()
@@ -261,7 +289,12 @@ impl Session {
             "capabilities":{
                 "experimental":{"serverStatusNotification":true},
                 "workspace":{"workspaceFolders":true,"configuration":true},
-                "textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true}},
+                "textDocument":{
+                    "documentSymbol":{"hierarchicalDocumentSymbolSupport":true},
+                    "diagnostic":{}, "publishDiagnostics":{"versionSupport":true},
+                    "callHierarchy":{}, "typeHierarchy":{}, "typeDefinition":{},
+                    "codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["","quickfix","refactor","source"]}}}
+                },
                 "general":{"positionEncodings":["utf-16"]}
             }
         }}))
@@ -276,6 +309,8 @@ impl Session {
                     "initialize failed: {}",
                     msg["error"]
                 );
+                let provider = &msg["result"]["capabilities"]["diagnosticProvider"];
+                self.pull_diagnostics = provider.is_object() || provider == true;
                 break msg["result"]["serverInfo"]["name"] == "rust-analyzer";
             }
         };
@@ -303,6 +338,26 @@ impl Session {
         if msg["method"] == "experimental/serverStatus" {
             self.indexing = msg["params"]["quiescent"] == false;
         }
+        if msg["method"] == "textDocument/publishDiagnostics" {
+            let params = &msg["params"];
+            if let Some(uri) = params["uri"].as_str().map(crate::tools::uri_key).as_deref()
+                && let Some((_, version)) = self.documents.get(uri)
+                && (params["version"].is_null() || params["version"] == *version)
+                && params["diagnostics"].is_array()
+            {
+                self.diagnostics
+                    .insert(uri.to_owned(), params["diagnostics"].clone());
+                let waiting: Vec<_> = self
+                    .pending
+                    .iter()
+                    .filter(|(_, p)| p.await_push && p.uri == uri)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in waiting {
+                    self.finish(id, Ok(params["diagnostics"].clone())).await?;
+                }
+            }
+        }
         let Some(id) = msg.get("id") else {
             return Ok(());
         };
@@ -327,16 +382,26 @@ impl Session {
 
     async fn close_document(&mut self, uri: &str) -> Result<()> {
         self.documents.remove(uri);
+        self.diagnostics.remove(uri);
         self.send(json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}}))
             .await
     }
 
     async fn dispatch(&mut self, id: u64, q: Query, reply: Reply) -> Result<()> {
-        let uri = q.uri;
-        if self.documents.get(&uri).is_some_and(|text| text != &q.text) {
+        let uri = q.source.uri;
+        if self
+            .documents
+            .get(&uri)
+            .is_some_and(|(text, _)| text != &q.source.text)
+        {
             let _ = reply.send(Err(anyhow::anyhow!(
                 "file changed during another query, retry"
             )));
+            return Ok(());
+        }
+        let await_push = q.method == "textDocument/diagnostic" && !self.pull_diagnostics;
+        if await_push && let Some(data) = self.diagnostics.get(&uri) {
+            let _ = reply.send(Ok((data.clone(), self.documents[&uri].1)));
             return Ok(());
         }
         self.pending.insert(
@@ -344,17 +409,21 @@ impl Session {
             Pending {
                 uri: uri.clone(),
                 reply,
+                await_push,
                 deadline: Instant::now() + self.request_limit,
             },
         );
         if !self.documents.contains_key(&uri) {
             self.send(
                 json!({"method":"textDocument/didOpen","params":{"textDocument":{
-                    "uri":uri,"languageId":q.language.id,"version":1,"text":q.text.as_str()
+                    "uri":uri,"languageId":q.source.language.id,"version":id,"text":q.source.text.as_str()
                 }}}),
             )
             .await?;
-            self.documents.insert(uri, q.text);
+            self.documents.insert(uri, (q.source.text, id));
+        }
+        if await_push {
+            return Ok(());
         }
         self.send(json!({"id":id,"method":q.method,"params":q.params}))
             .await
@@ -377,7 +446,7 @@ impl Session {
 
     async fn finish(&mut self, id: u64, result: Result<Value>) -> Result<()> {
         if let Some(p) = self.pending.remove(&id) {
-            let _ = p.reply.send(result);
+            let _ = p.reply.send(result.map(|v| (v, self.documents[&p.uri].1)));
             if !self.pending.values().any(|other| other.uri == p.uri) {
                 self.close_document(&p.uri).await?;
             }
@@ -416,8 +485,13 @@ impl Session {
                 _ = sleep_until(warmup), if waiting => (),
                 _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
                     let id = *self.pending.keys().next().unwrap();
-                    self.send(json!({"method":"$/cancelRequest","params":{"id":id}})).await?;
-                    self.finish(id, Err(anyhow::anyhow!("language server request timed out"))).await?;
+                    let reason = if self.pending[&id].await_push {
+                        "server did not publish diagnostics before timeout"
+                    } else {
+                        self.send(json!({"method":"$/cancelRequest","params":{"id":id}})).await?;
+                        "language server request timed out"
+                    };
+                    self.finish(id, Err(anyhow::anyhow!(reason))).await?;
                 }
             }
         }
@@ -438,7 +512,7 @@ impl Session {
     }
 }
 
-async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
+pub async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
     let mut length = None;
     let mut headers = reader.take(8192);
     loop {

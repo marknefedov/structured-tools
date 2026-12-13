@@ -1,8 +1,10 @@
-//! One broker per canonical project root. Only tool calls cross this boundary.
+//! Authenticated loopback transport. Editor commands have separate endpoints
+//! so a socket peer cannot select a new executable in another broker.
 use crate::{VERSION, lsp::Pool, tools};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::hash_map::DefaultHasher;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -19,7 +21,7 @@ use tokio::time::{sleep, timeout};
 const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const HELLO: Duration = Duration::from_secs(2);
 
-fn endpoint(root: &Path) -> Result<PathBuf> {
+fn endpoint(root: &Path, command: &[OsString]) -> Result<PathBuf> {
     let dir = env::home_dir()
         .context("missing home directory")?
         .join(".structured-tools");
@@ -38,7 +40,7 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
     #[cfg(not(unix))]
     builder.recursive(true).create(&dir)?;
     let mut hash = DefaultHasher::new();
-    (root, VERSION).hash(&mut hash);
+    (root, VERSION, 2, command).hash(&mut hash);
     Ok(dir.join(format!("{:016x}.addr", hash.finish())))
 }
 
@@ -60,7 +62,7 @@ fn connect(path: &Path) -> Result<TcpStream> {
     Ok(conn)
 }
 
-fn start(root: &Path, path: &Path) -> Result<TcpStream> {
+fn start(root: &Path, path: &Path, command: &[OsString]) -> Result<TcpStream> {
     let mut cmd = Command::new(env::current_exe()?);
     cmd.arg("--broker")
         .arg("--root")
@@ -68,6 +70,9 @@ fn start(root: &Path, path: &Path) -> Result<TcpStream> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if !command.is_empty() {
+        cmd.args(["lsp", "--"]).args(command);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -104,6 +109,12 @@ fn start(root: &Path, path: &Path) -> Result<TcpStream> {
     }
 }
 
+pub fn socket(root: &Path, command: &[OsString]) -> Result<TcpStream> {
+    let path = endpoint(root, command)?;
+    sweep(path.parent().unwrap());
+    connect(&path).or_else(|_| start(root, &path, command))
+}
+
 pub struct Client {
     root: PathBuf,
     socket: BufReader<TcpStream>,
@@ -111,9 +122,7 @@ pub struct Client {
 
 impl Client {
     pub fn open(root: PathBuf) -> Result<Self> {
-        let path = endpoint(&root)?;
-        sweep(path.parent().unwrap());
-        let socket = connect(&path).or_else(|_| start(&root, &path))?;
+        let socket = socket(&root, &[])?;
         Ok(Self {
             root,
             socket: BufReader::new(socket),
@@ -121,10 +130,12 @@ impl Client {
     }
 
     pub fn call(&mut self, params: &Value) -> Result<Value> {
-        // All current tools are read-only. Retry a lost transport once,
-        // never retry an error returned by a live server.
-        let mut reply = self.exchange(params).or_else(|_| {
+        // A lost response does not imply a failed write.
+        let mut reply = self.exchange(params).or_else(|err| {
             *self = Self::open(self.root.clone())?;
+            if tools::mutating(params["name"].as_str().unwrap_or_default()) {
+                return Err(err).context("outcome unknown, check state before retrying");
+            }
             self.exchange(params)
         })?;
         if let Some(message) = reply["error"].as_str() {
@@ -190,17 +201,17 @@ fn sweep(dir: &Path) {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn serve(root: PathBuf) -> Result<()> {
-    let path = endpoint(&root)?;
+pub async fn serve(root: PathBuf, command: Vec<OsString>) -> Result<()> {
+    let path = endpoint(&root, &command)?;
     let Some(_lease) = claim(&path.with_extension("lock"), true) else {
         return Ok(());
     };
-    let result = listen(root, &path).await;
+    let result = listen(root, &path, command).await;
     cleanup(&path);
     result
 }
 
-async fn listen(root: PathBuf, path: &Path) -> Result<()> {
+async fn listen(root: PathBuf, path: &Path, command: Vec<OsString>) -> Result<()> {
     let listener = TcpListener::bind((LOCAL, 0)).await?;
     let mut record = [0; 34];
     record[..2].copy_from_slice(&listener.local_addr()?.port().to_be_bytes());
@@ -209,12 +220,13 @@ async fn listen(root: PathBuf, path: &Path) -> Result<()> {
     fs::write(&staging, record)?;
     fs::rename(staging, path)?;
 
+    let editors = (!command.is_empty()).then(|| crate::mux::Hub::new(root.clone(), command));
     let pool = Pool::new(root);
     let mut clients = JoinSet::new();
     loop {
         tokio::select! {
             incoming = listener.accept(), if clients.len() < crate::MAX_CLIENTS => {
-                clients.spawn(session(incoming?.0, pool.clone(), record));
+                clients.spawn(session(incoming?.0, pool.clone(), record,editors.as_ref().map(|h|h.handle())));
             }
             _ = clients.join_next(), if !clients.is_empty() => {
                 if clients.is_empty() { break; }
@@ -225,20 +237,36 @@ async fn listen(root: PathBuf, path: &Path) -> Result<()> {
     }
     let _ = fs::remove_file(path);
     drop(listener);
+    if let Some(hub) = editors {
+        hub.shutdown().await;
+    }
     pool.shutdown().await;
     Ok(())
 }
 
-async fn session(mut conn: tokio::net::TcpStream, pool: Pool, record: [u8; 34]) -> Result<()> {
+async fn session(
+    mut conn: tokio::net::TcpStream,
+    pool: Pool,
+    record: [u8; 34],
+    editors: Option<crate::mux::Handle>,
+) -> Result<()> {
     conn.set_nodelay(true)?;
     conn.write_all(&record[2..18]).await?;
     let mut proof = [0; 16];
     timeout(HELLO, conn.read_exact(&mut proof)).await??;
     ensure!(proof == record[18..], "unauthorized");
+    if let Some(editors) = editors {
+        return editors.session(conn).await;
+    }
     let mut stream = tokio::io::BufReader::new(conn);
     loop {
         let mut line = String::new();
-        if (&mut stream).take(65536).read_line(&mut line).await? == 0 {
+        if (&mut stream)
+            .take(16 * 1024 * 1024)
+            .read_line(&mut line)
+            .await?
+            == 0
+        {
             return Ok(());
         }
         ensure!(line.ends_with('\n'), "invalid call");
