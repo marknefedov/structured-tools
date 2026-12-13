@@ -1,0 +1,47 @@
+name: Update language server catalog
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Refresh launch configurations
+        id: sync
+        run: |
+          python3 scripts/sync_catalog.py
+          if ! git diff --quiet -- src/registry/generated.rs; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        if: steps.sync.outputs.changed == 'true'
+        id: pr
+        with:
+          add-paths: src/registry/generated.rs
+          branch: chore/update-lsp-catalog
+          commit-message: Refresh Mason and Helix language server catalog
+          title: Refresh Mason and Helix language server catalog
+          body: |
+            Generated from [Mason](https://github.com/mason-org/mason-registry/releases)
+            and [Helix](https://github.com/helix-editor/helix/blob/master/languages.toml).
+            The catalog workflow merges this commit after all four platform checks pass.
+      # Bot-created PRs can require manual approval to run pull_request workflows.
+      - name: Run the required CI matrix on the catalog commit
+        if: steps.pr.outputs.pull-request-number
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ steps.pr.outputs.pull-request-head-sha }}
+        run: gh workflow run ci.yml --ref chore/update-lsp-catalog -f catalog_head="$HEAD_SHA"

@@ -11,6 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod generated;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Primary,
@@ -63,6 +65,8 @@ impl Env {
 pub struct ServerSpec {
     pub name: String,
     pub command: Vec<String>,
+    fallback: Option<&'static str>,
+    filenames: Option<&'static [(&'static str, &'static str)]>,
     pub languages: BTreeMap<String, String>,
     pub root_markers: Vec<String>,
     pub require_marker: bool,
@@ -75,11 +79,24 @@ pub struct ServerSpec {
 }
 
 impl ServerSpec {
+    fn override_keys(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str())
+            .chain(self.command.first().map(String::as_str))
+            .chain(self.fallback)
+    }
+
     pub fn language_id_for(&self, path: &Path) -> Option<&str> {
-        if let Some(name) = path.file_name().and_then(|s| s.to_str())
-            && let Some(id) = self.languages.get(&name.to_ascii_lowercase())
-        {
-            return Some(id.as_str());
+        // Generated entries distinguish exact filenames from extensions. The
+        // original user configuration format uses one map for both.
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            if let Some(filenames) = self.filenames {
+                if let Some((_, id)) = filenames.iter().find(|(k, _)| k.eq_ignore_ascii_case(name))
+                {
+                    return Some(id);
+                }
+            } else if let Some(id) = self.languages.get(&name.to_ascii_lowercase()) {
+                return Some(id);
+            }
         }
         let ext = path
             .extension()
@@ -326,6 +343,8 @@ impl Registry {
         let mut spec = self.servers.remove(name).unwrap_or_else(|| ServerSpec {
             name: name.to_owned(),
             command: vec![],
+            fallback: None,
+            filenames: None,
             languages: BTreeMap::new(),
             root_markers: vec![],
             require_marker: false,
@@ -356,6 +375,7 @@ impl Registry {
                 source_path.display()
             );
             spec.command = parsed;
+            spec.fallback = None;
         }
         if let Some(langs) = obj.get("languages") {
             let map = langs.as_object().ok_or_else(|| {
@@ -378,6 +398,7 @@ impl Registry {
                 );
             }
             spec.languages = parsed;
+            spec.filenames = None;
         }
         if let Some(exts) = obj.get("extensions") {
             let default_lang = obj
@@ -499,7 +520,10 @@ impl Registry {
                         .and_then(|x| x.to_str())
                         .unwrap_or(c)
                         .to_ascii_lowercase();
-                    c_low == stem || c_low == full || s.name.eq_ignore_ascii_case(&stem)
+                    c_low == stem
+                        || c_low == full
+                        || s.name.eq_ignore_ascii_case(&stem)
+                        || s.fallback == Some(&stem)
                 })
         })
     }
@@ -634,7 +658,17 @@ impl Registry {
                 continue;
             }
             if let Ok((exe, source)) = self.find_binary(spec, &self.root) {
-                let extensions: Vec<&str> = spec.languages.keys().map(String::as_str).collect();
+                let filenames = spec
+                    .filenames
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|(key, _)| *key);
+                let extensions: BTreeSet<_> = spec
+                    .languages
+                    .keys()
+                    .map(String::as_str)
+                    .chain(filenames)
+                    .collect();
                 out.push(json!({
                     "name": spec.name,
                     "role": spec.role.as_str(),
@@ -662,11 +696,8 @@ impl Registry {
     }
 
     fn has_env_override(&self, spec: &ServerSpec) -> bool {
-        self.env.overrides.contains_key(&env_var_name(&spec.name))
-            || spec
-                .command
-                .first()
-                .is_some_and(|c| self.env.overrides.contains_key(&env_var_name(c)))
+        spec.override_keys()
+            .any(|key| self.env.overrides.contains_key(&env_var_name(key)))
     }
 
     fn resolve_spec(
@@ -761,7 +792,7 @@ impl Registry {
             .ok_or_else(|| format!("server {:?} has an empty command", spec.name))?;
 
         // 1. Explicit env override by server name or binary name.
-        for key in [&spec.name, program] {
+        for key in spec.override_keys() {
             let var = env_var_name(key);
             if let Some(raw) = self.env.overrides.get(&var) {
                 let path = PathBuf::from(raw);
@@ -784,9 +815,11 @@ impl Registry {
             return Ok((resolve_command_path(&self.root, raw_path)?, "config"));
         }
 
+        // Keep the search tiers intact when a package manager renames a launcher.
+        let mut programs = std::iter::once(program.as_str()).chain(spec.fallback);
         // 3. Trusted extra_paths.
         for dir in &self.extra_paths {
-            if let Some(file) = resolve_in_dir(dir, program) {
+            if let Some(file) = programs.clone().find_map(|p| resolve_in_dir(dir, p)) {
                 return Ok((normalize_abs(&file)?, "config"));
             }
         }
@@ -794,7 +827,7 @@ impl Registry {
         // 4. Repo-local bins (ONLY when opted in by user config or trusted project).
         if self.allow_project_bins {
             for dir in project_bin_dirs(workspace_root, &self.root) {
-                if let Some(file) = resolve_in_dir(&dir, program) {
+                if let Some(file) = programs.clone().find_map(|p| resolve_in_dir(&dir, p)) {
                     return Ok((normalize_abs(&file)?, "project_bin"));
                 }
             }
@@ -802,14 +835,17 @@ impl Registry {
 
         // 5. System PATH (absolute entries only, skipping project-local bins unless allowed).
         let allow = |candidate: &Path| self.allow_project_bins || !self.is_project_local(candidate);
-        if let Some(file) = find_on_path(program, self.env.path.as_deref(), &allow) {
+        if let Some(file) = programs
+            .clone()
+            .find_map(|p| find_on_path(p, self.env.path.as_deref(), &allow))
+        {
             return Ok((normalize_abs(&file)?, "path"));
         }
 
         // 6. Common user-level tool directories & matching IDE extensions.
         if self.env.scan_tool_dirs
-            && let Some(file) =
-                find_in_tool_dirs(program, spec.vscode_extensions, &self.env, &allow)
+            && let Some(file) = programs
+                .find_map(|p| find_in_tool_dirs(p, spec.vscode_extensions, &self.env, &allow))
         {
             return Ok((normalize_abs(&file)?, "tool_dir"));
         }
@@ -902,10 +938,8 @@ pub fn find_executable(key: &str) -> Result<PathBuf> {
         .and_then(|s| s.to_str())
         .unwrap_or(key)
         .to_ascii_lowercase();
-    let builtin = BUILTINS.iter().find(|b| {
-        b.name == key_stem
-            || b.command.first().is_some_and(|c| *c == key_stem)
-            || b.aliases.iter().any(|a| a.eq_ignore_ascii_case(key))
+    let builtin = builtins().find(|b| {
+        b.name == key_stem || b.aliases.iter().any(|a| a.eq_ignore_ascii_case(&key_stem))
     });
 
     let mut env_keys = vec![env_var_name(key)];
@@ -1382,6 +1416,8 @@ fn string_list(val: &Value, label: &str) -> Result<Vec<String>> {
 struct Builtin {
     name: &'static str,
     command: &'static [&'static str],
+    fallback: Option<&'static str>,
+    filenames: Option<&'static [(&'static str, &'static str)]>,
     languages: &'static [(&'static str, &'static str)],
     markers: &'static [&'static str],
     require_marker: bool,
@@ -1389,6 +1425,32 @@ struct Builtin {
     priority: i32,
     vscode: &'static [&'static str],
     aliases: &'static [&'static str],
+}
+
+impl Builtin {
+    const fn generated(
+        name: &'static str,
+        command: &'static [&'static str],
+        extensions: &'static [(&'static str, &'static str)],
+        filenames: &'static [(&'static str, &'static str)],
+        roots: &'static [&'static str],
+        priority: i32,
+    ) -> Self {
+        Self {
+            filenames: Some(filenames),
+            ..b(
+                name,
+                command,
+                extensions,
+                roots,
+                false,
+                Role::Primary,
+                priority,
+                &[],
+                &[],
+            )
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1406,6 +1468,8 @@ const fn b(
     Builtin {
         name,
         command,
+        fallback: None,
+        filenames: None,
         languages,
         markers,
         require_marker,
@@ -1452,7 +1516,7 @@ const BIOME_LANGS: &[(&str, &str)] = &[
 ];
 
 #[rustfmt::skip]
-const BUILTINS: &[Builtin] = &[
+const CURATED: &[Builtin] = &[
     b("rust-analyzer", &["rust-analyzer"], &[("rs", "rust")], &["Cargo.toml"], false, Role::Primary, 100, &["rust-lang.rust-analyzer"], &[]),
     b("gopls", &["gopls"], &[("go", "go")], &["go.work", "go.mod"], false, Role::Primary, 100, &["golang.go"], &[]),
     b("basedpyright-langserver", &["basedpyright-langserver", "--stdio"], PYTHON, &["pyproject.toml", "pyrightconfig.json", "setup.py", "requirements.txt"], false, Role::Primary, 100, &["detachhead.basedpyright"], &["basedpyright"]),
@@ -1474,6 +1538,11 @@ const BUILTINS: &[Builtin] = &[
     b("csharp-ls", &["csharp-ls"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 90, &[], &[]),
     b("omnisharp", &["omnisharp", "--languageserver"], &[("cs", "csharp")], &["global.json", "Directory.Build.props"], false, Role::Primary, 80, &["ms-dotnettools.csharp"], &[]),
     b("jdtls", &["jdtls"], &[("java", "java")], &["settings.gradle.kts", "settings.gradle", "pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 100, &["redhat.java"], &[]),
+    // Zed and mise use kotlin-lsp. Mason exposes JetBrains' upstream executable.
+    Builtin {
+        fallback: Some("intellij-server"),
+        ..b("kotlin-lsp", &["kotlin-lsp", "--stdio"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "pom.xml", "build.gradle", "build.gradle.kts"], false, Role::Primary, 105, &[], &["intellij-server"])
+    },
     b("kotlin-language-server", &["kotlin-language-server"], &[("kt", "kotlin"), ("kts", "kotlin")], &["settings.gradle.kts", "settings.gradle", "build.gradle.kts"], false, Role::Primary, 100, &[], &[]),
     b("sourcekit-lsp", &["sourcekit-lsp"], &[("swift", "swift")], &["Package.swift"], false, Role::Primary, 100, &[], &[]),
     b("ruby-lsp", &["ruby-lsp"], &[("rb", "ruby")], &["Gemfile"], false, Role::Primary, 100, &["shopify.ruby-lsp"], &[]),
@@ -1502,15 +1571,20 @@ const BUILTINS: &[Builtin] = &[
     b("dart", &["dart", "language-server", "--protocol=lsp"], &[("dart", "dart")], &["pubspec.yaml"], false, Role::Primary, 100, &[], &[]),
 ];
 
+fn builtins() -> impl Iterator<Item = &'static Builtin> {
+    CURATED.iter().chain(generated::SERVERS)
+}
+
 fn builtin_catalog() -> BTreeMap<String, ServerSpec> {
-    BUILTINS
-        .iter()
+    builtins()
         .map(|b| {
             (
                 b.name.to_owned(),
                 ServerSpec {
                     name: b.name.to_owned(),
                     command: b.command.iter().map(|s| (*s).to_owned()).collect(),
+                    fallback: b.fallback,
+                    filenames: b.filenames,
                     languages: b
                         .languages
                         .iter()
@@ -1575,6 +1649,115 @@ mod tests {
             fs::set_permissions(&file, perms).unwrap();
         }
         file
+    }
+
+    #[test]
+    fn catalog_has_unique_ids_aliases_and_direct_launchers() {
+        let mut names = BTreeSet::new();
+        for server in builtins() {
+            for name in std::iter::once(server.name).chain(server.aliases.iter().copied()) {
+                assert!(names.insert(name.to_ascii_lowercase()), "duplicate {name}");
+            }
+            assert_eq!(server.command[0].to_ascii_lowercase(), server.name);
+            assert!(
+                !server.languages.is_empty() || server.filenames.is_some_and(|f| !f.is_empty())
+            );
+        }
+        for server in generated::SERVERS {
+            assert!(!matches!(
+                server.name,
+                "sh" | "cmd"
+                    | "bash"
+                    | "powershell"
+                    | "pwsh"
+                    | "python"
+                    | "python3"
+                    | "node"
+                    | "env"
+                    | "npx"
+                    | "uvx"
+            ));
+        }
+    }
+
+    #[test]
+    fn kotlin_launchers_share_a_server_and_respect_overrides() {
+        let tmp = TempDir::new("kotlin");
+        let root = tmp.0.join("repo");
+        let bin = tmp.0.join("bin");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("build.gradle.kts");
+        let env = Env {
+            path: Some(env::join_paths([&bin]).unwrap()),
+            ..Env::default()
+        };
+        make_exe(&bin, "kotlin-language-server");
+        let reg = Registry::load_with_env(&root, env.clone()).unwrap();
+        assert_eq!(
+            reg.servers_for_file(&file, None).unwrap().primary.name,
+            "kotlin-language-server"
+        );
+        for launcher in ["intellij-server", "kotlin-lsp"] {
+            let exe = make_exe(&bin, launcher);
+            let reg = Registry::load_with_env(&root, env.clone()).unwrap();
+            let server = reg.servers_for_file(&file, None).unwrap().primary;
+            assert_eq!(server.name, "kotlin-lsp");
+            assert_eq!(server.language_id, "kotlin");
+            assert_eq!(server.command[0], normalize_abs(&exe).unwrap());
+            assert_eq!(server.command[1..], ["--stdio"]);
+            assert_eq!(reg.spec_by_executable(&exe).unwrap().name, server.name);
+            assert_eq!(reg.canonical_name(launcher), Some("kotlin-lsp"));
+        }
+
+        let config = tmp.0.join("user.json");
+        fs::write(
+            &config,
+            r#"{"servers":{"kotlin-lsp":{"command":["custom-kotlin"]}}}"#,
+        )
+        .unwrap();
+        let reg = Registry::load_with_env(
+            &root,
+            Env {
+                user_config: Some(config),
+                ..env
+            },
+        )
+        .unwrap();
+        assert!(reg.resolve_by_name("kotlin-lsp", None).is_err());
+    }
+
+    #[test]
+    fn generated_server_uses_helix_arguments_filenames_and_roots() {
+        let tmp = TempDir::new("catalog");
+        let root = tmp.0.join("repo");
+        let bin = tmp.0.join("bin");
+        let sub = root.join("app");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("deps.edn"), "").unwrap();
+        make_exe(&bin, "clojure-lsp");
+        make_exe(&bin, "fish-lsp");
+        make_exe(&bin, "cmake-language-server");
+        make_exe(&bin, "starpls");
+        make_exe(&bin, "systemd-lsp");
+        let reg = Registry::load_with_env(
+            &root,
+            Env {
+                path: Some(env::join_paths([bin]).unwrap()),
+                ..Env::default()
+            },
+        )
+        .unwrap();
+        let resolve = |file: &str| reg.servers_for_file(&sub.join(file), None).unwrap().primary;
+        assert_eq!(resolve("src/core.clj").workspace_root, sub);
+        assert_eq!(resolve("config.fish").command[1..], ["start"]);
+        assert_eq!(resolve("CMakeLists.txt").language_id, "cmake");
+        assert_eq!(resolve("BUILD").name, "starpls");
+        assert_eq!(resolve("container.build").name, "systemd-lsp");
+        assert!(reg.servers_for_file(&sub.join("fish"), None).is_err());
+        assert!(
+            reg.servers_for_file(&sub.join("other.CMakeLists.txt"), None)
+                .is_err()
+        );
     }
 
     #[test]

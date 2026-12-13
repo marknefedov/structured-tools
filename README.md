@@ -77,7 +77,9 @@ Configure `structured-tools` **once** as an MCP server—it automatically discov
 6. **Live proxied editor sessions:** Any custom language server launched by an editor through `structured-tools lsp -- <server>` is automatically adopted for its open files and sibling files of the same extension—even with zero config.
 
 #### Built-in catalog & multi-LSP support
-`structured-tools` ships with a built-in default catalog covering Rust, Go, Python (`basedpyright` / `pyright` / `ty` / `pylsp` / `jedi` + `ruff`), TypeScript/JavaScript (`vtsls` / `typescript-language-server` + `biome` / `eslint`), C/C++ (`clangd`), SQL (`postgres-language-server` / `sqls` / `sql-language-server`), Zig, Lua, C#, Java, Kotlin, Swift, Ruby, PHP, Elixir, Svelte, Vue, HTML/CSS/JSON/YAML/TOML, Shell, Terraform, Nix, Dockerfile, GraphQL, Protobuf, Markdown, OCaml, Haskell, and Dart. It never downloads binaries.
+`structured-tools` embeds a [generated catalog](src/registry/generated.rs) alongside [curated entries](src/registry.rs). It discovers installed servers offline. Run the MCP `status` tool to see which executables it found. Your editor or package manager handles installation and updates.
+
+For Kotlin, the broker prefers JetBrains' `kotlin-lsp --stdio` and also recognizes Mason's `intellij-server --stdio` under the same server name. It falls back to the community `kotlin-language-server`. To select that server explicitly, pass `"server": "kotlin-language-server"`. When configuring the editor proxy, pass the actual installed executable and its arguments, e.g. `structured-tools lsp -- kotlin-lsp --stdio`.
 
 - **Monorepo sub-project roots:** Servers declare `root_markers` (e.g. `Cargo.toml`, `tsconfig.json`, `pyproject.toml`, `go.mod`) so `backend/` and `frontend/` initialize against their own sub-project roots inside one broker.
 - **Multiple LSPs per extension:** Each server has a `role` of `"primary"` (default) or `"auxiliary"` (e.g. linters such as `ruff`, `biome`, `vscode-eslint-language-server`). Navigation and editing tools route to the highest-priority primary server, while `diagnostics` and `code_actions` automatically merge results across primary and auxiliary servers. Pass the optional `"server"` argument to any file tool to target a specific server.
@@ -301,9 +303,20 @@ Every mutation is serialized inside the broker and fully validated before anythi
 
 Create a `feature/<name>` branch from `master` and open a pull request back to `master`.
 
+### Updating the language server catalog
+
+Run `python3 scripts/sync_catalog.py` with Python 3.11+ to refresh the generated Rust file. The [weekly workflow](.github/workflows/update-catalog.yml) opens or updates a PR only when that file changes. It dispatches the full CI matrix on the update branch. After all four platforms pass, CI merges the tested commit if the PR head still matches and branch protection allows it. GitHub Actions must be allowed to create pull requests in the repository settings.
+
+The generator matches executables from [Mason's LSP packages](https://github.com/mason-org/mason-registry) ([Apache-2.0](https://github.com/mason-org/mason-registry/blob/main/LICENSE)) to commands in [Helix's languages.toml](https://github.com/helix-editor/helix/blob/master/languages.toml) ([MPL-2.0](https://github.com/helix-editor/helix/blob/master/LICENSE)). It imports arguments, language IDs, literal filenames, extensions and root markers. It skips wildcard patterns, installation recipes and editor-specific settings. A few explicit mappings cover launchers that Helix leaves disabled by default.
+
+The generator excludes server IDs in the curated table. Use that table for alternate executable names such as Kotlin's, auxiliary roles, required markers and IDE extension directories. Regenerate after adding a curated entry. User and trusted project overrides apply after both tables.
+
+### Running checks
+
 Run the full check suite locally:
 
 ```sh
+python3 -B -m unittest discover -s scripts
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
