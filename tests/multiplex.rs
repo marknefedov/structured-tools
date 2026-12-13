@@ -36,6 +36,13 @@ fn fake_server() {
         let msg: Value = serde_json::from_slice(&bytes).unwrap();
         let id = &msg["id"];
         match msg["method"].as_str().unwrap_or_default() {
+            "initialize" if Path::new("stall").exists() => {
+                let file = fs::File::create("initializing").unwrap();
+                file.lock().unwrap();
+                fs::write("blocked", "").unwrap();
+                thread::sleep(Duration::from_secs(30));
+                return;
+            }
             "initialize" => send(
                 json!({"id":id,"result":{"serverInfo":{"name":"rust-analyzer"},"capabilities":{}}}),
             ),
@@ -96,9 +103,9 @@ fn fake_server() {
 
 struct Agent(Child, BufReader<ChildStdout>);
 impl Agent {
-    fn new(root: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_structured-tools"))
-            .args(["--root"])
+    fn command(root: &Path) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_structured-tools"));
+        cmd.args(["--root"])
             .arg(root)
             .env(
                 if cfg!(windows) { "USERPROFILE" } else { "HOME" },
@@ -108,9 +115,13 @@ impl Agent {
                 "STRUCTURED_TOOLS_RUST_ANALYZER",
                 env::current_exe().unwrap(),
             )
-            .env("STRUCTURED_TOOLS_IDLE_SECS", "2")
             .env("STRUCTURED_TOOLS_TIMEOUT_SECS", "2")
-            .env("TEST_FAKE_LSP", "1")
+            .env("TEST_FAKE_LSP", "1");
+        cmd
+    }
+
+    fn new(root: &Path) -> Self {
+        let mut child = Self::command(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -190,11 +201,7 @@ fn main() {
     assert_eq!(status, b.result());
     assert_eq!(status["servers"]["rust-analyzer"], left["pid"]);
     a.call("references", position(0));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !project.join("waiting").exists() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(10));
-    }
+    wait_for(|| project.join("waiting").exists());
     b.call("symbols", json!({"path":"lib.rs"}));
     assert_eq!(b.result()["text"], "// α\n// β\n");
     fs::write(&file, "// edited during lookup").unwrap();
@@ -244,25 +251,86 @@ fn main() {
     assert_eq!(b.result()["languageId"], "rust");
     b.call("status", json!({}));
     assert_ne!(b.result()["servers"], status["servers"]);
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !project.join("shutting-down").exists() {
-        assert!(Instant::now() < deadline, "missing shutdown request");
-        thread::sleep(Duration::from_millis(10));
-    }
+    // A client which has only initialized must also keep the LSP alive.
+    let mut last = Agent::new(&project);
+    drop(b);
+    last.call("status", json!({}));
+    assert_eq!(last.result()["broker_pid"], status["broker_pid"]);
+    drop(last);
+    wait_for(|| project.join("shutting-down").exists());
     // Arrive after listener teardown but while the previous LSP is draining.
+    let mut b = Agent::new(&project);
     b.call("status", json!({}));
     let replacement = b.result();
     assert_ne!(replacement["broker_pid"], status["broker_pid"]);
     assert_eq!(replacement["servers"], json!({}));
+    wait_for(|| project.join("exited").exists());
+    let state = root.join(".structured-tools");
+    let empty = || fs::read_dir(&state).unwrap().next().is_none();
     drop(b);
-    while !project.join("exited").exists() {
-        assert!(Instant::now() < deadline, "missing idle shutdown");
-        thread::sleep(Duration::from_millis(50));
+    wait_for(empty);
+
+    // Kill the last client in the middle of an outstanding LSP request.
+    fs::remove_file(project.join("exited")).unwrap();
+    fs::remove_file(project.join("waiting")).unwrap();
+    let mut b = Agent::new(&project);
+    b.call("references", position(0));
+    wait_for(|| project.join("waiting").exists());
+    b.0.kill().unwrap();
+    drop(b);
+    wait_for(|| project.join("exited").exists() && empty());
+
+    // Keep the client alive across a real broker crash.
+    let mut broker = Agent::command(&project).arg("--broker").spawn().unwrap();
+    wait_for(|| {
+        fs::read_dir(&state)
+            .unwrap()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|ext| ext == "addr"))
+    });
+    let mut client = Agent::new(&project);
+    client.call("status", json!({}));
+    assert_eq!(client.result()["broker_pid"], broker.id());
+    broker.kill().unwrap();
+    broker.wait().unwrap();
+    assert!(!empty());
+
+    // Simulate files left by a dead broker, even for an unrelated project.
+    for ext in ["addr", "tmp", "lock"] {
+        fs::write(state.join(format!("0123456789abcdef.{ext}")), "obsolete").unwrap();
     }
-    // Windows may keep the project directory busy briefly while the child exits.
-    while fs::remove_dir_all(&root).is_err() {
-        assert!(Instant::now() < deadline);
-        thread::sleep(Duration::from_millis(50));
+    client.call("symbols", json!({"path":"lib.rs"}));
+    assert_eq!(client.result()["languageId"], "rust");
+    client.call("status", json!({}));
+    assert_ne!(client.result()["broker_pid"], broker.id());
+    assert!(!state.join("0123456789abcdef.lock").exists());
+    drop(client);
+    wait_for(empty);
+    // A server stuck in initialize must not hold up the last disconnect.
+    fs::write(project.join("stall"), "").unwrap();
+    let mut client = Agent::new(&project);
+    client.call("symbols", json!({"path":"lib.rs"}));
+    wait_for(|| project.join("blocked").exists());
+    client.0.kill().unwrap();
+    drop(client);
+    wait_for(empty);
+    fs::File::open(project.join("initializing"))
+        .unwrap()
+        .try_lock()
+        .unwrap();
+    wait_for(|| fs::remove_dir_all(&root).is_ok());
+    println!(
+        "passed routing, timeout isolation, disk refresh, crash recovery and last-client shutdown"
+    );
+}
+
+fn wait_for(mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for broker lifecycle event"
+        );
+        thread::sleep(Duration::from_millis(20));
     }
-    println!("passed routing, timeout isolation, disk refresh, crash recovery and idle handoff");
 }

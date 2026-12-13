@@ -22,6 +22,8 @@ type Reply = oneshot::Sender<Result<Value>>;
 struct Worker {
     pid: u32,
     calls: mpsc::Sender<(Query, Reply)>,
+    // Dropping the worker also interrupts initialization and indexing.
+    _stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
 
@@ -136,11 +138,14 @@ impl Worker {
             .wrap(process_wrap::tokio::JobObject);
         #[cfg(unix)]
         cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
+        #[cfg(target_os = "linux")]
+        cmd.wrap(process_wrap::tokio::PropagateThreadDeath::default());
         let mut child = cmd
             .spawn()
             .with_context(|| format!("starting {}", program.display()))?;
         let pid = child.id().context("missing child PID")?;
         let (calls, mut queue) = mpsc::channel(crate::MAX_CLIENTS);
+        let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut stderr = child.stderr().take().unwrap();
             let log = tokio::spawn(async move {
@@ -156,7 +161,7 @@ impl Worker {
                 String::from_utf8_lossy(&tail).trim().to_owned()
             });
             let mut session = Session::new(child.as_mut(), folder);
-            let outcome = session.run(&mut queue).await;
+            let outcome = session.run(&mut queue, stopped).await;
             drop(session.input);
             queue.close();
             if let Err(err) = outcome {
@@ -180,7 +185,12 @@ impl Worker {
                 let _ = timeout(Duration::from_secs(1), child.wait()).await;
             }
         });
-        Ok(Self { pid, calls, task })
+        Ok(Self {
+            pid,
+            calls,
+            task,
+            _stop: stop,
+        })
     }
 }
 
@@ -375,10 +385,15 @@ impl Session {
         Ok(())
     }
 
-    async fn run(&mut self, queue: &mut mpsc::Receiver<(Query, Reply)>) -> Result<()> {
-        timeout(LIMIT, self.initialize())
-            .await
-            .context("initialize timed out")??;
+    async fn run(
+        &mut self,
+        queue: &mut mpsc::Receiver<(Query, Reply)>,
+        mut stopped: oneshot::Receiver<()>,
+    ) -> Result<()> {
+        tokio::select! {
+            _ = &mut stopped => bail!("shutdown during initialization"),
+            result = timeout(LIMIT, self.initialize()) => result.context("initialize timed out")??,
+        }
         let mut next = 1u64;
         let warmup = Instant::now() + Duration::from_secs(25);
         let mut ready = !self.indexing;
@@ -387,6 +402,7 @@ impl Session {
             let waiting = !ready && Instant::now() < warmup;
             let deadline = self.pending.values().next().map(|p| p.deadline);
             tokio::select! {
+                _ = &mut stopped => break,
                 call = queue.recv(), if !waiting => {
                     let Some((query,reply)) = call else { break };
                     if !ready {

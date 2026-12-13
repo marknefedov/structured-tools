@@ -38,7 +38,7 @@ Register the executable as a stdio MCP server in each agent. Point all agents at
 
 Without `--root`, the server uses the nearest enclosing Git root or falls back to the current directory. On Unix the executable is `target/release/structured-tools`. There is no need to run the broker manually.
 
-Install the relevant language server separately. The broker looks on `PATH` and never downloads tools. Override a command with an absolute executable path in the MCP client's environment. Prefix its uppercase name with `STRUCTURED_TOOLS_` and replace hyphens with underscores. For example, set `STRUCTURED_TOOLS_RUST_ANALYZER` if the default Rust shim lacks the component. The first client to start the broker supplies its environment until it exits.
+Install the relevant language server separately. The broker looks on `PATH` and never downloads tools. Override a command with an absolute executable path in the MCP client's environment. Prefix its uppercase name with `STRUCTURED_TOOLS_` and replace hyphens with underscores. For example, set `STRUCTURED_TOOLS_RUST_ANALYZER` if the default Rust shim lacks the component. The broker inherits the first client's environment. Disconnect all clients before changing it.
 
 | Files | Command |
 | --- | --- |
@@ -72,7 +72,8 @@ Positions use zero-based lines and UTF-16 columns. For example, pass `{"path":"s
 - Each agent processes its own MCP calls in order. Separate agents can have queries in flight concurrently, even against one server. The broker assigns fresh LSP IDs, handles server requests and routes out-of-order replies back to the caller.
 - The broker reads saved UTF-8 files up to 4 MiB. Matching overlapping requests share an open document until the last reply. If it changes during an active query, retry after that query completes. There are no private unsaved editor buffers. Other files depend on the language server's workspace indexing and file watching.
 - Slow requests are individually cancelled after 40 seconds. Set `STRUCTURED_TOOLS_TIMEOUT_SECS` to 1–90 to adjust this. A crashed server fails its outstanding requests and restarts on the next call. Rust queries wait for initial indexing when rust-analyzer reports progress. Retry if the first call reports that indexing continues.
-- The broker shuts down after 120 seconds without tool calls, even if a stdio client stays open. Set `STRUCTURED_TOOLS_IDLE_SECS` to tune this. The next call starts it again.
+- Each stdio client holds one connection to the project broker, including between calls. When the last client disconnects or crashes, the broker immediately starts shutting down all language servers and removes its endpoint and lock files. There is no idle timer.
+- If the broker crashes, the next startup reclaims abandoned state under `~/.structured-tools` after obtaining the corresponding OS lock. Live projects keep their locks. An existing client reconnects and retries a read-only call once if the connection is lost.
 
 ## Development
 
@@ -86,6 +87,6 @@ cargo clippy --all-targets -- -D warnings
 cargo test --locked
 ```
 
-The integration test uses independent clients and a scripted language server. It exercises simultaneous startup, identical MCP IDs, reverse reply order, timeout isolation, mid-query edits, path containment, worktree isolation, crash recovery and a new connection during idle shutdown. It needs no external language servers.
+The integration test uses independent clients and a scripted language server. It exercises identical MCP IDs, reverse reply order, timeout isolation, mid-query edits, path containment, worktree isolation, client and broker crashes, stale locks and a new connection during shutdown. It needs no external language servers.
 
 For a live check, launch several clients against a small Rust crate with `rust-analyzer` on their shared `PATH`. Request the same function with `read_symbol` concurrently, then compare `status` results. A Windows release smoke test with 20 clients returned the expected source to all 20 and reported a single broker PID and a single rust-analyzer PID. This checks process sharing. Actual memory use depends on the workspace and language server.
