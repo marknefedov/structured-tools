@@ -3,7 +3,6 @@ name: CI and release
 on:
   push:
     branches: ['**']
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   pull_request:
     branches: [master]
 
@@ -11,7 +10,42 @@ permissions:
   contents: read
 
 jobs:
+  version:
+    name: Check for a release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: python
+        run: |
+          import os, re, subprocess, tomllib
+
+          def version(ref):
+              manifest = subprocess.check_output(["git", "show", f"{ref}:Cargo.toml"], text=True)
+              return tomllib.loads(manifest)["package"]["version"]
+
+          previous = version(os.environ["BEFORE"])
+          current = version("HEAD")
+          if current == previous:
+              raise SystemExit(0)
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", current):
+              raise SystemExit(f"Expected a stable MAJOR.MINOR.PATCH version, got {current}")
+          if tuple(map(int, current.split("."))) <= tuple(map(int, previous.split("."))):
+              raise SystemExit(f"Version must increase from {previous} to release {current}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print(f"tag=v{current}", file=out)
+
   build:
+    needs: version
     name: Build and test (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -52,12 +86,14 @@ jobs:
         run: mbx test --locked --all-targets
       - run: mbx build --release --locked
       - name: Check release tag against the binary version
-        if: github.ref_type == 'tag'
+        if: needs.version.outputs.tag
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         shell: bash
         run: |
           version="$(./target/release/structured-tools --version)"
-          if [[ "$version" != "structured-tools ${GITHUB_REF_NAME#v}" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match $version"
+          if [[ "$version" != "structured-tools ${TAG#v}" ]]; then
+            echo "::error::Tag $TAG does not match $version"
             exit 1
           fi
       - name: Verify the release binary with the integration suites
@@ -77,7 +113,7 @@ jobs:
           ./target/release/structured-tools --help
           tar -czf dist/structured-tools-${{ matrix.platform }}.tar.gz -C target/release structured-tools
       - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
+        if: needs.version.outputs.tag
         with:
           name: ${{ matrix.platform }}
           path: dist/*
@@ -86,9 +122,11 @@ jobs:
 
   release:
     name: Publish GitHub release
-    needs: build
-    if: github.ref_type == 'tag'
+    needs: [version, build]
+    if: needs.version.outputs.tag
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
     permissions:
       contents: write
       id-token: write
@@ -101,6 +139,7 @@ jobs:
       - name: Attest archives and sign the Packslip manifest
         uses: jdx/packslip@512beebdbf8d4ecd2e60b4b4376909abcb49c609 # v1.12.0
         with:
+          tag: ${{ needs.version.outputs.tag }}
           artifacts: dist/*.tar.gz dist/*.zip
           bin: structured-tools
           attest: true
@@ -112,6 +151,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
+            echo "$TAG already has a release"
+            exit 0
+          fi
+          # A previous attempt may have created the tag before publication failed.
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent ||
+            test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
           sha256sum structured-tools-windows-x64.zip structured-tools-{linux-x64,linux-arm64,macos-arm64}.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" ./* --verify-tag \
-            --title "structured-tools $GITHUB_REF_NAME" --generate-notes
+          gh release create "$TAG" ./* --verify-tag \
+            --title "structured-tools $TAG" --generate-notes
