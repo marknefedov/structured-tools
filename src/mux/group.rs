@@ -1595,7 +1595,7 @@ mod tests {
     }
 
     #[test]
-    fn handshake_detach_recovers_headless_and_expires_waiters() {
+    fn handshake_detach_recovers_headless() {
         let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(16);
         let mut group = Group::new(
             1,
@@ -1628,6 +1628,7 @@ mod tests {
                 encoding: PositionEncoding::Utf16,
             },
             wait_tx,
+            false,
         );
         assert!(wait_rx.try_recv().is_err());
 
@@ -1642,11 +1643,14 @@ mod tests {
         group.expire();
         assert!(!group.agent.keep_warm);
         assert!(!group.alive());
+    }
 
-        let (up_tx2, _up_rx2) = tokio::sync::mpsc::channel(8);
-        let mut uninit = Group::new(
+    #[test]
+    fn rust_analyzer_outlines_wait_for_initialization_but_not_indexing() {
+        let (up_tx, _up_rx) = tokio::sync::mpsc::channel(8);
+        let mut group = Group::new(
             2,
-            up_tx2,
+            up_tx,
             GroupSpec {
                 command: vec!["lsp".into()],
                 pid: 2,
@@ -1665,17 +1669,39 @@ mod tests {
             revision: 0,
             encoding: PositionEncoding::Utf16,
         };
-        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
-        uninit.prepare(mk_src(), closed_tx);
-        drop(closed_rx);
-        let (timeout_tx, mut timeout_rx) = tokio::sync::oneshot::channel();
-        uninit.prepare(mk_src(), timeout_tx);
-        uninit.agent.expire_waiters_for_test();
-        uninit.tick();
-        let Err(err) = timeout_rx.try_recv().unwrap() else {
-            panic!("expected timeout error");
+        let prepare = |group: &mut Group, outline_only| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            group.prepare(mk_src(), tx, outline_only);
+            rx
         };
-        assert!(err.to_string().contains("timed out"), "{err}");
+        drop(prepare(&mut group, false));
+        let mut outline = prepare(&mut group, true);
+        group.agent.expire_waiters_for_test();
+        group.tick();
+        let err = outline.try_recv().unwrap().err().unwrap();
+        assert_eq!(err.to_string(), "language server initialization timed out");
+
+        let mut semantic = prepare(&mut group, false);
+        let mut outline = prepare(&mut group, true);
+        group.server(json!({"id":0,"result":{"serverInfo":{"name":"rust-analyzer"}}}));
+        let busy = json!({"method":"experimental/serverStatus","params":{"quiescent":false}});
+        group.server(busy.clone());
+        group.flush();
+        outline.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            semantic.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        group.started -= Duration::from_secs(26);
+        group.server(busy);
+        group.flush();
+        let err = semantic.try_recv().unwrap().err().unwrap();
+        assert!(err.to_string().contains("workspace still indexing"));
+        prepare(&mut group, true).try_recv().unwrap().unwrap();
+
+        group.server(json!({"method":"experimental/serverStatus","params":{"quiescent":true}}));
+        prepare(&mut group, false).try_recv().unwrap().unwrap();
     }
 
     #[test]

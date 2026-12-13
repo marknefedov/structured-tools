@@ -463,7 +463,7 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
         let query = string(args, "query")?;
         let src = if args.get("path").is_some() {
             let path = resolve_tool_path(&pool.root, string(args, "path")?)?;
-            Some(pool.source(&path, server).await?)
+            Some(pool.source(&path, server, args["scope"] == "file").await?)
         } else {
             None
         };
@@ -479,7 +479,8 @@ pub async fn run(pool: &Pool, call: Value) -> Result<Value> {
         return run_code_actions(pool, &path, server, args).await;
     }
 
-    let src = pool.source(&path, server).await?;
+    let outline_only = matches!(name, "symbols" | "read_symbol");
+    let src = pool.source(&path, server, outline_only).await?;
     if name == "symbols" {
         return src.outline(pool).await;
     }

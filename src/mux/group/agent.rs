@@ -27,6 +27,7 @@ struct Read {
 struct Waiter {
     src: Source,
     reply: Response<Source>,
+    outline_only: bool,
     deadline: Instant,
 }
 
@@ -298,7 +299,7 @@ impl Group {
         self.versions.get(uri).and_then(Value::as_i64)
     }
 
-    pub fn prepare(&mut self, src: Source, reply: Response<Source>) {
+    pub fn prepare(&mut self, src: Source, reply: Response<Source>, outline_only: bool) {
         self.touch();
         self.agent.name = Some(src.server_name.clone());
         if !self.private {
@@ -307,6 +308,7 @@ impl Group {
         self.agent.waiting.push(Waiter {
             src,
             reply,
+            outline_only,
             deadline: Instant::now() + request_limit(),
         });
         self.flush();
@@ -350,27 +352,26 @@ impl Group {
     }
 
     pub fn flush(&mut self) {
-        if !self.initialized {
+        if !self.initialized || self.agent.waiting.is_empty() {
             return;
         }
-        if self
+        let warming = self
             .agent
             .warmup
-            .is_some_and(|deadline| Instant::now() < deadline)
-        {
-            return;
-        }
-        for waiter in std::mem::take(&mut self.agent.waiting) {
+            .is_some_and(|deadline| Instant::now() < deadline);
+        let mut waiting = std::mem::take(&mut self.agent.waiting);
+        for waiter in waiting.extract_if(.., |w| w.outline_only || !warming) {
             if waiter.reply.is_closed() {
                 continue;
             }
-            let result = if self.agent.indexing {
+            let result = if self.agent.indexing && !waiter.outline_only {
                 Err("workspace still indexing, retry shortly".into())
             } else {
                 self.snapshot(waiter.src)
             };
             let _ = waiter.reply.send(result);
         }
+        self.agent.waiting = waiting;
     }
 
     pub(super) fn agent_initialized(&mut self) {
