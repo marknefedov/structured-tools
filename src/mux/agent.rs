@@ -50,13 +50,21 @@ impl Pool {
             .map_err(|_| "language server session stopped before replying")?
     }
 
-    pub async fn source(&self, path: &Path, server: Option<&str>) -> Result<Source> {
-        let mut list = self.sources_inner(path, server, false).await?;
+    pub async fn source(
+        &self,
+        path: &Path,
+        server: Option<&str>,
+        outline_only: bool,
+    ) -> Result<Source> {
+        let mut list = self
+            .sources_inner(path, server, false, outline_only)
+            .await?;
         Ok(list.remove(0))
     }
 
     pub async fn sources(&self, path: &Path, server: Option<&str>) -> Result<Vec<Source>> {
-        self.sources_inner(path, server, server.is_none()).await
+        self.sources_inner(path, server, server.is_none(), false)
+            .await
     }
 
     pub async fn source_in_group(&self, path: &Path, gid: Id) -> Result<Source> {
@@ -124,6 +132,7 @@ impl Pool {
         path: &Path,
         server: Option<&str>,
         include_auxiliaries: bool,
+        outline_only: bool,
     ) -> Result<Vec<Source>> {
         let uri = file_uri(path)?;
         let disk_text = Arc::new(std::fs::read_to_string(path)?);
@@ -137,6 +146,7 @@ impl Pool {
                     disk_text,
                     requested.as_deref(),
                     include_auxiliaries,
+                    outline_only,
                 );
                 let _ = reply.send(res);
             })
@@ -451,7 +461,7 @@ impl Router {
             encoding: PositionEncoding::Utf16,
         };
         let (tx, rx) = oneshot::channel();
-        self.groups.get_mut(&gid).unwrap().prepare(src, tx);
+        self.groups.get_mut(&gid).unwrap().prepare(src, tx, false);
         Ok(rx)
     }
 
@@ -516,7 +526,7 @@ impl Router {
             if g.agent.role.is_none() {
                 g.agent.role = role;
             }
-            g.prepare(src, tx);
+            g.prepare(src, tx, false);
             receivers.push(rx);
         }
         Ok(WorkspacePrepared::Waiters(receivers))
@@ -529,6 +539,7 @@ impl Router {
         disk_text: Arc<String>,
         requested: Option<&str>,
         include_auxiliaries: bool,
+        outline_only: bool,
     ) -> Result<Vec<oneshot::Receiver<Result<Source>>>> {
         let mut open_groups = vec![];
         for g in self.groups.values() {
@@ -625,7 +636,7 @@ impl Router {
             if let Some(role) = role {
                 g.agent.role = Some(role);
             }
-            g.prepare(src, tx);
+            g.prepare(src, tx, outline_only);
             receivers.push(rx);
         }
         Ok(receivers)

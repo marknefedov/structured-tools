@@ -15,6 +15,7 @@ fn fake_server() {
     let mut first: Option<Value> = None;
     let mut document = Value::Null;
     let mut ready = false;
+    let indexing = Path::new("indexing").exists();
     while let Some(msg) = common::read_lsp_frame(&mut input) {
         let id = &msg["id"];
         match msg["method"].as_str().unwrap_or_default() {
@@ -37,11 +38,14 @@ fn fake_server() {
             }
             "" => {
                 assert_eq!(msg["result"], json!([null, null]));
+                if indexing {
+                    continue;
+                }
                 ready = true;
                 send(json!({"method":"experimental/serverStatus","params":{"quiescent":true}}));
             }
             "textDocument/didOpen" => {
-                assert!(ready && document.is_null());
+                assert!(document.is_null());
                 document = msg["params"]["textDocument"].clone();
             }
             "textDocument/didClose" => {
@@ -50,6 +54,7 @@ fn fake_server() {
                 document = Value::Null;
             }
             "textDocument/hover" => {
+                assert!(ready);
                 let reply = json!({"id":id,"result":{"line":msg["params"]["position"]["line"],"pid":std::process::id()}});
                 if let Some(previous) = first.take() {
                     assert_ne!(previous["id"], *id);
@@ -60,8 +65,17 @@ fn fake_server() {
                     fs::write("hover-pending", "").unwrap();
                 }
             }
+            "textDocument/documentSymbol" if indexing => {
+                assert_eq!(document["text"], "fn f() {}");
+                let range =
+                    json!({"start":{"line":0,"character":0},"end":{"line":0,"character":9}});
+                send(
+                    json!({"id":id,"result":[{"name":"f","kind":12,"range":range,"selectionRange":range}]}),
+                );
+            }
             "textDocument/documentSymbol" => send(json!({"id":id,"result":document})),
             "textDocument/references" => {
+                assert!(ready);
                 fs::write("waiting", id.to_string()).unwrap();
             }
             "$/cancelRequest" => {
@@ -72,7 +86,10 @@ fn fake_server() {
                     json!({"id":msg["params"]["id"],"error":{"code":-32800,"message":"cancelled"}}),
                 );
             }
-            "textDocument/definition" => return,
+            "textDocument/definition" => {
+                assert!(ready);
+                return;
+            }
             "shutdown" => {
                 fs::write("shutting-down", "").unwrap();
                 send(json!({"id":id,"result":null}));
@@ -186,6 +203,7 @@ fn main() {
     {
         return fake_server();
     }
+    scenario("file outlines during rust-analyzer indexing", indexing);
     scenario("multiplexing, disk edits and last-client shutdown", sharing);
     scenario("request timeout isolation", cancellation);
     scenario("last client killed mid-request", disconnect);
@@ -232,6 +250,33 @@ fn scenario(name: &str, run: fn(&Path, &Path)) {
         assert_eq!(state.symlink_metadata().unwrap().mode() & 0o777, 0o700);
     }
     wait_for(|| fs::remove_dir_all(&root).is_ok());
+}
+
+fn indexing(project: &Path, _: &Path) {
+    fs::write(project.join("indexing"), "").unwrap();
+    fs::write(project.join("lib.rs"), "fn f() {}").unwrap();
+    let mut client =
+        Agent::spawn(Agent::command(project).env("STRUCTURED_TOOLS_TIMEOUT_SECS", "1"))
+            .initialize();
+    let named = json!({"path":"lib.rs","name":"f"});
+    client.call("read_symbol", named.clone());
+    assert_eq!(client.result()["source"], "fn f() {}");
+    client.call("symbols", json!({"path":"lib.rs"}));
+    assert_eq!(client.result()[0]["name"], "f");
+    client.call(
+        "find_symbol",
+        json!({"path":"lib.rs","scope":"file","query":"f"}),
+    );
+    assert_eq!(client.result()[0]["name"], "f");
+    client.call("hover", named);
+    client.expect_error("workspace still indexing");
+    client.call("find_symbol", json!({"path":"lib.rs","query":"f"}));
+    client.expect_error("workspace still indexing");
+    client.call(
+        "replace_symbol_body",
+        json!({"path":"lib.rs","name":"f","content":"fn g() {}","dry_run":true}),
+    );
+    client.expect_error("workspace still indexing");
 }
 
 fn sharing(project: &Path, _: &Path) {
