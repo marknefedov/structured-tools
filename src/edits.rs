@@ -50,7 +50,7 @@ pub async fn structural(p: &Pool, src: &Source, name: &str, sym: &V, a: &V, lock
     let edit = json!({"changes":{(src.uri.clone()):[{"range":range,"newText":content}]}});
     let mut plan = plan(p, src, edit, a["dry_run"] == true, started, 0, lock)?;
     plan.kind = kind;
-    p.apply(plan).await
+    p.apply(plan, a["feedback"] != false).await
 }
 fn selection(src: &Source, a: &V) -> Reply {
     let point = |key: &str, col: &str, first: bool| -> Reply {
@@ -170,7 +170,7 @@ pub async fn extract(p: &Pool, src: &Source, a: &V, guard: Guard) -> Reply {
         range,
         id: id.map(str::to_owned),
     };
-    p.apply(plan).await
+    p.apply(plan, a["feedback"] != false).await
 }
 
 fn extraction(change: &Change, range: &V, id: Option<&str>) -> Reply {

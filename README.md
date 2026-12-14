@@ -126,7 +126,7 @@ settings. To check the connection, try this request in your agent.
 
 For the workflows below, [build from source](#build-from-source) if
 `structured-tools --help` lacks the `calls` command. The initial agent catalog
-takes **1,323 tokens** versus 4,342 for the full list (70% less) in compact
+takes **1,342 tokens** versus 4,456 for the full list (70% less) in compact
 JSON with `o200k_base`. Clients vary in how they present tools.
 
 `read_symbol`, `referencing_symbols`, `incoming_calls` and applied
@@ -148,7 +148,14 @@ started directly.
 | Find implementations of an interface | [`implementations` with compact output](docs/mcp.md#compact-implementation-and-reference-locations) | Inspect the relevant methods and tests |
 | Trace several functions | [`incoming_calls` with `names`](docs/mcp.md#batch-callers) per defining file | Inspect flagged discrepancies and gaps in coverage |
 | Move statements into a helper | [`extract_function`](docs/mcp.md#extract-a-function) | Review the preview before applying, then check the diff and run tests |
-| Fix a bug | Write a failing test, inspect the affected function, make the smallest change | Recheck diagnostics and run the test again |
+| Fix a bug | Write a failing test, inspect the affected function, make the smallest change | Inspect edit feedback and rerun the test |
+
+Applied edits include [automatic feedback](docs/mcp.md#automatic-edit-feedback)
+from the editing language server. A new error can appear in the same response
+as the edit, for example `app.go:3 error undefined: broken`. Look for
+`unchecked` when coverage is incomplete. Keep running tests even when no
+new error appears. For rapid intermediate edits, `"feedback":false` skips
+the check. See [measurements by language](docs/benchmarks.md#automatic-edit-feedback).
 
 The batch caller query also works directly in a shell.
 

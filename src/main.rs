@@ -9,6 +9,7 @@ macro_rules! ensure {
 mod broker;
 mod calls;
 mod edits;
+mod feedback;
 mod lsp;
 mod mux;
 mod registry;

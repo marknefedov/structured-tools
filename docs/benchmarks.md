@@ -254,12 +254,61 @@ python3 benchmarks/probe.py bevy /path/to/bevy --context --passes 2
 
 With gopls and rust-analyzer, the script found the caller, verified that
 preview left the file unchanged, rejected an ID after a concurrent edit,
-reconstructed the applied result from the preview and passed five pricing
-cases before and after extraction. The Go probe also introduced an invalid
+reconstructed the applied result from the preview, checked for new
+diagnostics in the response and passed five pricing cases before and after
+extraction. The Go probe also introduced an invalid
 string return, observed the type error in context and verified it cleared
 after repair. A separate TypeScript probe returned a command-only action,
 which the tool refused. This sample establishes support for these specific
 selections. More complex control flow can yield different actions.
+
+### Automatic edit feedback
+
+Run `python3 benchmarks/feedback.py all --passes 4` with the optimized
+binary and servers on `PATH`, or replace `all` with `go`, `rust`, `python`,
+`typescript` or `cpp`. Set `STRUCTURED_TOOLS` to select a binary. This uses
+temporary projects and `replace_symbol_body`. After warming the server, each
+cycle introduces a string return in a numeric function, changes whitespace
+while retaining the error, then repairs the function. The script alternates
+which mode runs first and verifies each write.
+
+| Language server | Median ms per edit, feedback off | Median ms per edit, feedback on |
+| --- | ---: | ---: |
+| gopls 0.25.0 | 1.6 | 4.9 |
+| rust-analyzer 1.100.1 | 4.1 | 6.3 |
+| Pyright 1.1.414 | 1.8 | 274.6 |
+| typescript-language-server 5.1.3 | 5.4 | 910.5 |
+| clangd 22.1.1 | 9.6 | 29.9 |
+
+Each median covers 12 writes on one machine, including the MCP round trip.
+With feedback enabled, all 20 introductions reported an error. The 20
+whitespace changes and 20 repairs reported no new findings. These repeat
+one example per language. Push diagnostics can take hundreds of milliseconds
+to arrive. Use `"feedback":false` for intermediate writes when latency matters.
+
+In a separate check, we edited one function per disposable checkout at
+the [revisions below](#language-server-checks). We omitted the TypeScript
+test tree and disabled rust-analyzer's check on save. Each edit reported the
+seeded problem. Each repair restored the original bytes with no new findings.
+
+| Project | Function | Seeded problem |
+| --- | --- | --- |
+| rust-analyzer | `skip_whitespace_token` | Returned a Boolean in place of an optional token |
+| Gin | `filterFlags` | Returned an integer in place of a string |
+| TypeScript | `isRootedDiskPath` | Returned a string in place of a Boolean |
+| Django | `_strip_once` | Returned an undefined name |
+| fmt | `is_integral_type` | Returned an undeclared identifier |
+
+A separate Rust fixture shows why builds still matter. The server reported
+a syntax error and a type mismatch, but both automatic and explicit
+diagnostics missed an undefined call to `broken(x)` that `rustc` rejected
+with E0425.
+
+A compact, one-file disk rename without a separate review used 15 tokens
+with feedback off and 21 with `"feedback":{"checked":1}` in compact JSON
+(`o200k_base`). These are response sizes. The checks measure detection
+and latency without an agent and cannot establish net LLM token savings
+or a change in task success.
 
 ## Language server checks
 
@@ -427,9 +476,9 @@ respectively. First queries with existing build artifacts took 40.63 and
 22.86 seconds on this machine.
 
 With contextual reads, batch queries, extraction and shorter field descriptions,
-the 25-tool catalog takes 4,342 tokens. The initial agent catalog takes
-1,323 (13.1% below v0.3.0). The new initialization instructions add 57
-tokens in static mode or 64 in agent mode, measured separately.
+the 25-tool catalog including edit feedback takes 4,456 tokens. The initial
+agent catalog takes 1,342 (11.8% below v0.3.0). The new initialization instructions add 61
+tokens in static mode or 68 in agent mode, measured separately.
 
 We also tested a small project per language with two calling files, an
 unrelated symbol of the same name and a string containing the name. After

@@ -338,10 +338,46 @@ apply by default. For those operations, pass `"dry_run":true` for a validated
 | `safe_delete_symbol` | `path`, `name`, optional `dry_run` | Require `selectionRange`, a confirmed declaration, no outside references and a clean source scan. |
 
 An applied `rename_symbol` returns a summary such as
-`{"applied":true,"via":"disk","file_count":3}`. Pass `"format":"full"` for
+`{"applied":true,"via":"disk","file_count":3,"feedback":{"checked":3}}`. Pass `"format":"full"` for
 the `files` array of URIs instead of the count. Both preview forms return
 `documentChanges`. See [reviewing possible omissions](#reviewing-possible-omissions)
 for the optional second block.
+
+### Automatic edit feedback
+
+The six tools that write code compare diagnostics before and after applying
+each edit. They use the same language server and prefer the editor's live
+text when it owns the file. The result arrives with the edit response.
+Previews, dry runs and changes made outside these tools skip the check.
+Set `"feedback":false` on a write to skip both diagnostic requests.
+This is independent of `verify`, which controls a text search for omissions.
+
+```json
+{"applied":true,"via":"disk","files":["file:///project/app.go"],"feedback":{"checked":1,"new":["app.go:3 error undefined: broken"]}}
+```
+
+- `checked` counts files for which the server returned both reports.
+  `new` lists errors, warnings and unclassified diagnostics added in those
+  files. Locations use one-based lines. A clean comparison returns only
+  `checked` inside `feedback`.
+- `unchecked` counts changed files without a comparison, including timeouts,
+  outdated editor text and files over budget. If only the second report
+  arrived, `current` lists findings that might predate the edit.
+- The response shows at most six findings across both lists. `omitted` counts
+  additional findings. Messages longer than 180 characters are shortened.
+  Run `diagnostics` for details or to include auxiliary servers.
+
+The broker checks up to four changed files, starting with the target. It
+budgets 4 MiB total using the larger of each file's two sizes. Requests run
+concurrently within each phase, with about 850 ms before the write and
+1.2 s after. Missing feedback never rolls back a successful edit. If
+`applied` is true, inspect the result before attempting further changes.
+
+The comparison matches by file, severity, source, code and message. A line
+shift alone does not count as a new error. Fixing an error and introducing
+an identical one elsewhere in the same file can cancel out. Reports can
+also arrive late or omit compiler errors. Check the diff and run relevant
+builds and tests even when `new` is absent.
 
 ### Extract a function
 

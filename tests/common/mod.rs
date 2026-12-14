@@ -305,6 +305,14 @@ pub fn server() {
     let indexing = exists("indexing");
     let pull = tag != "test" || exists("pull");
     let diagnostics = json!([{"message":tag,"range":if tag=="utf8"{range(5,7)}else{range(3,4)}}]);
+    let findings = |doc: &Value| {
+        let text = doc["text"].as_str().unwrap();
+        let mut rows = vec![json!({"message":"existing", "severity":2, "range":range(0,1)})];
+        if text.contains("fn g(") || text.contains("bad") {
+            rows.push(json!({"message":"missing value", "severity":1, "range":range(3,4)}));
+        }
+        json!(rows)
+    };
     let mut docs = HashMap::<String, Value>::new();
     let mut current = String::new();
     let mut init = Value::Null;
@@ -364,6 +372,18 @@ pub fn server() {
                     }
                 }
                 let d = &docs[&current];
+                if exists("late-clear") {
+                    send(
+                        json!({"method":"textDocument/publishDiagnostics","params":{"uri":d["uri"],"diagnostics":[]}}),
+                    );
+                    send(
+                        json!({"method":"textDocument/publishDiagnostics","params":{"uri":d["uri"],"version":-1,"diagnostics":[]}}),
+                    );
+                    send(
+                        json!({"method":"textDocument/publishDiagnostics","params":{"uri":d["uri"],"version":d["version"],"diagnostics":findings(d)}}),
+                    );
+                    continue;
+                }
                 send(
                     json!({"method":"textDocument/publishDiagnostics","params":{"uri":d["uri"],"version":d["version"],"diagnostics":diagnostics}}),
                 );
@@ -500,11 +520,28 @@ pub fn server() {
                 send(json!({"id":id,"error":{"code":-32603,"message":"broken auxiliary"}}));
                 continue;
             }
+            "textDocument/diagnostic" if exists("observe") => {
+                let mut log = fs::OpenOptions::new().append(true).open("observe").unwrap();
+                writeln!(log, "{}", doc["text"]).unwrap();
+                if (exists("baseline-error") && doc["text"] == "fn f() {}")
+                    || (exists("post-error") && doc["text"] != "fn f() {}")
+                {
+                    send(json!({"id":id,"error":{"code":-32603,"message":"diagnostics failed"}}));
+                    continue;
+                }
+                json!({"kind":"full","items":findings(doc)})
+            }
             "textDocument/diagnostic" => json!({"kind":"full","items":diagnostics}),
             "textDocument/rename" => {
                 let edits = json!([{"range":range(3,4),"newText":p["newName"]}]);
                 let target = fs::read_to_string("target-uri").ok();
-                let edit = if exists("changes") {
+                let edit = if let Ok(files) = fs::read_to_string("rename-targets") {
+                    let mut changes = json!({});
+                    for file in files.lines() {
+                        changes[file] = edits.clone();
+                    }
+                    json!({"changes":changes})
+                } else if exists("changes") {
                     json!({"changes":{(target.unwrap()):edits}})
                 } else {
                     let version = if exists("version-zero") {

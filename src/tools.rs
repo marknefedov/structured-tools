@@ -145,6 +145,9 @@ pub fn compact_output(name: &str, args: &V) -> Result<bool> {
 pub(crate) fn items(v: &V) -> &[V] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
+fn supports_feedback(name: &str, flags: u8) -> bool {
+    flags & DRY != 0 || name == "extract_function"
+}
 fn schema((name, _, flags, desc, req): Spec) -> V {
     let text = |d: &str| json!({"type":"string","minLength":1,"description":d});
     let num = |d: &str| json!({"type":"integer","minimum":0,"description":d});
@@ -218,6 +221,9 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
         p["diagnostics"] = json!({"type":"array","items":{"type":"object"},"description":"Optional diagnostics at this range from the diagnostics tool."});
         p["only"] = json!({"type":"array","items":{"type":"string","minLength":1},"description":"Optional CodeActionKind filters (e.g. quickfix, refactor)."});
     }
+    if supports_feedback(name, flags) {
+        p["feedback"] = json!({"type":"boolean","default":true,"description":"Report new diagnostics after applying."});
+    }
     if flags & DRY != 0 {
         p["dry_run"] = json!({"type":"boolean","description":"Return the validated WorkspaceEdit without modifying files."});
     }
@@ -242,6 +248,7 @@ pub struct Query {
     pub params: V,
     pub source: Source,
     pub timeout: Timeout,
+    pub fresh_diagnostics: bool,
 }
 impl Source {
     #[cfg(test)]
@@ -271,6 +278,7 @@ impl Source {
             method,
             params,
             timeout: timeout.into_iter().chain(left).min(),
+            fresh_diagnostics: false,
         }
     }
     pub async fn outline(&self, pool: &Pool) -> Reply {
@@ -319,6 +327,13 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     if let Some(v) = a.get("dry_run").filter(|_| flags & MUT != 0) {
         ensure!(flags & DRY != 0, "{name} does not support dry_run");
         ensure!(v.is_boolean(), "expected boolean dry_run");
+    }
+    if let Some(v) = a.get("feedback") {
+        ensure!(
+            supports_feedback(name, flags),
+            "{name} does not support feedback"
+        );
+        ensure!(v.is_boolean(), "expected boolean feedback");
     }
     let mut guard = None;
     if flags & MUT != 0 && !is_dry_run(&call) {
@@ -437,7 +452,7 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
             new: string(a, "new_name")?.to_owned(),
             verify: a["verify"] != false,
         });
-        return pool.apply(plan).await;
+        return pool.apply(plan, a["feedback"] != false).await;
     }
     if name == "referencing_symbols" {
         return symbols::enclosing(pool, src, &start, data).await;
@@ -641,7 +656,13 @@ fn contracts_and_encodings() {
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
         let name = t["name"].as_str().unwrap();
-        let format = &t["inputSchema"]["properties"]["format"];
+        let props = &t["inputSchema"]["properties"];
+        if mutating(name) && name != "restart_language_server" {
+            assert_eq!(props["feedback"]["default"], true, "{name}");
+        } else {
+            assert!(props.get("feedback").is_none(), "{name}");
+        }
+        let format = &props["format"];
         if matches!(
             name,
             "read_symbol" | "referencing_symbols" | "incoming_calls" | "rename_symbol"

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     edits::Plan,
+    feedback::Feedback,
     lsp::{MAX_SOURCE_BYTES, PositionEncoding, file_path, file_uri},
     registry::{ResolvedServer, Role, env_var_name},
     tools::{Query, Source},
@@ -71,7 +72,12 @@ impl Pool {
         let deadline = Instant::now() + Duration::from_secs(5);
         let req = self.call(|r| Ok((r.registry.clone(), r.revision())));
         let (reg, rev) = req.await?;
+        let root = self.root.clone();
         let (path, uri, disk, configured, server) = blocking(move || {
+            if gid.is_some() {
+                let current = crate::lsp::project_file(&root, &path)?;
+                ensure!(current == path, "{CHANGED}");
+            }
             let (uri, disk) = (file_uri(&path)?, std::fs::read_to_string(&path)?);
             let cfg = gid
                 .is_none()
@@ -239,18 +245,28 @@ impl Pool {
         self.call(move |r| r.restart(p.as_deref(), s.as_deref()))
             .await
     }
-    pub async fn apply(&self, plan: Plan) -> Result<Value> {
+    pub async fn apply(&self, plan: Plan, feedback: bool) -> Result<Value> {
         let req = self.call(move |r| Ok((r.prepare_apply(&plan)?, plan)));
         let (snap, plan) = req.await?;
         let ((reply, rx), pool) = (oneshot::channel(), self.clone());
         // Keep the edit guard and publication alive even if the client drops its receiver.
-        tokio::spawn(async move { _ = reply.send(pool.publish(plan, snap).await) });
-        receive(rx).await
+        tokio::spawn(async move { _ = reply.send(pool.publish(plan, snap, feedback).await) });
+        let (mut result, check) = receive(rx).await?;
+        // Never fail or replay a committed edit because diagnostics failed.
+        if let Some(check) = check {
+            result["feedback"] = check.finish(self).await;
+        }
+        Ok(result)
     }
-    async fn publish(&self, mut plan: Plan, s: Snapshot) -> Result<Value> {
+    async fn publish(
+        &self,
+        mut plan: Plan,
+        s: Snapshot,
+        feedback: bool,
+    ) -> Result<(Value, Option<Feedback>)> {
         let editor = s.0;
         let root = self.root.clone();
-        let (mut plan, payload, staged, review) = blocking(move || {
+        let (plan, payload, review) = blocking(move || {
             for (uri, text) in s.3 {
                 let path = file_path(&uri).ok_or("invalid file URI")?;
                 let ok = std::fs::read_to_string(path)? == *text
@@ -262,10 +278,23 @@ impl Pool {
             }
             let payload = plan.validate(&s.1, |uri| s.2.get(uri).copied())?;
             let review = plan.review(&root)?;
-            let staged = if !plan.preview && editor.is_none() { Some(plan.stage()?) } else { None };
-            Ok((plan, payload, staged, review))
+            Ok((plan, payload, review))
         })
         .await?;
+        let check = if feedback && !plan.preview {
+            Some(Feedback::capture(self, &plan).await)
+        } else {
+            None
+        };
+        let (mut plan, staged) = if !plan.preview && editor.is_none() {
+            blocking(move || {
+                let staged = plan.stage()?;
+                Ok((plan, Some(staged)))
+            })
+            .await?
+        } else {
+            (plan, None)
+        };
         let out = self
             .call(move |r| {
                 let ok = r.revision() == plan.source.revision
@@ -304,7 +333,7 @@ impl Pool {
         if let Some(review) = review {
             result["review"] = review;
         }
-        Ok(result)
+        Ok((result, check))
     }
 }
 

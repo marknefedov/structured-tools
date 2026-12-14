@@ -24,7 +24,8 @@ fn main() {
         indexing, timeout, shims, passthrough, launchers, polyglot, projects,
         mixed, editors, proxy, tools, sharing, snapshot, safety, revisions,
         trust, discovery, adopt, warnings, recovery, contention, initializing,
-        disconnect, agent_first, custom, agent_catalog, keep_warm, review, go_versions, batches, extraction, inspect
+        disconnect, agent_first, custom, agent_catalog, keep_warm, review, go_versions, batches, extraction, inspect,
+        feedback, feedback_push, feedback_editor, feedback_rename
     };
     let total = cases.len();
     let queue = std::sync::Mutex::new(cases.into_iter());
@@ -381,7 +382,8 @@ fn tools(root: &Path) {
         ("insert_before_symbol", "// hi\n", "// hi\nfn f() {}"),
         ("insert_after_symbol", "\n// end", "fn f() {}\n// end"),
     ] {
-        m.tool(name, json!({"path":LIB,"name":"f","content":content}));
+        let out = m.tool(name, json!({"path":LIB,"name":"f","content":content}));
+        assert_eq!(out["feedback"]["checked"], 1);
         assert_eq!(body(), expected);
         write(root, LIB, BODY);
     }
@@ -402,7 +404,7 @@ fn tools(root: &Path) {
     m.error("safe_delete_symbol", args.clone(), "partial");
     assert_eq!(body(), BODY);
     fs::remove_file(root.join("unindexed.rs")).unwrap();
-    m.tool("safe_delete_symbol", args);
+    assert_eq!(m.tool("safe_delete_symbol", args)["feedback"]["checked"], 1);
     assert_eq!(body(), "")
 }
 
@@ -818,10 +820,12 @@ fn inspect(root: &Path) {
 }
 
 fn extraction(root: &Path) {
+    write(root, "pull", "");
     let mut m = Agent::new(root);
     let mut args = json!({"path":LIB,"line":0,"end_line":0});
     let action = "extract_function";
     let preview = m.tool(action, args.clone());
+    assert!(preview.get("feedback").is_none());
     assert_eq!(preview["changes"][0]["before"], BODY);
     assert_eq!(preview["changes"][0]["line"], 1);
     let path = root.join(LIB);
@@ -847,10 +851,127 @@ fn extraction(root: &Path) {
         "outside line",
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), BODY);
-    m.tool(action, args);
+    assert_eq!(m.tool(action, args)["feedback"], json!({"checked":1}));
     assert_eq!(
         fs::read_to_string(path).unwrap(),
         preview["changes"][0]["after"].as_str().unwrap()
+    );
+}
+
+fn feedback(root: &Path) {
+    write(root, "pull", "");
+    write(root, "observe", "");
+    let mut m = Agent::new(root);
+    let name = "replace_symbol_body";
+    let args = json!({"path":LIB,"name":"f","content":"fn bad() {}"});
+    let mut preview = args.clone();
+    preview["dry_run"] = json!(true);
+    let result = m.tool(name, preview);
+    assert!(result.get("feedback").is_none());
+    m.tool("rename_preview", rename());
+    let mut off = args.clone();
+    off["feedback"] = json!("false");
+    m.error(name, off.clone(), "boolean feedback");
+    off["feedback"] = json!(false);
+    assert!(m.tool(name, off).get("feedback").is_none());
+    assert_eq!(fs::read_to_string(root.join("observe")).unwrap(), "");
+    write(root, LIB, BODY);
+    let result = m.tool(name, args.clone());
+    assert_eq!(result["applied"], true);
+    assert_eq!(
+        result["feedback"],
+        json!({"checked":1,"new":["lib.rs:1 error missing value"]})
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("observe")).unwrap(),
+        "\"fn f() {}\"\n\"fn bad() {}\"\n"
+    );
+    write(root, LIB, BODY);
+    write(root, "baseline-error", "");
+    let result = m.tool(name, args.clone());
+    assert_eq!(
+        result["feedback"],
+        json!({"checked":0,"unchecked":1,"current":["lib.rs:1 error missing value","lib.rs:1 warning existing"]})
+    );
+    fs::remove_file(root.join("baseline-error")).unwrap();
+    write(root, LIB, BODY);
+    write(root, "post-error", "");
+    let result = m.tool(name, args);
+    assert_eq!(result["applied"], true);
+    assert_eq!(result["feedback"], json!({"checked":0,"unchecked":1}));
+    assert_eq!(fs::read_to_string(root.join(LIB)).unwrap(), "fn bad() {}");
+}
+
+fn feedback_push(root: &Path) {
+    write(root, "push", "");
+    write(root, "late-clear", "");
+    let mut m = Agent::new(root);
+    let out = m.tool(
+        "insert_after_symbol",
+        json!({"path":LIB,"name":"f","content":" // bad"}),
+    );
+    assert_eq!(
+        out["feedback"],
+        json!({"checked":1,"new":["lib.rs:1 error missing value"]})
+    );
+}
+
+fn feedback_editor(root: &Path) {
+    write(root, "pull", "");
+    write(root, "observe", "");
+    write(root, LIB, "fn d() {}");
+    let mut opts = init(root);
+    opts["capabilities"] = json!({"workspace":{"applyEdit":true}});
+    let mut e = Editor::new(root, opts);
+    e.open(&uri(root), 1, BODY);
+    e.status();
+    let mut m = Agent::new(root);
+    m.begin("rename_symbol", rename());
+    let req = e.recv();
+    assert_eq!(req["method"], "workspace/applyEdit");
+    e.send(json!({"id":req["id"],"result":{"applied":true}}));
+    e.change(&uri(root), 2, json!({"text":"fn g() {}"}));
+    let out = m.finish(false);
+    assert_eq!(out["via"], "editor");
+    assert_eq!(
+        out["feedback"],
+        json!({"checked":1,"new":["lib.rs:1 error missing value"]})
+    );
+    assert_eq!(fs::read_to_string(root.join(LIB)).unwrap(), "fn d() {}");
+    m.begin(
+        "rename_symbol",
+        json!({"path":LIB,"name":"f","new_name":"h"}),
+    );
+    let req = e.recv();
+    e.send(json!({"id":req["id"],"result":{"applied":true}}));
+    let stale = m.finish(false);
+    assert_eq!(stale["feedback"], json!({"checked":0,"unchecked":1}));
+    assert_eq!(stale["applied"], true);
+}
+
+fn feedback_rename(root: &Path) {
+    write(root, "pull", "");
+    write(root, "observe", "");
+    let mut paths = vec![uri(root)];
+    for file in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+        write(root, file, BODY);
+        paths.push(file_uri(&root.join(file)));
+    }
+    write(root, "rename-targets", paths.join("\n"));
+    let mut m = Agent::new(root);
+    let out = m.tool("rename_symbol", rename());
+    assert_eq!(out["file_count"], 5);
+    assert_eq!(out["feedback"]["checked"], 4);
+    assert_eq!(out["feedback"]["unchecked"], 1);
+    let new = out["feedback"]["new"].as_array().unwrap();
+    assert_eq!(new.len(), 4);
+    assert!(new.contains(&json!("lib.rs:1 error missing value")));
+    assert_eq!(
+        fs::read_to_string(root.join("observe"))
+            .unwrap()
+            .lines()
+            .count(),
+        8
     );
 }
 
@@ -915,7 +1036,7 @@ fn review(root: &Path) {
     let result = blocks("rename_symbol", coords);
     assert_eq!(
         result[0],
-        json!({"via":"disk","applied":true,"file_count":1})
+        json!({"via":"disk","applied":true,"file_count":1,"feedback":{"checked":0,"unchecked":1}})
     );
     assert_eq!(result[1], preview[1]);
     assert_eq!(result[1]["review"]["possible_cfg"]["extra.rs"], json!([1]));

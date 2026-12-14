@@ -66,7 +66,7 @@ def fixture(root, lang):
     )
 
 
-def exercise(proc, root, lang, server, path, original, command):
+def client(proc, root, server, path):
     rpc(
         proc,
         "initialize",
@@ -85,6 +85,12 @@ def exercise(proc, root, lang, server, path, original, command):
         if reply.get("isError"):
             raise ValueError(text)
         return json.loads(text)
+
+    return call
+
+
+def exercise(proc, root, lang, server, path, original, command):
+    call = client(proc, root, server, path)
 
     def inspect():
         return call("read_symbol", name="total", context=True)["context"]
@@ -117,8 +123,8 @@ def exercise(proc, root, lang, server, path, original, command):
     line = next(i for i, s in enumerate(original.splitlines()) if "price * qty" in s)
     args = {"line": line, "end_line": line + 3}
     preview = call("extract_function", **args)
-    if file.read_text() != original:
-        raise RuntimeError("Preview changed the file")
+    if file.read_text() != original or "feedback" in preview:
+        raise RuntimeError("Preview changed the file or checked an unapplied edit")
     changed = original + "// concurrent edit\n"
     file.write_text(changed)
     try:
@@ -139,14 +145,18 @@ def exercise(proc, root, lang, server, path, original, command):
         if expected[i : i + len(before)] != before:
             raise RuntimeError("Incorrect preview context")
         expected[i : i + len(before)] = [hunk["after"]]
-    call("extract_function", **args, preview_id=preview["preview_id"])
+    applied = call("extract_function", **args, preview_id=preview["preview_id"])
+    if applied.get("feedback") != {"checked": 1}:
+        raise RuntimeError(f"Expected clean extraction feedback: {applied}")
     result = file.read_text()
     if result != "".join(expected) or result == original:
         raise RuntimeError("Applied edit differs from preview")
     if "price * qty" in call("read_symbol", name="total")["source"]:
         raise RuntimeError("Calculation still in original function")
     subprocess.run(command, cwd=root, check=True, timeout=120)
-    print(f"{lang} passed caller, preview, stale edit and {len(CASES)} behavior checks")
+    print(
+        f"{lang} passed caller, preview, stale edit, feedback and {len(CASES)} behavior checks"
+    )
 
 
 def main():

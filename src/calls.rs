@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-pub const GUIDE: &str = "Paths absolute or relative to project root. Results use one-based lines. Use shell for simple local work. For behavior use read_symbol(context=true). For batch callers inspect review.possible omissions and review.check suspect hits. Search gaps in partial scans. Check diffs and tests after edits.";
+pub const GUIDE: &str = "Paths absolute or relative to project root. Results use one-based lines. Use shell for simple local work. For behavior use read_symbol(context=true). For batch callers inspect review.possible omissions and review.check suspect hits. Search gaps in partial scans. After edits inspect feedback, check diffs and run tests.";
 
 pub struct Options {
     pub batch: bool,
