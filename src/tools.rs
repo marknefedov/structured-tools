@@ -22,11 +22,11 @@ catalog! {
     status(): "", 0, "List connected projects. Pass 'path' or 'root' for one project's broker PID, language servers, attached editors, position encodings, and available servers.";
     restart_language_server(): "", MUT, "Restart a headless language server. Requires 'path' or 'server'. Refused while an editor is attached.";
     symbols(path): "textDocument/documentSymbol", 0, "List the file's symbol hierarchy and ranges.";
-    read_symbol(path, name): "textDocument/documentSymbol", 0, "Read one exact symbol or parent/child name path.";
+    read_symbol(path, name): "textDocument/documentSymbol", 0, "Read exact source by symbol name or parent/child path. Use full format for symbol metadata.";
     find_symbol(query): "workspace/symbol", 0, "Search workspace symbols or symbols within path. Filter by kind and optionally include children and source.";
     definition(path): "textDocument/definition", 0, "Locate a definition.";
     references(path): "textDocument/references", 0, "Find uses including the declaration.";
-    referencing_symbols(path): "textDocument/references", 0, "Find uses without the declaration and identify their enclosing symbols.";
+    referencing_symbols(path): "textDocument/references", 0, "List uses excluding the declaration as 'path:line enclosing/name' (one-based). Use full format for locations and symbol metadata.";
     implementations(path): "textDocument/implementation", 0, "Locate implementations.";
     hover(path): "textDocument/hover", 0, "Get types and documentation.";
     type_definition(path): "textDocument/typeDefinition", 0, "Locate a type definition.";
@@ -59,6 +59,20 @@ pub fn is_dry_run(call: &V) -> bool {
 }
 pub fn list() -> Vec<V> {
     TOOLS.iter().copied().map(schema).collect()
+}
+fn has_format(name: &str) -> bool {
+    matches!(name, "read_symbol" | "referencing_symbols")
+}
+pub fn compact_output(name: &str, args: &V) -> Result<bool> {
+    let Some(format) = args.get("format") else {
+        return Ok(has_format(name));
+    };
+    ensure!(has_format(name), "{name} does not support format");
+    match format.as_str() {
+        Some("compact") => Ok(true),
+        Some("full") => Ok(false),
+        _ => Err("expected format to be 'compact' or 'full'".into()),
+    }
 }
 pub(crate) fn items(v: &V) -> &[V] {
     v.as_array().map_or(&[], Vec::as_slice)
@@ -96,6 +110,9 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
             p["server"] =
                 text("Optional language server name (call status to see available servers).");
         }
+    }
+    if has_format(name) {
+        p["format"] = json!({"type":"string","enum":["compact","full"],"default":"compact"});
     }
     if req.contains(&"content") {
         p["content"] = text("Literal replacement or inserted text.");
@@ -514,7 +531,16 @@ fn contracts_and_encodings() {
     assert_eq!(tools.len(), 24);
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
+        let name = t["name"].as_str().unwrap();
+        let format = &t["inputSchema"]["properties"]["format"];
+        if matches!(name, "read_symbol" | "referencing_symbols") {
+            assert_eq!(format["default"], "compact");
+            assert_eq!(format["enum"], json!(["compact", "full"]));
+        } else {
+            assert!(format.is_null(), "{name}");
+        }
     }
+    assert!(compact_output("rename_symbol", &json!({"format":"compact"})).is_err());
     assert!(mutating("rename_symbol") && !mutating("rename_preview"));
     let mut src = Source::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
     src.encoding = PositionEncoding::Utf8;

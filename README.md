@@ -121,6 +121,10 @@ settings. To check the connection, try this request in your agent.
 > Use structured-tools to list the symbols in a source file, then call
 > `status` with that file's path and tell me which language server handled it.
 
+`read_symbol` and `referencing_symbols` return [compact JSON](docs/mcp.md#compact-symbol-results)
+by default. Clients that use the previous metadata and ranges can pass
+`"format": "full"` in either tool's arguments.
+
 To share unsaved changes, [connect the editor through LSP](docs/editors.md#share-a-language-server-across-editors)
 in the same worktree. The broker cannot join a server an editor already
 started directly.

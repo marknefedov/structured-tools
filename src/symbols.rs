@@ -1,6 +1,7 @@
 use crate::{Result, lsp::*, mux::Pool, tools::*};
 use serde_json::{Value as V, json};
 use std::collections::{HashMap, hash_map::Entry};
+use std::path::{Component, Path};
 fn flatten(list: &V, parent: &str, out: &mut Vec<V>) {
     for s in items(list).iter().filter(|s| s["name"].is_string()) {
         let name = s["name"].as_str().unwrap();
@@ -186,6 +187,30 @@ pub async fn search(p: &Pool, src: Option<Source>, server: Option<&str>, q: &str
     outcome.unwrap_or(Ok(()))?;
     Ok(V::Array(result))
 }
+pub fn compact_references(root: &Path, references: &V) -> Reply {
+    let rows = references.as_array().ok_or("invalid reference list")?;
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        let loc = &row["location"];
+        let uri = loc["uri"].as_str().ok_or("missing reference URI")?;
+        let path = file_path(uri)
+            .and_then(|p| {
+                let rel = simplified(&p).strip_prefix(simplified(root)).ok()?;
+                if rel.components().any(|c| c == Component::ParentDir) {
+                    return None;
+                }
+                crate::rel_str(rel).ok()
+            })
+            .unwrap_or_else(|| uri.to_owned());
+        let line = loc["range"]["start"]["line"]
+            .as_u64()
+            .and_then(|n| n.checked_add(1))
+            .ok_or("invalid reference line")?;
+        let symbol = row["symbol"]["name_path"].as_str().unwrap_or("-");
+        result.push(V::String(format!("{path}:{line} {symbol}")));
+    }
+    Ok(V::Array(result))
+}
 pub async fn enclosing(pool: &Pool, group: u64, locations: V) -> Reply {
     let (mut cache, mut result) = (HashMap::new(), vec![]);
     for loc in items(&locations) {
@@ -202,6 +227,29 @@ pub async fn enclosing(pool: &Pool, group: u64, locations: V) -> Reply {
         result.push(json!({"location":loc,"symbol":best}));
     }
     Ok(V::Array(result))
+}
+#[test]
+fn compact_reference_locations() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let uri = file_uri(&root.join("src").join("a b.rs")).unwrap();
+    let loc =
+        |uri: &str, line: u64| json!({"uri":uri,"range":{"start":{"line":line,"character":0}}});
+    let row = json!({"location":loc(&uri, 12),"symbol":{"name_path":"A/f"}});
+    let outside = file_uri(&root.with_file_name("other.rs")).unwrap();
+    let refs = json!([row, row, {"location":loc(&outside,0),"symbol":null},
+        {"location":loc("untitled:buffer",1),"symbol":null}]);
+    assert_eq!(
+        compact_references(root, &refs).unwrap(),
+        json!([
+            "src/a b.rs:13 A/f",
+            "src/a b.rs:13 A/f",
+            format!("{outside}:1 -"),
+            "untitled:buffer:2 -"
+        ])
+    );
+    assert_eq!(compact_references(root, &json!([])).unwrap(), json!([]));
+    let invalid = json!([{"location":loc(&uri, u64::MAX)}]);
+    assert!(compact_references(root, &invalid).is_err());
 }
 #[test]
 fn paths_kinds_and_ranges() {

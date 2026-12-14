@@ -290,7 +290,23 @@ fn tools(root: &Path) {
     write(root, "push", "");
     let mut m = Agent::new(root);
     let args = json!({"path":LIB,"name":"Outer/f"});
-    assert_eq!(m.read(LIB), BODY);
+    let full = json!({"path":LIB,"name":"Outer/f","format":"full"});
+    let read = m.tool("read_symbol", args.clone());
+    assert_eq!(read, json!({"source":BODY}));
+    let symbol = m.tool("read_symbol", full.clone());
+    assert_eq!(symbol["source"], read["source"]);
+    assert_eq!(symbol["name_path"], "Outer/f");
+    assert_eq!(symbol["kind"], 6);
+    assert_eq!(symbol["selectionRange"]["start"]["character"], 3);
+    for name in ["read_symbol", "referencing_symbols"] {
+        let mut explicit = args.clone();
+        explicit["format"] = json!("compact");
+        assert_eq!(m.tool(name, explicit.clone()), m.tool(name, args.clone()));
+        for bad in [json!("short"), json!(false), Value::Null] {
+            explicit["format"] = bad;
+            m.error(name, explicit.clone(), "expected format");
+        }
+    }
     let query = json!({"path":LIB,"scope":"file","query":"Outer","depth":1,"include_body":true,"kinds":["Class"]});
     let found = m.tool("find_symbol", query);
     assert_eq!(found[0]["children"][0]["name_path"], "Outer/f");
@@ -299,8 +315,13 @@ fn tools(root: &Path) {
     write(root, "pull", "");
     m.tool("restart_language_server", diag.clone());
     assert_eq!(m.tool("diagnostics", diag)[0]["message"], "test");
-    let refs = m.tool("referencing_symbols", args.clone());
+    let refs = m.tool("referencing_symbols", full);
     assert_eq!(refs[0]["symbol"]["name"], "f");
+    assert_eq!(refs[0]["location"]["uri"], uri(root));
+    assert_eq!(refs[0]["location"]["range"]["start"]["line"], 0);
+    let compact = json!(["lib.rs:1 Outer/f"]);
+    assert_eq!(m.tool("referencing_symbols", args.clone()), compact);
+    assert_eq!(m.tool("referencing_symbols", pos(LIB)), compact);
     let queries = "type_definition signature_help document_highlights code_actions";
     for name in queries.split_whitespace() {
         m.tool(name, args.clone());
@@ -327,6 +348,10 @@ fn tools(root: &Path) {
         write(root, LIB, BODY);
     }
     write(root, "used", "");
+    assert_eq!(
+        m.tool("referencing_symbols", args.clone()),
+        json!(["lib.rs:1 Outer/f", "lib.rs:1 -"])
+    );
     m.error("safe_delete_symbol", args.clone(), "still referenced");
     assert_eq!(body(), BODY);
     fs::remove_file(root.join("used")).unwrap();
