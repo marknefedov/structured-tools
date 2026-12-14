@@ -54,7 +54,7 @@ additional installed servers.
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `symbols` | `path` | File symbol hierarchy and ranges. |
-| `read_symbol` | `path`, `name` | Symbol metadata and exact source text. |
+| `read_symbol` | `path`, `name`, optional `format` | Exact source text, with optional symbol metadata. |
 | `find_symbol` | `query`, optional filters below | Matching symbols in a workspace or file. |
 
 `find_symbol` searches the workspace by default. Set `scope` to `"file"` and
@@ -67,6 +67,37 @@ This example finds `Group` and its immediate children in the current repository.
 
 ```json
 {"name": "find_symbol", "arguments": {"path": "src/mux/group.rs", "scope": "file", "query": "Group", "depth": 1}}
+```
+
+### Compact symbol results
+
+`read_symbol` and `referencing_symbols` default to `"format": "compact"`.
+Both still return JSON. To keep the response shape from v0.2.0, pass
+`"format": "full"` on each call that needs metadata.
+
+`read_symbol` returns just the `source` field, preserving the symbol's exact
+text. Full results also include its name, name path, kind and ranges.
+
+```json
+{"source":"fn total() -> u32 { 42 }"}
+```
+
+`referencing_symbols` returns one string per reference in server order.
+The line number is **one-based** for display. The final field is the
+innermost enclosing symbol's name path, or `-` when none is available.
+Files in the project use relative paths with forward slashes. Other
+locations keep their URI. Multiple occurrences on the same line can
+produce identical entries. No references gives an empty array.
+
+```json
+["src/cart.rs:18 Cart/checkout","src/main.rs:7 main"]
+```
+
+For machine-readable locations, zero-based ranges and the enclosing symbol
+object, request the full result. The following example uses a name target.
+
+```json
+{"name":"referencing_symbols","arguments":{"path":"src/lib.rs","name":"total","format":"full"}}
 ```
 
 ## Navigation and inspection
@@ -84,7 +115,7 @@ Where a tool requires a **Target**, choose one way to identify the symbol.
 | `type_definition` | `path`, Target | Go to type definition. |
 | `implementations` | `path`, Target | Find implementations. |
 | `references` | `path`, Target | Find all references, including the declaration. |
-| `referencing_symbols` | `path`, Target | Find references (excluding the declaration) along with each site's innermost enclosing symbol. |
+| `referencing_symbols` | `path`, Target, optional `format` | Find references (excluding the declaration) and their enclosing symbols. See [compact symbol results](#compact-symbol-results). |
 | `hover` | `path`, Target | Type signature and documentation at target. |
 | `signature_help` | `path`, Target | Parameter signatures at a call site. |
 | `document_highlights` | `path`, Target | File-local occurrences (read/write kinds when provided by the server). |

@@ -183,7 +183,9 @@ impl McpSession {
         let av = &params["arguments"];
         let ok = av.is_null() || av.is_object();
         ensure!(ok, "arguments must be an object");
+        let compact = tools::compact_output(name, av)?;
         let mut args = av.as_object().cloned().unwrap_or_default();
+        args.remove("format");
         fn nonempty<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
             v.as_str()
                 .filter(|s| !s.is_empty())
@@ -209,7 +211,18 @@ impl McpSession {
         } else if let Some(rel) = rewritten {
             args.insert("path".into(), json!(rel));
         }
-        self.call_broker(&target_root, &json!({"name": name, "arguments": args}))
+        // Keep the broker's reply stable for clients sharing a language server.
+        let (mut data, failed) =
+            self.call_broker(&target_root, &json!({"name": name, "arguments": args}))?;
+        if compact && !failed {
+            if name == "read_symbol" {
+                let symbol = data.as_object_mut().ok_or("invalid symbol reply")?;
+                symbol.retain(|key, _| key == "source");
+            } else {
+                data = symbols::compact_references(&target_root, &data)?;
+            }
+        }
+        Ok((data, failed))
     }
     fn resolve_existing(&self, p: &Path, exp: Option<PathBuf>) -> Target {
         let c = canon(p, "resolving")?;
