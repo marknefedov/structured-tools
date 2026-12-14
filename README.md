@@ -129,6 +129,45 @@ To share unsaved changes, [connect the editor through LSP](docs/editors.md#share
 in the same worktree. The broker cannot join a server an editor already
 started directly.
 
+## Benchmarks
+
+Compact JSON used **79.7% fewer tool-result tokens** than full JSON across
+24 symbols. For each symbol we compared `read_symbol` and `referencing_symbols`
+using rust-analyzer. All 24 source bodies matched the files on disk. All 382
+returned references kept their path, line and enclosing symbol.
+
+| Repository | Symbols | References | Full tokens | Compact tokens | Reduction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Bevy](https://github.com/bevyengine/bevy/blob/477989b499decacf02fc2ad42d44ac87582ff893/crates/bevy_app/src/app.rs) | 12 | 233 | 31,672 | 6,105 | 80.7% |
+| [rust-analyzer](https://github.com/rust-lang/rust-analyzer/blob/ff273878e4617eb21b16406673b1fa4faa5b6632/crates/syntax/src/algo.rs) | 12 | 149 | 18,990 | 4,163 | 78.1% |
+| **Total** | **24** | **382** | **50,662** | **10,268** | **79.7%** |
+
+Reference lists accounted for most of the savings. They shrank by 83.7%,
+while source reads shrank by 37.1%.
+
+### Astra 6.3 code navigation
+
+For eight symbols per repository, Astra counted distinct direct call-site
+lines and files. Each run saw one fixed batch of search results and could
+make no further searches. Both counts had to match the source to score.
+
+| Search results | Evidence tokens | Exact answers |
+| --- | ---: | ---: |
+| Whole-word ripgrep matches | 5,372 | 15/16 |
+| Full reference JSON | 15,278 | 15/16 |
+| Compact reference JSON | 2,587 | 15/16 |
+
+Compact results used **51.8% fewer evidence tokens** than ripgrep at the
+same score. Counts in both tables use `o200k_base` and exclude prompts,
+reasoning and generated answers. This test measures how much text the agent
+reads and how accurately it interprets that text.
+
+**Cargo features affect coverage.** Both JSON formats missed two calls to
+Bevy's `App::is_plugin_added` behind disabled features. Enabling
+`bevy_dev_tools/bevy_ci_testing` and `bevy_dev_tools/screenrecording` in
+rust-analyzer restored both calls. In a separate Bevy rerun, Astra scored
+8/8 with each JSON format.
+
 ## Documentation
 
 | Guide | What it covers |
