@@ -400,7 +400,13 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     let symbol = if a.get("name").is_some() {
         ensure!(!(coords || action && end), "use name or coordinates");
         let outline = src.outline(pool).await?;
-        Some(symbols::resolve(&outline, string(a, "name")?)?)
+        // Keep edits and previews on exact server names.
+        let allow_short = flags & MUT == 0 && name != "rename_preview";
+        Some(symbols::resolve_rows(
+            &symbols::rows(&outline),
+            string(a, "name")?,
+            allow_short,
+        )?)
     } else {
         None
     };

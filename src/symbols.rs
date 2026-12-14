@@ -30,12 +30,27 @@ fn matches(s: &V, q: &str) -> bool {
         None => path == q || path.ends_with(&format!("/{q}")),
     }
 }
-pub fn resolve(list: &V, target: &str) -> Reply {
-    resolve_rows(&rows(list), target)
+// Servers may put a qualifier in the symbol name itself, e.g. clangd's
+// "Foo::bar" or gopls's "(Foo).Bar", instead of returning nested symbols.
+pub(crate) fn leaf(name: &str) -> &str {
+    let last = name.rsplit('/').next().unwrap_or(name);
+    let last = last.rsplit("::").next().unwrap_or(last);
+    last.rsplit_once(").").map_or(last, |(_, method)| method)
 }
-pub(crate) fn resolve_rows(list: &[V], target: &str) -> Reply {
-    let matches = list.iter().filter(|s| matches(s, target)).take(10);
-    let hits: Vec<_> = matches.collect();
+
+pub(crate) fn resolve_rows(list: &[V], target: &str, allow_short: bool) -> Reply {
+    let mut hits: Vec<_> = list
+        .iter()
+        .filter(|s| matches(s, target))
+        .take(10)
+        .collect();
+    if hits.is_empty() && allow_short && !target.contains('/') {
+        hits.extend(
+            list.iter()
+                .filter(|s| s["name"].as_str().is_some_and(|name| leaf(name) == target))
+                .take(10),
+        );
+    }
     if hits.len() > 1 {
         let path = |s: &&V| format!("/{}", s["name_path"].as_str().unwrap());
         let names = hits.iter().map(path).collect::<Vec<_>>().join(", ");
@@ -356,10 +371,35 @@ fn compact_reference_locations() {
 #[test]
 fn paths_kinds_and_ranges() {
     let list = json!([{"name":"A","children":[{"name":"f"}]},{"name":"f"}]);
-    assert!(resolve(&list, "f").is_err() && resolve(&list, "/A/f").is_ok());
+    let list = rows(&list);
+    assert!(resolve_rows(&list, "f", true).is_err() && resolve_rows(&list, "/A/f", true).is_ok());
     assert_eq!(kind(&json!("Enum_Member")).unwrap(), 22);
     let r = |a, b| json!({"start":{"line":0,"character":a},"end":{"line":0,"character":b}});
     assert!(intersects(&r(0, 5), &r(5, 5)) && !intersects(&r(0, 5), &r(5, 10)));
     assert!(!intersects(&r(5, 2), &r(3, 4)));
     assert!(with_source("abc", PositionEncoding::Utf16, json!({"range":r(10,5)})).is_err());
+}
+
+#[test]
+fn short_reads_preserve_exact_and_ambiguous_names() {
+    let list = rows(
+        &json!([{"name":"N::Box::axis"},{"name":"Rect::axis"},{"name":"(T).Get"},{"name":"Get"}]),
+    );
+    assert_eq!(
+        resolve_rows(&list[..1], "axis", true).unwrap()["name"],
+        "N::Box::axis"
+    );
+    assert!(resolve_rows(&list[..1], "/axis", true).is_err());
+    assert!(resolve_rows(&list[..1], "axis", false).is_err());
+    assert!(
+        resolve_rows(&list, "axis", true)
+            .unwrap_err()
+            .to_string()
+            .contains("Rect::axis")
+    );
+    assert_eq!(resolve_rows(&list, "Get", true).unwrap()["name"], "Get");
+    assert_eq!(
+        resolve_rows(&list[..3], "Get", true).unwrap()["name"],
+        "(T).Get"
+    );
 }

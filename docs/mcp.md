@@ -96,6 +96,12 @@ This example finds `Group` and its immediate children in the current repository.
 {"name": "find_symbol", "arguments": {"path": "src/mux/group.rs", "scope": "file", "query": "Group", "depth": 1}}
 ```
 
+Read-only name lookups can match `axis` when clangd reports `Box::axis`,
+or `Get` when gopls reports `(Box).Get`. The fallback runs only if the
+normal lookup found nothing and the short name is unique. Use a leading
+slash for an exact name path. Edits and rename previews still require the
+server's spelling.
+
 ### Compact symbol results
 
 `read_symbol` and `referencing_symbols` default to `"format": "compact"`.
@@ -226,14 +232,16 @@ batch shares one outline, one deadline and one optional disk scan. Up to
 two hierarchy lookups run concurrently.
 
 ```json
-{"name":"incoming_calls","arguments":{"path":"src/symbols.rs","names":["resolve","selection"],"within":"src","summary":true}}
+{"name":"incoming_calls","arguments":{"path":"src/symbols.rs","names":["resolve_rows","selection"],"within":"src","summary":true}}
 ```
 
 For compact single or batch queries, `within` restricts **callers** to a
 recursive project-relative directory without parent components or symlinks.
 `exclude_tests` skips directories named `test`, `tests`, `__tests__` or
 `testdata` and conventional file names such as `test_*.py`, `*_test.go`,
-`tests.rs`, `*.test.ts` and `*.spec.ts`. Inline test modules can remain.
+`tests.rs`, `*.test.ts` and `*.spec.ts`. Go files use only the `_test.go`
+suffix and `testdata` directory rules, so `test_service.go` remains in scope.
+Inline test modules can remain.
 The filters apply to the returned locations and disk check. The language
 server may still index the entire workspace.
 
@@ -246,6 +254,13 @@ alias can produce this result.
 {"review":{"files_scanned":909,"possible":{"json_script":["django/template/defaultfilters.py:91 return _json_script(value, element_id)"]}}}
 ```
 
+If the scan runs out of budget, `review.search_within` can narrow the
+follow-up search. A batch that finishes scanning first-party files before
+hitting a limit in `thirdparty` may report `"partial":true` with
+`"search_within":["thirdparty"]`. Search those directories for gaps.
+Without that field, check the entire requested scope. The usual excluded
+paths and limits still apply.
+
 The check recognizes common call syntax and some single-line `as` imports.
 It can miss dynamic calls, multiline aliases or unsaved text, and can flag
 examples in strings. Inspect the flagged lines and search any gaps. Use
@@ -254,7 +269,7 @@ examples in strings. Inspect the flagged lines and search any gaps. Use
 Shell clients can use the same read-only query without an MCP integration.
 
 ```sh
-structured-tools calls src/symbols.rs resolve selection --within src --summary
+structured-tools calls src/symbols.rs resolve_rows selection --within src --summary
 ```
 
 It prints a JSON object with `results` and optional `review`. Individual
@@ -358,8 +373,12 @@ This is independent of `verify`, which controls a text search for omissions.
 
 - `checked` counts files for which the server returned both reports.
   `new` lists errors, warnings and unclassified diagnostics added in those
-  files. Locations use one-based lines. A clean comparison returns only
-  `checked` inside `feedback`.
+  files. Locations use one-based lines.
+- `check_callers:true` advises a build and caller review when
+  `replace_symbol_body` appears to change a signature. The comparison
+  covers only edited files. This hint compares text before the first
+  opening brace in C, C++, Go, Rust, JavaScript and TypeScript, or the
+  first line in Python. Complex signatures and decorators can fool it.
 - `unchecked` counts changed files without a comparison, including timeouts,
   outdated editor text and files over budget. If only the second report
   arrived, `current` lists findings that might predate the edit.
@@ -431,6 +450,9 @@ must match the original whole identifier and the exact requested new name.
   conservative check can block deletion because of unrelated names or
   comments. The [scan limits](#reviewing-possible-omissions) apply. Dynamic
   uses, excluded paths and other files' unsaved buffers can escape detection.
+  In Go, the guard rejects package initializers and executable entry points.
+  Before removing a method it also queries implementations, vetoing possible
+  interface uses. This can block a method that satisfies an unused interface.
 
 ## Indexing and concurrency
 

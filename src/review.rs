@@ -1,5 +1,5 @@
 //! Bounded text checks. Matches can flag omissions or veto deletion, never add edits.
-use crate::{calls::Options, edits::Plan, lsp::*, tools::Source};
+use crate::{calls::Options, edits::Plan, lsp::*, symbols, tools::Source};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -146,6 +146,10 @@ fn near_cfg(before: &str) -> bool {
     false
 }
 
+const CPP: &[&str] = &[
+    "c", "h", "hpp", "hh", "hxx", "cc", "cpp", "cxx", "ipp", "inl",
+];
+
 fn related(ext: &str, path: &Path) -> bool {
     let Some(other) = path.extension().and_then(|e| e.to_str()) else {
         return false;
@@ -154,9 +158,7 @@ fn related(ext: &str, path: &Path) -> bool {
         return true;
     }
     let family: &[&str] = match ext {
-        "c" | "h" | "hpp" | "hh" | "hxx" | "cc" | "cpp" | "cxx" | "ipp" | "inl" => &[
-            "c", "h", "hpp", "hh", "hxx", "cc", "cpp", "cxx", "ipp", "inl",
-        ],
+        ext if CPP.contains(&ext) => CPP,
         "js" | "jsx" | "ts" | "tsx" | "mts" | "cts" | "mjs" | "cjs" => {
             &["js", "jsx", "ts", "tsx", "mts", "cts", "mjs", "cjs"]
         }
@@ -200,7 +202,7 @@ fn scan(
     let rust = ext == "rs";
     let mut report = Report::default();
     let mut count = 0;
-    (report.partial, report.truncated) = walk(
+    (report.partial, report.truncated, _) = walk(
         root,
         path,
         ext,
@@ -259,7 +261,7 @@ fn walk(
     overlay: HashMap<&Path, &str>,
     options: Option<&Options>,
     mut visit: impl FnMut(&Path, &str, &str, &mut u64) -> bool,
-) -> (bool, bool) {
+) -> (bool, bool, Vec<String>) {
     let mut dirs = vec![
         options
             .and_then(|o| o.within.as_ref())
@@ -267,10 +269,27 @@ fn walk(
     ];
     let mut partial = false;
     let source = root.join(path);
+    // Keep dependency trees in scope but visit them last. Only narrow the
+    // suggested follow-up search if all earlier reads succeeded.
+    let mut deferred = vec![];
+    let mut gaps = vec![];
     let (mut entries, mut budget) = (0, MAX_BYTES);
     let deadline = Instant::now() + Duration::from_secs(3);
-    while let Some(dir) = dirs.pop() {
-        let Ok(list) = fs::read_dir(dir) else {
+    loop {
+        if dirs.is_empty() {
+            if deferred.is_empty() {
+                break;
+            }
+            if !partial {
+                gaps = deferred
+                    .iter()
+                    .filter_map(|p: &std::path::PathBuf| p.file_name()?.to_str().map(str::to_owned))
+                    .collect();
+            }
+            dirs.append(&mut deferred);
+        }
+        let dir = dirs.pop().unwrap();
+        let Ok(list) = fs::read_dir(&dir) else {
             partial = true;
             continue;
         };
@@ -278,7 +297,7 @@ fn walk(
         for entry in list {
             entries += 1;
             if entries > MAX_ENTRIES || budget == 0 || Instant::now() >= deadline {
-                return (true, false);
+                return (true, false, gaps);
             }
             let Ok(entry) = entry else {
                 partial = true;
@@ -298,7 +317,14 @@ fn walk(
                         "target" | "node_modules" | "vendor" | "build" | "dist"
                     )
                 {
-                    dirs.push(p);
+                    if dir == root
+                        && !source.starts_with(&p)
+                        && matches!(&*name, "thirdparty" | "third_party" | "external" | "deps")
+                    {
+                        deferred.push(p);
+                    } else {
+                        dirs.push(p);
+                    }
                 }
                 continue;
             }
@@ -328,7 +354,7 @@ fn walk(
                 &disk
             };
             if !visit(&p, &rel, text, &mut budget) {
-                return (partial, true);
+                return (partial, true, gaps);
             }
         }
         // Visit the source subtree before large sibling trees such as
@@ -338,12 +364,50 @@ fn walk(
             dirs.swap(first + i, last);
         }
     }
-    (partial, false)
+    (partial, false, gaps)
 }
 
 // Text is only a cross-check. It cannot resolve overloads, imports or build
 // configurations. Keep it separate from the language server's counts.
-fn looks_like_call(line: &str, name: &str) -> bool {
+// Do not spend the limited review sample on C++ test messages, trailing
+// comments or ordinary method declarations. This only filters suggestions.
+fn cpp_non_call(left: &str, rest: &str) -> bool {
+    let mut quote = None;
+    let mut chars = left.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' {
+                chars.next();
+            } else if c == q {
+                quote = None;
+            }
+        } else if c == '"' || c == '\'' && !chars.peek().is_some_and(char::is_ascii_digit) {
+            quote = Some(c);
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            return true;
+        }
+    }
+    if quote.is_some() {
+        return true;
+    }
+    // e.g. "Vector3 AABB::axis() const {" or "int axis() const;".
+    // Preserve calls like "return Box::axis()" and "x = box.axis()".
+    let prefix = left.trim_end_matches(|c| word(c) || c == ':');
+    let Some(ty) = prefix.split_whitespace().next_back() else {
+        return false;
+    };
+    let Some((_, suffix)) = rest.split_once(')') else {
+        return false;
+    };
+    ty.chars().all(|c| word(c) || c == ':')
+        && !matches!(
+            ty,
+            "return" | "co_return" | "throw" | "else" | "new" | "co_await"
+        )
+        && (suffix.trim_start().starts_with("const") || suffix.trim_start().starts_with('{'))
+}
+
+fn looks_like_call(line: &str, name: &str, cpp: bool) -> bool {
     if ["#", "//", "*"]
         .iter()
         .any(|prefix| line.starts_with(prefix))
@@ -360,9 +424,10 @@ fn looks_like_call(line: &str, name: &str) -> bool {
             return false;
         }
         let rest = right.trim_start();
-        rest.starts_with('(')
+        let call = rest.starts_with('(')
             || rest.starts_with("::<")
-            || rest.starts_with('<') && rest.contains(">(")
+            || rest.starts_with('<') && rest.contains(">(");
+        call && !(cpp && cpp_non_call(left, rest))
     })
 }
 
@@ -405,11 +470,12 @@ pub fn batch(
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
+    let cpp = CPP.contains(&ext);
     let mut targets = vec![];
     let mut info = json!({});
     for (key, row) in rows {
         if let Some(calls) = row.get("calls") {
-            let name = key.rsplit('/').next().unwrap_or_default();
+            let name = symbols::leaf(key);
             let name = name.strip_prefix("r#").unwrap_or(name);
             if ext.is_empty() || name.is_empty() || !name.chars().all(word) {
                 info["partial"] = json!(true);
@@ -421,7 +487,7 @@ pub fn batch(
     let mut count = 0;
     if !targets.is_empty() {
         let mut scanned = 0;
-        let (partial, truncated) = walk(
+        let (partial, truncated, gaps) = walk(
             root,
             path,
             ext,
@@ -441,8 +507,8 @@ pub fn batch(
                             .binary_search_by_key(&n, |v| v.as_u64().unwrap_or_default())
                             .is_ok();
                         let line = line.trim();
-                        let found = looks_like_call(line, name)
-                            || aliases.iter().any(|a| looks_like_call(line, a));
+                        let found = looks_like_call(line, name, cpp)
+                            || aliases.iter().any(|a| looks_like_call(line, a, false));
                         if found == reported {
                             continue;
                         }
@@ -472,6 +538,9 @@ pub fn batch(
         if truncated {
             info["truncated"] = json!(true);
         }
+        if (partial || truncated) && !gaps.is_empty() {
+            info["search_within"] = json!(gaps);
+        }
     }
     (!info.as_object()?.is_empty()).then_some(info)
 }
@@ -483,8 +552,8 @@ mod tests {
     fn check_calls_and_aliases() {
         let source = "from a import escape as quote\nuse a::escape as encode;\n";
         assert_eq!(aliases(source, "escape"), vec!["quote", "encode"]);
-        assert!(looks_like_call("return foo::<u8>();", "foo"));
-        assert!(looks_like_call("foo<T>(arg)", "foo"));
+        assert!(looks_like_call("return foo::<u8>();", "foo", false));
+        assert!(looks_like_call("foo<T>(arg)", "foo", false));
         for line in [
             "// foo()",
             "func foo()",
@@ -493,7 +562,29 @@ mod tests {
             "notfoo()",
             "foo_bar()",
         ] {
-            assert!(!looks_like_call(line, "foo"), "{line}");
+            assert!(!looks_like_call(line, "foo", false), "{line}");
+        }
+    }
+
+    #[test]
+    fn cpp_call_candidates() {
+        for line in [
+            "int Shape::axis() const {",
+            "int axis() const;",
+            "trace(\"axis()\");",
+            "x(); // box.axis()",
+            "Vector3 Box::axis(int dir) {",
+        ] {
+            assert!(!looks_like_call(line, "axis", true), "{line}");
+        }
+        for line in [
+            "return Shape::axis();",
+            "use(\"name\", box.axis());",
+            "if (axis()) {",
+            "auto z = box.axis();",
+            "CHECK(box.axis() == 1, \"axis()\");",
+        ] {
+            assert!(looks_like_call(line, "axis", true), "{line}");
         }
     }
 

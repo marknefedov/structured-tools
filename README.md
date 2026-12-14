@@ -153,14 +153,15 @@ started directly.
 Applied edits include [automatic feedback](docs/mcp.md#automatic-edit-feedback)
 from the editing language server. A new error can appear in the same response
 as the edit, for example `app.go:3 error undefined: broken`. Look for
-`unchecked` when coverage is incomplete. Keep running tests even when no
-new error appears. For rapid intermediate edits, `"feedback":false` skips
-the check. See [measurements by language](docs/benchmarks.md#automatic-edit-feedback).
+`unchecked` when coverage is incomplete and `check_callers` when a signature
+may have changed. Keep running tests even when no new error appears.
+For rapid intermediate edits, `"feedback":false` skips the check.
+See [measurements by language](docs/benchmarks.md#automatic-edit-feedback).
 
 The batch caller query also works directly in a shell.
 
 ```sh
-structured-tools calls src/symbols.rs resolve selection --within src --summary
+structured-tools calls src/symbols.rs resolve_rows selection --within src --summary
 ```
 
 For short-lived sessions on a memory budget, set
@@ -198,6 +199,15 @@ used **24–63% more**. All three Gin patches passed the same regression and
 generated tests. The optional caller trials also cost more than the earlier
 shell run. We found no reliable repository-size threshold or overall
 accuracy improvement. Choose based on how much code the agent must inspect.
+
+In a [Godot C++ audit](docs/benchmarks.md#godot-c-engine-audit) on a
+4.59-million-line checkout including dependencies, an early clangd query
+found 3 of 24 direct calls. A warm index found all 24 plus four binding
+registrations. The source check flagged all four. Astra answered both
+review tasks correctly with either workflow. In the final pair, optional
+tools used **7.7% less** command and result text on the five-method review
+and **47.5% more** on the shared-name review. Each comparison is one run
+per workflow.
 
 [Context and resource checks](docs/benchmarks.md#context-and-resource-checks)
 found the same 32 of 35 known callers in seven repositories with a

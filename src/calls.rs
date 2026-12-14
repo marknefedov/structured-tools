@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-pub const GUIDE: &str = "Paths absolute or relative to project root. Results use one-based lines. Use shell for simple local work. For behavior use read_symbol(context=true). For batch callers inspect review.possible omissions and review.check suspect hits. Search gaps in partial scans. After edits inspect feedback, check diffs and run tests.";
+pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Search distinctive names once. Use read_symbol(context=true) for behavior. For ambiguous callers use incoming_calls with names. Inspect review.possible omissions, review.check suspect hits and scan gaps (search_within if present). Avoid duplicate searches. After edits inspect feedback, check diffs and run tests.";
 
 pub struct Options {
     pub batch: bool,
@@ -115,6 +115,9 @@ impl Options {
 fn test_path(path: &str) -> bool {
     let mut parts = path.rsplit('/');
     let file = parts.next().unwrap_or_default();
+    if file.ends_with(".go") {
+        return file.ends_with("_test.go") || parts.any(|dir| dir == "testdata");
+    }
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
     parts.any(|dir| matches!(dir, "test" | "tests" | "__tests__" | "testdata"))
         || file.starts_with("test_")
@@ -177,7 +180,7 @@ pub async fn batch(pool: &Pool, source: &Source, a: &Value) -> Reply {
 }
 
 async fn lookup(pool: &Pool, src: &Source, outline: &[Value], name: &str) -> Reply {
-    let symbol = symbols::resolve_rows(outline, name)?;
+    let symbol = symbols::resolve_rows(outline, name, true)?;
     if let Some(uri) = symbol["uri"].as_str() {
         ensure!(uri_key(uri) == src.uri, "symbol belongs to another file");
     }
@@ -403,6 +406,8 @@ fn test_file_conventions() {
     }
     for name in [
         "testimony.go",
+        "test_service.go",
+        "tests/handler.go",
         "latest/src/lib.rs",
         "src/contest.py",
         "pkg/tests_impl.rs",

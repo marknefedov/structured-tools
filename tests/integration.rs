@@ -775,6 +775,20 @@ fn batches(root: &Path) {
             .count(),
         1
     );
+    fs::create_dir(root.join("thirdparty")).unwrap();
+    write(root, "thirdparty/broken.rs", [0xff]);
+    let query = json!({"name":"incoming_calls","arguments":{"path":LIB,"names":["f"]}});
+    let review = |m: &mut Agent| {
+        let reply = m.request("tools/call", query.clone());
+        let block = reply["content"][1]["text"].as_str().unwrap();
+        serde_json::from_str::<Value>(block).unwrap()["review"].clone()
+    };
+    let partial = review(&mut m);
+    assert_eq!(partial["partial"], true);
+    assert_eq!(partial["search_within"], json!(["thirdparty"]));
+    assert!(partial["possible"]["f"].is_array());
+    write(root, "src/broken.rs", [0xff]);
+    assert!(review(&mut m).get("search_within").is_none());
     let q = json!({"path":LIB,"names":["Outer/f"],"verify":false});
     let rows = m.tool("incoming_calls", q.clone());
     assert_eq!(rows["Outer/f"]["calls"], json!({"lib.rs":[1]}));
@@ -863,7 +877,7 @@ fn feedback(root: &Path) {
     write(root, "observe", "");
     let mut m = Agent::new(root);
     let name = "replace_symbol_body";
-    let args = json!({"path":LIB,"name":"f","content":"fn bad() {}"});
+    let args = json!({"path":LIB,"name":"f","content":"fn f() { bad() }"});
     let mut preview = args.clone();
     preview["dry_run"] = json!(true);
     let result = m.tool(name, preview);
@@ -884,7 +898,13 @@ fn feedback(root: &Path) {
     );
     assert_eq!(
         fs::read_to_string(root.join("observe")).unwrap(),
-        "\"fn f() {}\"\n\"fn bad() {}\"\n"
+        "\"fn f() {}\"\n\"fn f() { bad() }\"\n"
+    );
+    write(root, LIB, BODY);
+    let edit = json!({"path":LIB,"name":"f","content":"fn f(x: i32) {}"});
+    assert_eq!(
+        m.tool(name, edit)["feedback"],
+        json!({"checked":1,"check_callers":true})
     );
     write(root, LIB, BODY);
     write(root, "baseline-error", "");
@@ -899,7 +919,10 @@ fn feedback(root: &Path) {
     let result = m.tool(name, args);
     assert_eq!(result["applied"], true);
     assert_eq!(result["feedback"], json!({"checked":0,"unchecked":1}));
-    assert_eq!(fs::read_to_string(root.join(LIB)).unwrap(), "fn bad() {}");
+    assert_eq!(
+        fs::read_to_string(root.join(LIB)).unwrap(),
+        "fn f() { bad() }"
+    );
 }
 
 fn feedback_push(root: &Path) {

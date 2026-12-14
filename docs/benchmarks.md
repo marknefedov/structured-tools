@@ -180,6 +180,151 @@ line and checked exact equality against compact output. All nine concrete
 list. This measures serialization of one target. Absolute URI lengths affect
 the full counts. The language server still performs the same query.
 
+## Godot C++ engine audit
+
+We tested [Godot at 1c0ed85](https://github.com/godotengine/godot/tree/1c0ed854a9a9ecf52891d1bba3b2f1eea2eea886)
+on Linux with clangd 22.1.1. The checkout had about 4.59 million lines in
+C/C++ source and header files including dependencies, 1.67 million outside
+`thirdparty`, and 3,126 compilation commands. We built selected translation
+units. This was a Godot test. Unreal Engine source was unavailable.
+
+### What the agents did
+
+Fresh Astra 6.3 agents used the [same limits and tokenizer](#how-the-agents-were-tested)
+as the earlier trials. Both workflows got **all the requested locations,
+classifications and behavior answers right**. The optional agents all used
+structured-tools. The run with final instructions used less text on the
+first task and more on the second. Across this pair, command and result tokens
+increased from 7,114 to 8,682 (+22.0%).
+
+| Assignment | Shell | Optional tools, first instructions | Revised instructions | Final instructions |
+| --- | ---: | ---: | ---: | ---: |
+| Five AABB methods, bindings and tie breaking | 3,279 | 5,193 | 3,354 | 3,025 (−7.7%) |
+| Three names shared by several types and plane tangency | 3,835 | 4,721 | 4,553 | 5,657 (+47.5%) |
+
+The final five-method run searched once and read four methods. The second
+agent requested a caller batch, searched all three names and then ran a
+script to check receiver types. Total time in commands rose from 1.36 to
+9.48 seconds and from 3.15 to 7.96 seconds, respectively. Times include
+wrapper commands on a shared host and exclude agent thinking and server
+startup.
+
+Each cell is one run. Counts include commands and output emitted by the
+wrapper, including retries. Slow commands could finish after the client
+returned a session ID. The revised and final runs allowed a 30-second
+client wait. Those prompts discouraged duplicate searches. With the
+revised prompt one agent retried after passing `verify` to `read_symbol`,
+which does not accept it. The final instructions retain the advice on
+duplicate searches and omit that flag. These runs cannot isolate the effect
+of wording. They exclude model reasoning, prompts, tool definitions and
+final answers.
+
+- **Five methods.** Count distinct direct call lines and files per method
+  in tracked `.cpp` and `.h` files including tests. Locate Variant bindings
+  separately. `get_longest_axis_index` has 13 lines in 11 files.
+  `get_shortest_axis_index`, `get_longest_axis` and `get_shortest_axis`
+  each have one. `find_intersects_ray` has eight in three files. The four
+  axis methods have registrations at `core/variant/variant_call.cpp` lines
+  2536–2537 and 2539–2540. Line 2544 binds a ray wrapper. Equal positive
+  dimensions select X. Inclusive comparisons select Z.
+- **Shared names.** Count production calls on concrete AABB receivers.
+  `intersects_segment` has four, `intersects_plane` and `get_volume` one
+  each. List `core/math/bvh_abb.h:205` separately because the template
+  parameter defaults to AABB. For the unit cube touching a plane through
+  the origin, +X returns true and −X false. Replacing `> 0` with `>= 0`
+  reverses both results.
+
+For the first assignment, an earlier optional run during indexing with
+[2fa56af](https://github.com/marknefedov/structured-tools/commit/2fa56afe13adaf71dc83e93e95a7b5af4b846937)
+used 3,800 tokens. A short-name lookup failed. With background indexing
+disabled, forcing the initial batch cost 3,317 on that build, 3,861 with
+short-name support and 5,231 with the scan-gap hint. All recovered using
+shell search. The 5,193 and 5,231 runs repeated a batch. The second
+assignment used a warm index. These are exploratory runs on two tasks
+with easily searchable names. There is no demonstrated agent accuracy
+gain or general repository-size threshold here.
+
+### What clangd found
+
+The [Godot probe](../benchmarks/godot.py) grades the complete sets of
+method, path and line triples and checks rename spans and replacement
+text including duplicates. Hints receive separate scores. The earlier
+[nine checks](#language-server-checks) are useful smoke tests. In a
+synthetic negative control all nine passed despite a missing caller, an
+extra caller and incorrect rename columns. The [new grader tests](../benchmarks/test_godot.py)
+require those errors to fail.
+
+During a fresh background index, successive queries on the earlier build
+found **3, 18, 22 and 24** of the 24 direct calls. The last two also
+returned four macro registrations. The rename preview grew from 10/16 to
+14/16 to 16/16. A single empty result early in startup hid 13 callers of
+`get_longest_axis_index`. Repeating a query cannot certify completeness.
+
+| Probe | Background disabled, first pass | Warm disk index | What the revised source check flagged |
+| --- | --- | --- | --- |
+| Five qualified names in `aabb.cpp` | 1/24 | 24/24 plus 4 | All 23 cold omissions and all 4 warm registrations |
+| Same five short names | 1/24 | 24/24 plus 4 | Same coverage. Previously all five lookups failed |
+| Same five via `aabb.h` | 2/24 | 24/24 plus 4 | All 22 cold omissions, previously 13 plus 11 unrelated hints |
+| `intersects_segment` in `modules/godot_physics_3d` | 0/2 | 2/2 | Cold suggestions include both calls plus a Plane and a Face3 call |
+| Rename `get_longest_axis_index` | 2/16 | 16/16 | All 14 cold omissions plus a diagnostic string |
+| Three shared names, excluding tests | 1/6 | 6/6 plus 3 | Two warm registrations flagged. The template call still needs review |
+
+A registration counts for this native rename and is excluded from direct
+calls. The first qualified response grew from 351 to 3,060 bytes with
+the 23 candidate lines. The bounded scan covered 7,209 files in that run
+and reported `search_within` for `thirdparty`. On the shared names it
+also suggested 20 other lines with a warm index. Check receiver types
+before acting on suggestions. `verify:false` on `incoming_calls` can
+avoid duplicate work if you already have an independent source check.
+
+### Repeating the engine checks
+
+Use a disposable, trusted checkout with the Linux editor build dependencies,
+SCons, clangd, Python 3.10+ and a release build of structured-tools on `PATH`.
+Run the following from the structured-tools repository.
+
+```sh
+git clone https://github.com/godotengine/godot.git /tmp/godot-probe
+(
+  cd /tmp/godot-probe || exit 1
+  git checkout --detach 1c0ed854a9a9ecf52891d1bba3b2f1eea2eea886
+  scons platform=linuxbsd target=editor tests=yes compiledb=yes compiledb_gen_only=yes
+  scons platform=linuxbsd target=editor tests=yes core/object/gdvirtual.gen.h \
+    modules/modules_enabled.gen.h core/extension/ext_wrappers.gen.h \
+    core/extension/gdextension_interface.gen.h core/version_generated.gen.h \
+    core/disabled_classes.gen.h core/license.gen.h core/authors.gen.h \
+    core/donors.gen.h tests/force_link.gen.h
+)
+python3 -m unittest discover -s benchmarks
+python3 benchmarks/godot.py /tmp/godot-probe --no-background --passes 2
+python3 benchmarks/godot.py /tmp/godot-probe --warmup 1200
+python3 benchmarks/godot.py /tmp/godot-probe --warmup 25 --passes 2
+```
+
+The probe prints JSON lines. `--no-background` deliberately limits the
+index. The other commands start clangd with four workers and allow time
+to populate and reload its cache. A fixed delay cannot guarantee readiness.
+The measured warm run reused disk shards after about 20 minutes of indexing.
+Build flags, generated headers and machine load affect the results.
+
+### Compiler and behavior checks
+
+In a disposable copy we added a required integer to the declaration at
+`core/math/aabb.h:97`. Feedback reported one checked file with no new
+errors. GCC 14.2 rejected two previously passing translation units,
+`core/math/quick_hull.cpp` and `tests/core/math/test_aabb.cpp`, using
+`-fsyntax-only` with their compilation database flags. Explicit diagnostics
+on the dependent source also caught the failure. The revised tool returned
+`check_callers:true` on the header edit. It advises a build and does
+not run one.
+
+We also linked `aabb.cpp` to small C++ programs using
+`-ffunction-sections -fdata-sections -Wl,--gc-sections`. Changing both
+strict comparisons in `get_longest_axis_index` made the equal-size case
+return 2 instead of 0. Changing the plane comparison reversed both tangent
+cases. Both variants compiled. The first edit reported `unchecked:1`.
+We restored the original sources. No full engine build or test suite ran.
+
 ## Context and resource checks
 
 For each of the five symbols per [pinned project](#language-server-checks),
@@ -258,9 +403,13 @@ reconstructed the applied result from the preview, checked for new
 diagnostics in the response and passed five pricing cases before and after
 extraction. The Go probe also introduced an invalid
 string return, observed the type error in context and verified it cleared
-after repair. A separate TypeScript probe returned a command-only action,
-which the tool refused. This sample establishes support for these specific
-selections. More complex control flow can yield different actions.
+after repair. The Go probe checks deletion guards for `init` and an
+implicitly invoked `String` method, permits an
+unused method preview and checks that changing a signature prompts caller
+review. It verifies the resulting failure in the test file using `go test`
+and then restores the signature. A separate TypeScript probe returned a
+command-only action, which the tool refused. This sample establishes
+support for these specific selections. More complex control flow can yield different actions.
 
 ### Automatic edit feedback
 
@@ -286,6 +435,13 @@ whitespace changes and 20 repairs reported no new findings. These repeat
 one example per language. Push diagnostics can take hundreds of milliseconds
 to arrive. Use `"feedback":false` for intermediate writes when latency matters.
 
+Later repeats on a shared host exposed incomplete checks. On a
+whitespace-only change, Pyright returned the current type error without
+a baseline. In a separate run rust-analyzer returned `unchecked:1`
+on the first seeded error. Both failed the probe's requirement for a
+complete comparison. An `unchecked` response still requires validation
+even if `new` is absent.
+
 In a separate check, we edited one function per disposable checkout at
 the [revisions below](#language-server-checks). We omitted the TypeScript
 test tree and disabled rust-analyzer's check on save. Each edit reported the
@@ -309,6 +465,14 @@ with feedback off and 21 with `"feedback":{"checked":1}` in compact JSON
 (`o200k_base`). These are response sizes. The checks measure detection
 and latency without an agent and cannot establish net LLM token savings
 or a change in task success.
+
+A separate Go probe moved `undefined: absent` from one function to
+another in the same file. The before and after reports had the same
+message and count, so feedback showed no new error. Ignoring line shifts
+avoids repeating unchanged warnings but can hide a replacement error.
+Go interface dispatch and callbacks can also have no references by name.
+The deletion guards cover the examples above. Reflection, indirect
+calls and unindexed implementations remain risks.
 
 ## Language server checks
 
@@ -477,8 +641,8 @@ respectively. First queries with existing build artifacts took 40.63 and
 
 With contextual reads, batch queries, extraction and shorter field descriptions,
 the 25-tool catalog including edit feedback takes 4,456 tokens. The initial
-agent catalog takes 1,342 (11.8% below v0.3.0). The new initialization instructions add 61
-tokens in static mode or 68 in agent mode, measured separately.
+agent catalog takes 1,342 (11.8% below v0.3.0). The new initialization instructions add 69
+tokens in static mode or 76 in agent mode, measured separately.
 
 We also tested a small project per language with two calling files, an
 unrelated symbol of the same name and a string containing the name. After
