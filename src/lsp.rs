@@ -217,9 +217,9 @@ pub fn file_path(uri: &str) -> Option<PathBuf> {
         }
     }
     #[cfg(unix)]
-    Some(PathBuf::from(std::os::unix::ffi::OsStringExt::from_vec(
-        out,
-    )))
+    Some(PathBuf::from(
+        <OsString as std::os::unix::ffi::OsStringExt>::from_vec(out),
+    ))
 }
 pub fn uri_key(uri: &str) -> String {
     let c = file_path(uri).and_then(|p| p.canonicalize().ok());
