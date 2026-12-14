@@ -4,6 +4,7 @@ use crate::lsp::{self, MAX_FRAME_BYTES, simplified};
 use crate::registry::{self, Registry};
 use crate::{Result, broker, error};
 pub use agent::Pool;
+pub(crate) use group::request_limit;
 use group::{Group, Peer, Revisions};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;

@@ -95,6 +95,155 @@ files, including one string that should stay unchanged. It reported a
 partial scan on this checkout of over 74,000 tracked files. Review matches
 are candidates for inspection. They never add edits.
 
+## Optional tool trials
+
+We gave fresh Astra 6.3 agents the same shell and round limits as above.
+The optional arm described the available commands, included a usage example
+and let the agent choose its approach. It used a shell wrapper over live
+MCP. This tests voluntary selection after discovery. A client that hides
+tool descriptions may behave differently. All counts below cover commands
+and visible results once, using `o200k_base`.
+
+| Assignment | Shell only | First prototype | Revised build |
+| --- | ---: | ---: | ---: |
+| TypeScript casing review | 4,096 | 2,837 (−30.7%) | 3,395 (−17.1%) |
+| Gin bug fix, helper extraction and regression test | 2,490 | 4,059 (+63.0%) | 3,098 (+24.4%) |
+
+Each cell is one independent run. Both optional agents on each task used
+`read_symbol` with context. The first Gin agent also used `extract_function`.
+The second edited manually after the contextual read. Agents repeated
+some searches and read overlapping code. The comparison cannot isolate
+the effect of any single tool or establish lower billed usage.
+
+- **Review.** In the pinned TypeScript checkout, assess replacing
+  `getNormalizedAbsolutePathWithoutRoot` with `getNormalizedAbsolutePath`.
+  All three agents identified `findSourceFileWorker`, its cache, inclusion
+  and option checks, the redirected declaration path fallback, and the
+  false positive for drive-letter case. For `C:/lib/x/../y.ts` and
+  `c:/lib/y.ts`, both rootless strings are `lib/y.ts`. Changing the
+  basename to `Y.ts` still matters.
+- **Repair.** Isolate Gin's `path.go` in a Go module. In the initial
+  detection loop in `removeRepeatedChar`, change `s[i-1] == char` to
+  `s[i-1] == '/'`. Start with a slash-only test. Ask for the cause, a
+  named private detector, preservation of the fast path and lazy buffer,
+  and a regression test that fails before the fix. All three agents
+  demonstrated that failure and passed `go test ./...` afterward. We
+  independently compared each patch to a byte-by-byte reference on all
+  4,096 six-byte strings over `/:ab` plus empty, Unicode and two long
+  inputs, for each of the four target bytes. All 16,400 cases per patch
+  passed. We tested the isolated file. The full Gin suite was outside this trial.
+- **Preview cost.** gopls returned the entire enclosing function. Replaying
+  the same seven-line selection on the seeded Gin file reduced the preview
+  from 848 to 199 tokens by omitting unchanged lines between the replacement
+  and helper insertion. This measures a response in isolation.
+
+### Voluntary caller lookup
+
+The [navigation key](../benchmarks/navigation.csv) covers eight names each
+in Django, TypeScript and Go. One assignment per project used the same
+questions for each build. The optional v0.3.0 arm differs from the earlier
+experiment that required agents to start with a semantic lookup.
+
+| Optional setup | Assignments invoking tools | Correct rows | Command and result tokens |
+| --- | ---: | ---: | ---: |
+| v0.3.0 | 1/3 | 24/24 | 4,213 |
+| Batch lookup prototype | 3/3 | 24/24 | 4,535 |
+| Added scan coverage and guidance | 1/3 | 24/24 | 4,453 |
+| Revised catalog and guidance | 2/3 | 24/24 | 4,597 |
+
+In the last run, Django used 1,482 tokens, TypeScript 1,842 and Go 1,273.
+The Go agent chose only shell commands. Both agents that used batches
+also ran broad searches. Adoption varied across trials and none beat
+the earlier 3,767-token shell total. Different builds and agents ran
+once per assignment. There is no demonstrated gain in voluntary adoption.
+
+Uncorrected semantic counts matched 22/24 rows. The new source check
+flagged the missed Django `_json_script` alias and a Go callback passed
+as a value (`validCookiePathByte`). It also surfaced two Django docstring
+examples. These hints help prioritize review. Automatically adding every
+candidate would introduce errors.
+
+## Context and resource checks
+
+For each of the five symbols per [pinned project](#language-server-checks),
+we compared four independent calls (`read_symbol`, full `incoming_calls`
+without verification, `outgoing_calls` and `diagnostics`) with one
+`read_symbol(context=true)`. The read shares hierarchy preparation, limits
+the number of relationships and drops raw protocol metadata. The probe
+checks source, declaration line, one known caller line, and availability
+of callee and diagnostics lists. It cannot verify every edge or diagnostic.
+
+| Project | Four replies, bytes | Context reply, bytes | Known caller found, separate → context |
+| --- | ---: | ---: | ---: |
+| Bevy | 82,262 | 6,520 | 5/5 → 5/5 |
+| rust-analyzer | 38,214 | 9,411 | 5/5 → 5/5 |
+| TypeScript | 19,587 | 3,903 | 5/5 → 5/5 |
+| Go | 18,952 | 4,645 | 5/5 → 5/5 |
+| Gin | 14,888 | 2,787 | 5/5 → 5/5 |
+| fmt | 13,245 | 3,521 | 5/5 → 5/5 |
+| Django | 14,840 | 4,731 | 2/5 → 2/5 |
+| **Total** | **201,988** | **35,518** | **32/35 → 32/35** |
+
+Both passes gave the same totals. This is **82.4% fewer MCP text bytes**
+for a bounded overview. It omits detail and may truncate the list of
+callers. The independent calls ran first, so their cache state differs.
+These figures do not measure total agent tokens or speed.
+
+All 35 source and declaration checks passed. Both approaches missed
+Pyright callers of `escapejs`, `avoid_wrapping` and
+`strip_spaces_between_tags`. Pyright returned no outgoing hierarchy for
+`avoid_wrapping`. A separate earlier trial hit the context timeout on
+`_strip_once`. On Bevy, prioritizing same-file edges restored a known
+`get_sub_app_mut` caller that previously fell outside the 12-item cap.
+
+### Batch CPU, memory and elapsed time
+
+We used optimized Linux builds on the same host, with one warmup followed
+by five repetitions per project and build. Each row gives the medians for
+v0.3.0 → batch. Each repetition looked up the same eight names used above.
+The baseline requested each by name. Batches grouped names by defining
+file, scoped callers to the specified directory, requested summaries and
+kept the disk check enabled. Go also excluded test files. The recursive
+Go filter can include subpackages, so check the scope for top-level-only
+questions. The results differ in detail and include review hints.
+
+| Project | Requests | Argument + result tokens | Wall seconds | CPU seconds | Resident MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TypeScript compiler | 8 → 1 | 330 → 227 | 0.117 → 0.066 | 0.19 → 0.10 | 749 → 760 |
+| Go net/http | 8 → 4 | 255 → 341 | 1.832 → 0.938 | 2.05 → 1.03 | 471 → 429 |
+| Django | 8 → 1 | 337 → 255 | 4.825 → 4.830 | 4.84 → 4.91 | 1,417 → 1,386 |
+
+These are direct MCP replays. Token counts cover compact JSON arguments
+and returned text blocks, excluding fixed routing fields, protocol framing
+and subsequent agent verification. CPU is the change in user and system
+time from Linux `/proc` for the MCP process, broker, server and workers
+present after warmup. Memory sums their resident sets at the end of each
+repetition. It can double-count shared pages and miss short-lived workers
+or peak usage. Timings exclude startup and vary with caching and host load.
+The Python server dominated this workload. The four Go groups repeated
+scope fields and added a callback warning, increasing text despite lower CPU.
+
+### Real extraction and bug checks
+
+With the binary and servers on `PATH`, run the following in a trusted
+environment. The extraction probe creates temporary modules and makes
+no edits to your checkout.
+
+```sh
+python3 benchmarks/ide.py go
+python3 benchmarks/ide.py rust
+python3 benchmarks/probe.py bevy /path/to/bevy --context --passes 2
+```
+
+With gopls and rust-analyzer, the script found the caller, verified that
+preview left the file unchanged, rejected an ID after a concurrent edit,
+reconstructed the applied result from the preview and passed five pricing
+cases before and after extraction. The Go probe also introduced an invalid
+string return, observed the type error in context and verified it cleared
+after repair. A separate TypeScript probe returned a command-only action,
+which the tool refused. This sample establishes support for these specific
+selections. More complex control flow can yield different actions.
+
 ## Language server checks
 
 The [Python probe](../benchmarks/probe.py) checks five functions per
@@ -252,13 +401,18 @@ Both selected the intended tools for all 16. With the new catalog, Astra
 chose compact output for both file-and-line requests and full output for
 caller names. Clients decide how much of the catalog enters model context.
 
-The current static catalog takes 4,769 tokens. The initial
-[agent catalog](mcp.md#on-demand-tools) uses 1,522 (68.1% fewer), counting
+In v0.3.0 the static catalog took 4,769 tokens. The initial
+[agent catalog](mcp.md#on-demand-tools) used 1,522 (68.1% fewer), counting
 compact JSON of the `tools` array. We also verified broker and server PID
 reuse on Bevy and rust-analyzer after a 0.4-second disconnect with a
 six-second grace period. A repeated query took 0.18 and 0.22 seconds,
 respectively. First queries with existing build artifacts took 40.63 and
 22.86 seconds on this machine.
+
+With contextual reads, batch queries, extraction and shorter field descriptions,
+the 25-tool catalog takes 4,295 tokens. The initial agent catalog takes
+1,323 (13.1% below v0.3.0). The new initialization instructions add 57
+tokens in static mode or 64 in agent mode, measured separately.
 
 We also tested a small project per language with two calling files, an
 unrelated symbol of the same name and a string containing the name. After

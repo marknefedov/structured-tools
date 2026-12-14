@@ -24,7 +24,7 @@ fn main() {
         indexing, timeout, shims, passthrough, launchers, polyglot, projects,
         mixed, editors, proxy, tools, sharing, snapshot, safety, revisions,
         trust, discovery, adopt, warnings, recovery, contention, initializing,
-        disconnect, agent_first, custom, agent_catalog, keep_warm, review, go_versions
+        disconnect, agent_first, custom, agent_catalog, keep_warm, review, go_versions, batches, extraction, inspect
     };
     let total = cases.len();
     let queue = std::sync::Mutex::new(cases.into_iter());
@@ -693,7 +693,7 @@ fn agent_catalog(root: &Path) {
     let mut other = agent();
     let mut full = Agent::new(root);
     let all = list(&mut full);
-    assert_eq!(all.len(), 24);
+    assert_eq!(all.len(), 25);
     let delete = "safe_delete_symbol";
     m.begin(delete, json!({"path":LIB,"name":"f"}));
     assert_eq!(m.recv()["error"]["code"], -32602);
@@ -729,6 +729,120 @@ fn keep_warm(root: &Path) {
     wait(|| root.join("exited").exists());
     empty(root);
     assert_eq!(Agent::new(root).status()["servers"], json!({}));
+}
+
+fn batches(root: &Path) {
+    fs::create_dir(root.join("src")).unwrap();
+    write(
+        root,
+        "src/other.rs",
+        "use crate::f as alias;\nfn call() { alias(); }\n",
+    );
+    write(root, "src/other_test.rs", "fn call() { f(); }\n");
+    write(root, "count-outlines", "");
+    let mut m = Agent::new(root);
+    let params = json!({"path":LIB,"names":["f","missing","Outer"],"within":"src","exclude_tests":true,"summary":true});
+    let reply = m.request(
+        "tools/call",
+        json!({"name":"incoming_calls","arguments":params}),
+    );
+    assert_eq!(reply["isError"], false, "{reply}");
+    let block = |i: usize| {
+        serde_json::from_str::<Value>(reply["content"][i]["text"].as_str().unwrap()).unwrap()
+    };
+    assert_eq!(block(0)["f"], json!({"declaration":1,"lines":0,"files":0}));
+    assert!(block(0)["missing"]["error"].is_string());
+    assert_eq!(block(1)["review"]["files_scanned"], 1);
+    assert_eq!(
+        block(1)["review"]["possible"]["f"],
+        json!(["src/other.rs:2 fn call() { alias(); }"])
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("count-outlines"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let q = json!({"path":LIB,"names":["Outer/f"],"verify":false});
+    let rows = m.tool("incoming_calls", q.clone());
+    assert_eq!(rows["Outer/f"]["calls"], json!({"lib.rs":[1]}));
+    for (key, value, err) in [
+        ("names", json!([]), "1 to 32"),
+        ("names", json!(["f", "f"]), "duplicate"),
+        ("name", json!("f"), "coordinates"),
+        ("line", json!(0), "coordinates"),
+        ("within", json!("../src"), "project-relative"),
+        ("format", json!("full"), "compact"),
+        ("summary", json!("yes"), "boolean"),
+    ] {
+        let mut bad = q.clone();
+        bad[key] = value;
+        m.error("incoming_calls", bad, err);
+    }
+    let out = command(root)
+        .args(["calls", LIB, "f", "--summary", "--no-verify"])
+        .env("STRUCTURED_TOOLS_KEEP_WARM_SECS", "0")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        parsed["results"]["f"],
+        json!({"declaration":1,"lines":1,"files":1})
+    );
+    assert!(parsed.get("review").is_none());
+}
+
+fn inspect(root: &Path) {
+    write(root, "pull", "");
+    let mut m = Agent::new(root);
+    let data = m.tool("read_symbol", json!({"path":LIB,"name":"f","context":true}));
+    assert_eq!(data["source"], BODY);
+    assert_eq!(data["context"]["line"], 1);
+    assert_eq!(data["context"]["callers"], json!(["lib.rs:1 caller"]));
+    assert_eq!(
+        data["context"]["diagnostics"].as_array().unwrap().len(),
+        1,
+        "{data}"
+    );
+}
+
+fn extraction(root: &Path) {
+    let mut m = Agent::new(root);
+    let mut args = json!({"path":LIB,"line":0,"end_line":0});
+    let action = "extract_function";
+    let preview = m.tool(action, args.clone());
+    assert_eq!(preview["changes"][0]["before"], BODY);
+    assert_eq!(preview["changes"][0]["line"], 1);
+    let path = root.join(LIB);
+    assert_eq!(fs::read_to_string(&path).unwrap(), BODY);
+    args["preview_id"] = preview["preview_id"].clone();
+    write(root, LIB, format!("{BODY}\n// changed"));
+    m.error(action, args.clone(), "preview again");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{BODY}\n// changed")
+    );
+    write(root, LIB, BODY);
+    write(root, "other.rs", BODY);
+    write(root, "target-uri", uri(root).replace("lib.rs", "other.rs"));
+    m.error(action, args.clone(), "only the source file");
+    fs::remove_file(root.join("target-uri")).unwrap();
+    write(root, "command-only", "");
+    m.error(action, args.clone(), "command-only");
+    fs::remove_file(root.join("command-only")).unwrap();
+    m.error(
+        action,
+        json!({"path":LIB,"line":0,"end_line":0,"end_character":99}),
+        "outside line",
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), BODY);
+    m.tool(action, args);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        preview["changes"][0]["after"].as_str().unwrap()
+    );
 }
 
 fn review(root: &Path) {

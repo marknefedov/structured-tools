@@ -52,6 +52,194 @@ pub async fn structural(p: &Pool, src: &Source, name: &str, sym: &V, a: &V, lock
     plan.kind = kind;
     p.apply(plan).await
 }
+fn selection(src: &Source, a: &V) -> Reply {
+    let point = |key: &str, col: &str, first: bool| -> Reply {
+        let n = a[key]
+            .as_u64()
+            .filter(|n| *n <= i32::MAX as u64)
+            .ok_or("expected zero-based line numbers")?;
+        let line = src
+            .text
+            .split('\n')
+            .nth(n as usize)
+            .ok_or("selection outside file")?
+            .trim_end_matches('\r');
+        let p = if let Some(v) = a.get(col) {
+            let column = v.as_u64().ok_or("invalid column")?;
+            ensure!(
+                column <= line.encode_utf16().count() as u64,
+                "column outside line"
+            );
+            let at = json!({"line":n,"character":column});
+            PositionEncoding::Utf16.convert_position(&src.text, &at, src.encoding)
+        } else {
+            let prefix = if first {
+                &line[..line.len() - line.trim_start().len()]
+            } else {
+                line.trim_end()
+            };
+            let start = src
+                .encoding
+                .offset(&src.text, &json!({"line":n,"character":0}))
+                .ok_or("invalid line")?;
+            src.encoding.position(&src.text, start + prefix.len())
+        };
+        p.ok_or_else(|| "invalid selection column".into())
+    };
+    let start = point("line", "character", true)?;
+    let end = point("end_line", "end_character", false)?;
+    ensure!(
+        symbols::coord(&start) < symbols::coord(&end),
+        "empty or reversed selection"
+    );
+    Ok(json!({"start":start,"end":end}))
+}
+
+// Only use edits obtained from the server for this exact selection. Do not
+// accept client-supplied actions, execute commands, or apply secondary edits.
+pub async fn extract(p: &Pool, src: &Source, a: &V, guard: Guard) -> Reply {
+    ensure!(
+        a.get("name").is_none() && a.get("new_name").is_none(),
+        "server chooses the helper name, use rename_symbol after extraction"
+    );
+    ensure!(
+        a.get("dry_run").is_none(),
+        "omit preview_id to preview without writing"
+    );
+    let id = a
+        .get("preview_id")
+        .map(|_| string(a, "preview_id"))
+        .transpose()?;
+    let range = selection(src, a)?;
+    let params = json!({"textDocument":{"uri":src.uri},"range":range,
+        "context":{"diagnostics":[],"only":["refactor.extract"]}});
+    let started = Time::now();
+    let (data, mut version) = p
+        .request(src.query("textDocument/codeAction", params, None))
+        .await?;
+    let mut actions = items(&data).iter().filter(|item| {
+        let kind = item["kind"].as_str().unwrap_or_default();
+        let title = item["title"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        item["disabled"].is_null()
+            && (kind == "refactor.extract.function"
+                || (kind == "refactor.extract" && title.contains("function")))
+    });
+    let missing = "no extract function edit for this selection. Try complete statements or inspect code_actions";
+    let mut action = actions.next().ok_or(missing)?.clone();
+    let unsupported = "command-only extraction is unsupported. No command executed";
+    ensure!(action["command"].is_null(), "{unsupported}");
+    ensure!(
+        actions.next().is_none(),
+        "multiple extractions, inspect code_actions"
+    );
+    if action["edit"].is_null() && action.get("data").is_some() {
+        let original = action.clone();
+        (action, version) = p
+            .request(src.query("codeAction/resolve", action, None))
+            .await?;
+        ensure!(
+            action["kind"] == original["kind"] && action["title"] == original["title"],
+            "resolved action changed"
+        );
+    }
+    ensure!(
+        action["command"].is_null() && action["disabled"].is_null(),
+        "{unsupported}"
+    );
+    ensure!(action["edit"].is_object(), "{missing}");
+    let edit = action["edit"].take();
+    ensure!(
+        edit["changes"].is_null() || edit["documentChanges"].is_null(),
+        "ambiguous workspace edit"
+    );
+    let mut plan = plan(p, src, edit, id.is_none(), started, version, guard)?;
+    ensure!(
+        plan.changes.len() == 1 && plan.changes[0].uri == src.uri,
+        "extraction must edit only the source file"
+    );
+    ensure!(
+        items(&plan.changes[0].edits)
+            .iter()
+            .all(|edit| edit["snippet"].is_null() && edit["insertTextFormat"].is_null()),
+        "snippet edits are unsupported"
+    );
+    plan.kind = Kind::Extract {
+        range,
+        id: id.map(str::to_owned),
+    };
+    p.apply(plan).await
+}
+
+fn extraction(change: &Change, range: &V, id: Option<&str>) -> Reply {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let (before, after) = (&change.before, &change.after);
+    ensure!(before != after, "no changes in extraction");
+    // A freshness check, not an authorization token. A new LSP version
+    // number alone is normal when a closed file has been reopened.
+    let mut h = DefaultHasher::new();
+    (&change.uri, range, before, after).hash(&mut h);
+    let key = format!("{:016x}", h.finish());
+    if let Some(id) = id {
+        ensure!(id == key, "extraction changed, preview again");
+        return Ok(V::Null);
+    }
+    let mut changes = vec![];
+    let mut left = before.as_str();
+    let mut right = after.as_str();
+    let mut start = 1u64;
+    while let (Some(a), Some(b)) = (
+        left.split_inclusive('\n').next(),
+        right.split_inclusive('\n').next(),
+    ) {
+        if a != b {
+            break;
+        }
+        left = &left[a.len()..];
+        right = &right[b.len()..];
+        start += 1;
+    }
+    while let (Some(a), Some(b)) = (
+        left.split_inclusive('\n').next_back(),
+        right.split_inclusive('\n').next_back(),
+    ) {
+        if a != b {
+            break;
+        }
+        left = &left[..left.len() - a.len()];
+        right = &right[..right.len() - b.len()];
+    }
+    // gopls replaces the whole enclosing function. When the statements
+    // following the selection are unchanged, show only the replacement
+    // and the insertion. Hunk lines always address the original source.
+    let next = range["end"]["line"].as_u64().ok_or("missing line")? + 2;
+    let offset: usize = left
+        .split_inclusive('\n')
+        .take(next.saturating_sub(start) as usize)
+        .map(str::len)
+        .sum();
+    let tail = &left[offset..];
+    if tail.len() > 80
+        && tail.ends_with('\n')
+        && let Some(i) = right.find(tail)
+        && (i == 0 || right[..i].ends_with('\n'))
+    {
+        changes.push(json!({"line":start, "before":&left[..offset], "after":&right[..i]}));
+        start += left.lines().count() as u64;
+        left = "";
+        right = &right[i + tail.len()..];
+    }
+    changes.push(json!({"line":start, "before":left, "after":right}));
+    let preview = json!({"preview_id":key,"changes":changes});
+    ensure!(
+        preview.to_string().len() <= 64 * 1024,
+        "extraction preview exceeds 64 KiB, narrow the selection"
+    );
+    Ok(preview)
+}
+
 fn transform(
     text: &str,
     edits: &V,
@@ -169,6 +357,7 @@ pub struct Rename {
 }
 pub enum Kind {
     Structural,
+    Extract { range: V, id: Option<String> },
     Delete(String),
     Rename(Rename),
 }
@@ -286,6 +475,12 @@ impl Plan {
             c.after = transform(&c.before, &c.edits, self.source.encoding, exact)?;
             documents.push(json!({"textDocument":{"uri":c.uri,"version":v},"edits":c.edits}));
         }
+        if let Kind::Extract { range, id } = &self.kind {
+            let result = extraction(&self.changes[0], range, id.as_deref())?;
+            if self.preview {
+                return Ok(result);
+            }
+        }
         Ok(json!({"documentChanges":documents}))
     }
     pub fn stage(&self) -> Result<StagedEdit> {
@@ -324,4 +519,41 @@ fn edit_validation() {
     let mut annotated = edit(0, 2);
     annotated["annotationId"] = json!("a");
     assert!(apply(json!([annotated])).is_err());
+}
+
+#[test]
+fn extraction_preview() {
+    let tail = "    unchanged();\n".repeat(12);
+    let change = Change {
+        before: format!("fn main() {{\n    work();\n{tail}}}\n"),
+        after: format!(
+            "fn main() {{\n    extracted();\n{tail}}}\nfn extracted() {{\n    work();\n}}\n"
+        ),
+        ..Change::default()
+    };
+    let range = json!({"end":{"line":1}});
+    let result = extraction(&change, &range, None).unwrap();
+    let hunks = items(&result["changes"]);
+    assert_eq!(hunks.len(), 2);
+    assert!(!result.to_string().contains("unchanged"));
+    let mut lines: Vec<_> = change.before.split_inclusive('\n').collect();
+    for h in hunks.iter().rev() {
+        let pos = h["line"].as_u64().unwrap() as usize - 1;
+        let old = h["before"].as_str().unwrap();
+        let end = pos + old.lines().count();
+        assert_eq!(lines[pos..end].concat(), old);
+        lines.splice(pos..end, [h["after"].as_str().unwrap()]);
+    }
+    assert_eq!(lines.concat(), change.after);
+    let id = result["preview_id"].as_str();
+    assert!(extraction(&change, &json!({"end":{"line":0}}), id).is_err());
+    let src = Source {
+        text: std::sync::Arc::new("  🦀 + 1   \r\n".into()),
+        encoding: PositionEncoding::Utf8,
+        ..Source::default()
+    };
+    let selected = selection(&src, &json!({"line":0,"end_line":0})).unwrap();
+    assert_eq!(selected["start"]["character"], 2);
+    assert_eq!(selected["end"]["character"], 10);
+    assert!(selection(&src, &json!({"line":0,"end_line":0,"character":3})).is_err());
 }

@@ -23,7 +23,7 @@ fn limit(key: &str, fallback: u64, max: u64) -> Duration {
     let v = std::env::var(key).ok().and_then(|v| v.parse().ok());
     Duration::from_secs(v.filter(|v| (1..=max).contains(v)).unwrap_or(fallback))
 }
-fn request_limit() -> Duration {
+pub(crate) fn request_limit() -> Duration {
     limit("STRUCTURED_TOOLS_TIMEOUT_SECS", 40, 90)
 }
 pub(super) fn array(v: &Value) -> &[Value] {

@@ -407,7 +407,14 @@ impl Router {
         }
     }
     fn start_server(&mut self, s: &ResolvedServer) -> Result<Id> {
-        let params = lsp::initialize(&s.workspace_root, s.initialization_options.as_ref())?;
+        let mut params = lsp::initialize(&s.workspace_root, s.initialization_options.as_ref())?;
+        // gopls can return a resolvable edit instead of a command. Keep
+        // eager code actions on servers that already provide plain edits.
+        if s.name == "gopls" {
+            let action = &mut params["capabilities"]["textDocument"]["codeAction"];
+            action["dataSupport"] = json!(true);
+            action["resolveSupport"] = json!({"properties":["edit"]});
+        }
         let gid = self.start(s.command.clone(), params, s.workspace_root.clone(), None)?;
         let g = self.groups.get_mut(&gid).unwrap();
         (g.name, g.role) = (Some(s.name.clone()), Some(s.role));

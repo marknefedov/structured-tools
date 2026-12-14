@@ -22,11 +22,11 @@ catalog! {
     status(): "", 0, "List connected projects. Pass 'path' or 'root' for one project's broker PID, language servers, attached editors, position encodings, and available servers.";
     restart_language_server(): "", MUT, "Restart a headless language server. Requires 'path' or 'server'. Refused while an editor is attached.";
     symbols(path): "textDocument/documentSymbol", 0, "List the file's symbol hierarchy and ranges.";
-    read_symbol(path, name): "textDocument/documentSymbol", 0, "Read exact source by symbol name or parent/child path. Use full format for symbol metadata.";
-    find_symbol(query): "workspace/symbol", 0, "Search workspace symbols or symbols within path. Filter by kind and optionally include children and source.";
+    read_symbol(path, name): "textDocument/documentSymbol", 0, "Read source. Context adds callers, callees and diagnostics. Full adds metadata.";
+    find_symbol(query): "workspace/symbol", 0, "Find symbols in a workspace or file.";
     definition(path): "textDocument/definition", 0, "Locate a definition.";
     references(path): "textDocument/references", 0, "Find uses including the declaration.";
-    referencing_symbols(path): "textDocument/references", 0, "List uses excluding the declaration as 'path:line enclosing/name' (one-based). Use full format for locations and symbol metadata.";
+    referencing_symbols(path): "textDocument/references", 0, "Uses excluding declaration as path:line enclosing/name. Full adds metadata.";
     implementations(path): "textDocument/implementation", 0, "Locate implementations.";
     hover(path): "textDocument/hover", 0, "Get types and documentation.";
     type_definition(path): "textDocument/typeDefinition", 0, "Locate a type definition.";
@@ -34,11 +34,12 @@ catalog! {
     signature_help(path): "textDocument/signatureHelp", 0, "Get signatures at a call site.";
     code_actions(path): "textDocument/codeAction", 0, "List available actions at a range or position across applicable servers. Does not execute commands.";
     type_hierarchy(path): "textDocument/prepareTypeHierarchy", 0, "Get direct supertypes and/or subtypes.";
-    incoming_calls(path): "textDocument/prepareCallHierarchy", 0, "Distinct one-based call lines by file in the active build. Full adds caller names and ranges. Review possible missing Rust calls separately.";
+    incoming_calls(path): "textDocument/prepareCallHierarchy", 0, "Direct call lines by file, active build. Batch names per file for declarations and checked calls. Full requires one target.";
     outgoing_calls(path): "textDocument/prepareCallHierarchy", 0, "Find direct callees.";
-    diagnostics(path): "textDocument/diagnostic", 0, "Get diagnostics for a file or named symbol across applicable primary and auxiliary servers.";
+    diagnostics(path): "textDocument/diagnostic", 0, "Check a file or symbol across servers.";
+    extract_function(path, line, end_line): "textDocument/codeAction", MUT | DEST, "Preview Extract Function. Repeat with preview_id to apply. Use rename_symbol for the generated name.";
     rename_preview(path, new_name): "textDocument/rename", 0, "Preview a validated workspace rename without writing.";
-    rename_symbol(path, new_name): "textDocument/rename", RW_DEST, "Apply a semantic rename. Review remaining text matches separately. Full lists changed files.";
+    rename_symbol(path, new_name): "textDocument/rename", RW_DEST, "Rename across files. Inspect remaining matches and check the diff. Full lists changed files.";
     replace_symbol_body(path, name, content): "", RW_DEST, "Replace a complete symbol definition including its signature.";
     insert_before_symbol(path, name, content): "", RW_EDIT, "Insert literal content immediately before the symbol range. Include whitespace.";
     insert_after_symbol(path, name, content): "", RW_EDIT, "Insert literal content immediately after the symbol range. Include whitespace.";
@@ -55,6 +56,9 @@ pub fn mutating(name: &str) -> bool {
 }
 pub fn is_dry_run(call: &V) -> bool {
     let name = call["name"].as_str().unwrap_or_default();
+    if name == "extract_function" {
+        return call["arguments"].get("preview_id").is_none();
+    }
     call["arguments"]["dry_run"] == true && spec(name).is_some_and(|t| t.2 & DRY != 0)
 }
 // A dynamic catalog is local to one stdio connection. Never dispatch writes
@@ -107,7 +111,7 @@ impl Catalog {
                 .filter(|n| !CORE.contains(n))
                 .collect();
             list.push(json!({"name":"load_tool",
-                "description":"Add a tool to this session. Refresh tools/list, then call it by name. Does not execute it.",
+                "description":"Load schema, refresh tools/list, then call by name.",
                 "inputSchema":{"type":"object","additionalProperties":false,"required":["tool"],
                     "properties":{"tool":{"type":"string","enum":names}}},
                 "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}));
@@ -151,39 +155,58 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
             "server":text("Language server name (call status to see available servers). Required unless 'path' is provided.")}),
         "find_symbol" => json!({
             "query":text("Substring or symbol path query."),
-            "scope":{"type":"string","enum":["file","workspace"],"default":"workspace","description":"Search workspace index or only the given file."},
-            "kinds":{"type":"array","items":{"anyOf":[{"type":"integer","minimum":1,"maximum":26},{"type":"string"}]},"description":"LSP SymbolKind numbers (1-26) or names (e.g. function, struct, class)."},
-            "depth":{"type":"integer","minimum":0,"maximum":32,"description":"Levels of nested children to include."},
-            "include_body":{"type":"boolean","description":"Include symbol source text."},
-            "limit":{"type":"integer","minimum":1,"maximum":500,"description":"Maximum results to return (default 100)."}}),
+            "scope":{"type":"string","enum":["file","workspace"],"default":"workspace"},
+            "kinds":{"type":"array","items":{"anyOf":[{"type":"integer","minimum":1,"maximum":26},{"type":"string"}]},"description":"LSP SymbolKind names or numbers."},
+            "depth":{"type":"integer","minimum":0,"maximum":32,"description":"Child levels."},
+            "include_body":{"type":"boolean"},
+            "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}}),
+        "extract_function" => json!({
+            "line":num("First line, zero-based."),
+            "end_line":num("Last line, zero-based and inclusive for whole lines."),
+            "character":num("Optional UTF-16 start column."),
+            "end_character":num("Optional UTF-16 end column, exclusive."),
+            "preview_id":text("From a previous preview. Omit to preview without writing.")
+        }),
         "symbols" => json!({}),
         "diagnostics" => json!({
-            "name":text("Optional unique symbol name or parent/child path (prefix / for full path) to filter diagnostics to that symbol's range.")}),
+            "name":text("Filter by symbol name or path.")}),
+        "read_symbol" => json!({
+            "name":text("Unique name or parent/child path."),
+            "context":{"type":"boolean"}}),
         _ if req.contains(&"name") => json!({
             "name":text("Unique symbol name or parent/child path (prefix / for full path).")}),
         _ => json!({
-            "name":text("Unique name or parent/child (/ for exact path), or supply line and character instead."),
+            "name":text("Name or parent/child, or use coordinates."),
             "line":num("Zero-based line."),
             "character":num("Zero-based UTF-16 column.")}),
     };
-    p["root"] = text("Project root override.");
+    let plain = json!({"type":"string","minLength":1});
+    p["root"] = plain.clone();
     if name != "restart_language_server" {
-        p["path"] = text("Absolute or project-relative file path.");
+        p["path"] = plain.clone();
         if name != "status" {
-            p["server"] = text("Language server override. See status.");
+            p["server"] = plain.clone();
         }
     }
     if let Some(default) = default_format(name) {
         p["format"] = json!({"type":"string","enum":["compact","full"],"default":default});
     }
+    if name == "incoming_calls" {
+        p["names"] = json!({"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,
+            "items":{"type":"string","minLength":1},"description":"Replaces name or coordinates."});
+        p["within"] = text("Caller directory relative to root, recursive.");
+        p["exclude_tests"] = json!({"type":"boolean"});
+        p["summary"] =
+            json!({"type":"boolean","description":"With names, count distinct lines and files."});
+    }
     if matches!(name, "rename_symbol" | "rename_preview" | "incoming_calls") {
-        p["verify"] = json!({"type":"boolean","default":true,"description":"Check disk for possible omissions. Returns a separate review block."});
+        p["verify"] = json!({"type":"boolean","default":true,"description":"Cross-check disk and flag discrepancies."});
     }
     if req.contains(&"content") {
         p["content"] = text("Literal replacement or inserted text.");
     }
     if req.contains(&"new_name") {
-        p["new_name"] = text("New identifier name.");
+        p["new_name"] = plain;
     }
     if name == "type_hierarchy" {
         p["direction"] = json!({"type":"string","enum":["both","supertypes","subtypes"],"default":"both","description":"Hierarchy traversal direction."});
@@ -239,7 +262,7 @@ impl Source {
     pub async fn request_with_timeout(&self, p: &Pool, m: Key, args: V, t: Timeout) -> Reply {
         Ok(p.request(self.query(m, args, t)).await?.0)
     }
-    fn query(&self, method: Key, params: V, timeout: Timeout) -> Query {
+    pub(crate) fn query(&self, method: Key, params: V, timeout: Timeout) -> Query {
         let now = Instant::now();
         let left = self.deadline.map(|d| d.saturating_duration_since(now));
         Query {
@@ -335,18 +358,28 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     if diag && coords {
         return Err("diagnostics accepts optional 'name', not line/character".into());
     }
+    let inspect = match (name, a.get("context")) {
+        ("read_symbol", Some(v)) => v.as_bool().ok_or("expected boolean context")?,
+        _ => false,
+    };
     let sources = if diag || action {
         if action {
             validate_context(a)?;
         }
         pool.sources(&file, server).await?
     } else {
-        let outline = matches!(name, "symbols" | "read_symbol");
+        let outline = !inspect && matches!(name, "symbols" | "read_symbol");
         vec![pool.source(&file, server, outline).await?]
     };
     let src = &sources[0];
+    if name == "incoming_calls" && a.get("names").is_some() {
+        return crate::calls::batch(pool, src, a).await;
+    }
     if name == "symbols" {
         return src.outline(pool).await;
+    }
+    if name == "extract_function" {
+        return edits::extract(pool, src, a, guard).await;
     }
     let symbol = if a.get("name").is_some() {
         ensure!(!(coords || action && end), "use name or coordinates");
@@ -358,7 +391,11 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     if req.contains(&"name") {
         let target = symbol.ok_or("expected name")?;
         if name == "read_symbol" {
-            return symbols::with_source(&src.text, src.encoding, target);
+            let mut symbol = symbols::with_source(&src.text, src.encoding, target)?;
+            if inspect {
+                symbol["context"] = crate::calls::inspect(pool, src, &symbol).await?;
+            }
+            return Ok(symbol);
         }
         return edits::structural(pool, src, name, &target, a, guard).await;
     }
@@ -599,7 +636,7 @@ async fn fan_out(p: &Pool, method: Key, srcs: Vec<Source>, a: &V, range: Option<
 #[test]
 fn contracts_and_encodings() {
     let tools = Catalog::default().list();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 25);
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
         let name = t["name"].as_str().unwrap();

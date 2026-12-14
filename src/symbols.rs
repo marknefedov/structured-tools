@@ -18,7 +18,7 @@ fn flatten(list: &V, parent: &str, out: &mut Vec<V>) {
         flatten(&s["children"], &path, out);
     }
 }
-fn rows(list: &V) -> Vec<V> {
+pub(crate) fn rows(list: &V) -> Vec<V> {
     let mut out = vec![];
     flatten(list, "", &mut out);
     out
@@ -31,7 +31,9 @@ fn matches(s: &V, q: &str) -> bool {
     }
 }
 pub fn resolve(list: &V, target: &str) -> Reply {
-    let list = rows(list);
+    resolve_rows(&rows(list), target)
+}
+pub(crate) fn resolve_rows(list: &[V], target: &str) -> Reply {
     let matches = list.iter().filter(|s| matches(s, target)).take(10);
     let hits: Vec<_> = matches.collect();
     if hits.len() > 1 {
@@ -187,7 +189,7 @@ pub async fn search(p: &Pool, src: Option<Source>, server: Option<&str>, q: &str
     outcome.unwrap_or(Ok(()))?;
     Ok(V::Array(result))
 }
-fn display_path(root: &Path, uri: &str) -> String {
+pub(crate) fn display_path(root: &Path, uri: &str) -> String {
     file_path(uri)
         .and_then(|p| {
             let rel = simplified(&p).strip_prefix(simplified(root)).ok()?;
@@ -211,7 +213,10 @@ pub fn compact_incoming_calls(root: &Path, hierarchy: &V) -> Reply {
         [] => return Err("no call hierarchy target. Try referencing_symbols".into()),
         _ => return Err("multiple call hierarchy targets. Use full format".into()),
     };
-    let callers = target["incoming"]
+    compact_callers(root, &target["incoming"])
+}
+pub(crate) fn compact_callers(root: &Path, incoming: &V) -> Reply {
+    let callers = incoming
         .as_array()
         .ok_or("no incoming call data. Try referencing_symbols")?;
     let mut files = BTreeMap::<String, BTreeSet<u64>>::new();

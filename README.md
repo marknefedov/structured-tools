@@ -105,7 +105,7 @@ for editors that find servers on `PATH`.
 
 Register a local stdio server with command `structured-tools`. One registration
 can serve multiple languages and worktrees. With no arguments the client sees
-all 24 tools. For clients that refresh the tool list, use **`--agent`** to
+all 25 tools. For clients that refresh the tool list, use **`--agent`** to
 [start with six tools and load others on demand](docs/mcp.md#on-demand-tools).
 In a client that uses `mcpServers`, the agent configuration looks like this.
 
@@ -124,9 +124,10 @@ settings. To check the connection, try this request in your agent.
 > Use structured-tools to read a function by name. Load the status tool
 > if needed and check which language server handled that file.
 
-If `--agent` is missing from `--help`, [build from source](#build-from-source).
-The initial tool list takes **1,522 tokens instead of 4,769** (68% less)
-in compact JSON with `o200k_base`. Clients vary in how they present tools.
+For the workflows below, [build from source](#build-from-source) if
+`structured-tools --help` lacks the `calls` command. The initial agent catalog
+takes **1,323 tokens** versus 4,295 for the full list (69% less) in compact
+JSON with `o200k_base`. Clients vary in how they present tools.
 
 `read_symbol`, `referencing_symbols`, `incoming_calls` and applied
 `rename_symbol` results default to compact JSON. Pass `"format":"full"`
@@ -137,6 +138,27 @@ before counting them or changing code.
 To share unsaved changes, [connect the editor through LSP](docs/editors.md#share-a-language-server-across-editors)
 in the same worktree. The broker cannot join a server an editor already
 started directly.
+
+## Choosing a workflow
+
+| Task | Start with | What to check |
+| --- | --- | --- |
+| Find a literal or inspect a small local change | Shell search and a narrow file read | Expand only if the result is ambiguous |
+| Understand behavior across files | [`read_symbol` with `context:true`](docs/mcp.md#understand-a-function) | Source, caller lines, callees and local diagnostics in one response |
+| Trace several functions | [`incoming_calls` with `names`](docs/mcp.md#batch-callers) per defining file | Inspect flagged discrepancies and gaps in coverage |
+| Move statements into a helper | [`extract_function`](docs/mcp.md#extract-a-function) | Review the preview before applying, then check the diff and run tests |
+| Fix a bug | Write a failing test, inspect the affected function, make the smallest change | Recheck diagnostics and run the test again |
+
+The batch caller query also works directly in a shell.
+
+```sh
+structured-tools calls src/symbols.rs resolve selection --within src --summary
+```
+
+For short-lived sessions on a memory budget, set
+`STRUCTURED_TOOLS_KEEP_WARM_SECS=0`. Repeated queries can take longer
+if the server has to reindex. The standalone `calls` command already
+requests zero extra idle time.
 
 ## Benchmarks
 
@@ -159,9 +181,22 @@ used four previously identified Bevy features. The Rust runs used an earlier
 build, before automatic text checks. These small samples show no clear
 accuracy gain. Token counts exclude reasoning, prompts and tool definitions.
 
-Use a shell search for a distinctive name in a known directory. Try
-semantic tools when callers span many files or symbols share a name.
-Verify edits against the source, especially across build configurations.
+### Do agents benefit when they choose the tools?
+
+In a [follow-up with optional tools](docs/benchmarks.md#optional-tool-trials),
+Astra identified the same TypeScript casing bug with **17–31% less** command
+and result text. On a small Gin bug fix and helper extraction, the two runs
+used **24–63% more**. All three Gin patches passed the same regression and
+generated tests. The optional caller trials also cost more than the earlier
+shell run. We found no reliable repository-size threshold or overall
+accuracy improvement. Choose based on how much code the agent must inspect.
+
+[Context and resource checks](docs/benchmarks.md#context-and-resource-checks)
+found the same 32 of 35 known callers in seven repositories with a
+bounded contextual read as with four separate calls. The overview used
+**82.4% fewer response bytes**. Warm caller batches roughly halved CPU
+time in Go and TypeScript. Python showed no CPU improvement. Memory varied
+by project. These measurements do not establish lower total model usage.
 
 Across seven codebases in Rust, Go, Python, TypeScript and C++, nine
 navigation and rename operations passed **308/315** targeted checks.

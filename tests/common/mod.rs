@@ -478,6 +478,16 @@ pub fn server() {
                 continue;
             }
             "textDocument/documentSymbol" => {
+                if exists("count-outlines") {
+                    writeln!(
+                        fs::OpenOptions::new()
+                            .append(true)
+                            .open("count-outlines")
+                            .unwrap(),
+                        "outline"
+                    )
+                    .unwrap();
+                }
                 json!([{"name":"Outer","kind":5,"range":range(0,9),"selectionRange":range(0,2),"children":[
                     {"name":"f","kind":6,"range":range(0,9),"selectionRange":range(3,4)}
                 ]}])
@@ -509,6 +519,20 @@ pub fn server() {
                     continue;
                 }
                 edit
+            }
+            "textDocument/codeAction" if p["context"]["only"] == json!(["refactor.extract"]) => {
+                let mut action =
+                    json!({"title":"Extract function","kind":"refactor.extract.function"});
+                if exists("command-only") {
+                    action["command"] = json!({"title":"Run", "command":"run"});
+                } else {
+                    let edits = json!([{"range":range(0,9),"newText":"fn f() { g() }\nfn g() {}"}]);
+                    action["edit"] = json!({"changes":{(uri):edits}});
+                    if let Ok(other) = fs::read_to_string("target-uri") {
+                        action["edit"]["changes"][other] = edits;
+                    }
+                }
+                json!([action])
             }
             "textDocument/codeAction" => {
                 if let Ok(other) = fs::read_to_string("target-uri") {
