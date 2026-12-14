@@ -1,6 +1,6 @@
 use crate::{Result, lsp::*, mux::Pool, tools::*};
 use serde_json::{Value as V, json};
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::path::{Component, Path};
 fn flatten(list: &V, parent: &str, out: &mut Vec<V>) {
     for s in items(list).iter().filter(|s| s["name"].is_string()) {
@@ -187,36 +187,64 @@ pub async fn search(p: &Pool, src: Option<Source>, server: Option<&str>, q: &str
     outcome.unwrap_or(Ok(()))?;
     Ok(V::Array(result))
 }
+fn display_path(root: &Path, uri: &str) -> String {
+    file_path(uri)
+        .and_then(|p| {
+            let rel = simplified(&p).strip_prefix(simplified(root)).ok()?;
+            if rel.components().any(|c| c == Component::ParentDir) {
+                return None;
+            }
+            crate::rel_str(rel).ok()
+        })
+        .unwrap_or_else(|| uri.to_owned())
+}
+fn display_line(range: &V) -> Result<u64> {
+    range["start"]["line"]
+        .as_u64()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| "invalid reference line".into())
+}
+pub fn compact_incoming_calls(root: &Path, hierarchy: &V) -> Reply {
+    // A prepared item identifies a target. Merging several would hide ambiguity.
+    let target = match items(hierarchy) {
+        [target] => target,
+        [] => return Err("no call hierarchy target. Try referencing_symbols".into()),
+        _ => return Err("multiple call hierarchy targets. Use full format".into()),
+    };
+    let callers = target["incoming"]
+        .as_array()
+        .ok_or("no incoming call data. Try referencing_symbols")?;
+    let mut files = BTreeMap::<String, BTreeSet<u64>>::new();
+    for caller in callers {
+        let uri = string(&caller["from"], "uri")?;
+        let ranges = items(&caller["fromRanges"]);
+        ensure!(!ranges.is_empty(), "missing call ranges. Use full format");
+        let lines = files.entry(display_path(root, uri)).or_default();
+        for range in ranges {
+            lines.insert(display_line(range)?);
+        }
+    }
+    Ok(serde_json::to_value(files)?)
+}
 pub fn compact_references(root: &Path, references: &V) -> Reply {
     let rows = references.as_array().ok_or("invalid reference list")?;
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
         let loc = &row["location"];
         let uri = loc["uri"].as_str().ok_or("missing reference URI")?;
-        let path = file_path(uri)
-            .and_then(|p| {
-                let rel = simplified(&p).strip_prefix(simplified(root)).ok()?;
-                if rel.components().any(|c| c == Component::ParentDir) {
-                    return None;
-                }
-                crate::rel_str(rel).ok()
-            })
-            .unwrap_or_else(|| uri.to_owned());
-        let line = loc["range"]["start"]["line"]
-            .as_u64()
-            .and_then(|n| n.checked_add(1))
-            .ok_or("invalid reference line")?;
+        let path = display_path(root, uri);
+        let line = display_line(&loc["range"])?;
         let symbol = row["symbol"]["name_path"].as_str().unwrap_or("-");
         result.push(V::String(format!("{path}:{line} {symbol}")));
     }
     Ok(V::Array(result))
 }
-pub async fn enclosing(pool: &Pool, group: u64, locations: V) -> Reply {
+pub async fn enclosing(pool: &Pool, src: &Source, position: &V, locations: V) -> Reply {
     let (mut cache, mut result) = (HashMap::new(), vec![]);
     for loc in items(&locations) {
         let uri = loc["uri"].as_str().ok_or("missing reference URI")?;
         if let Entry::Vacant(e) = cache.entry(uri) {
-            let outline = load(pool, group, uri).await;
+            let outline = load(pool, src.group, uri).await;
             e.insert(outline.map(|(_, r)| r).unwrap_or_default());
         }
         let covers = |s: &&V| contains(&s["range"], &loc["range"]);
@@ -224,9 +252,47 @@ pub async fn enclosing(pool: &Pool, group: u64, locations: V) -> Reply {
             let nested = contains(&a["range"], &b["range"]);
             if nested { b } else { a }
         });
+        // Some servers echo the declaration despite includeDeclaration=false.
+        // Only drop the exact selection under the query, never its entire line.
+        if uri == src.uri
+            && best.is_some_and(|s| s["selectionRange"] == loc["range"])
+            && let Some((start, end)) = bounds(&loc["range"])
+            && coord(position).is_some_and(|p| start <= p && p < end)
+        {
+            continue;
+        }
         result.push(json!({"location":loc,"symbol":best}));
     }
     Ok(V::Array(result))
+}
+#[test]
+fn compact_call_locations() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let uri = file_uri(&root.join("src").join("a b.rs")).unwrap();
+    let range = |line: u64| json!({"start":{"line":line,"character":0}});
+    let calls = json!([{"incoming":[
+        {"from":{"uri":uri},"fromRanges":[range(7),range(1),range(7)]},
+        {"from":{"uri":uri},"fromRanges":[range(1),range(5)]},
+        {"from":{"uri":"untitled:other"},"fromRanges":[range(0)]}
+    ]}]);
+    assert_eq!(
+        compact_incoming_calls(root, &calls).unwrap(),
+        json!({"src/a b.rs":[2,6,8],"untitled:other":[1]})
+    );
+    assert_eq!(
+        compact_incoming_calls(root, &json!([{"incoming":[]}])).unwrap(),
+        json!({})
+    );
+    for bad in [
+        json!([]),
+        json!([{"incoming":null}]),
+        json!([{"incoming":[]},{"incoming":[]}]),
+        json!([{"incoming":[{"from":{"uri":uri},"fromRanges":[]}]}]),
+        json!([{"incoming":[{"from":{},"fromRanges":[range(1)]}]}]),
+        json!([{"incoming":[{"from":{"uri":uri},"fromRanges":[range(u64::MAX)]}]}]),
+    ] {
+        assert!(compact_incoming_calls(root, &bad).is_err());
+    }
 }
 #[test]
 fn compact_reference_locations() {

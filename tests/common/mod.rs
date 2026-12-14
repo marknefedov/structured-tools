@@ -429,6 +429,9 @@ pub fn server() {
             "textDocument/references" if !exists("hold") => {
                 assert_eq!(p["position"]["character"], 3);
                 let mut refs = vec![json!({"uri":uri,"range":range(3,4)})];
+                if exists("inline-use") {
+                    refs.push(json!({"uri":uri,"range":range(7,8)}))
+                }
                 if exists("used") {
                     refs.push(json!({"uri":uri,"range":range(10,11)}))
                 }
@@ -514,9 +517,12 @@ pub fn server() {
             "textDocument/prepareCallHierarchy" | "textDocument/prepareTypeHierarchy" => {
                 json!([{"name":"f","data":"opaque"}])
             }
+            "callHierarchy/incomingCalls" => {
+                assert_eq!(p["item"]["data"], "opaque");
+                json!([{"from":{"uri":uri,"name":"caller"},"fromRanges":[range(3,4),range(7,8)]}])
+            }
             "typeHierarchy/supertypes"
             | "typeHierarchy/subtypes"
-            | "callHierarchy/incomingCalls"
             | "callHierarchy/outgoingCalls" => {
                 assert_eq!(p["item"]["data"], "opaque");
                 json!([method])

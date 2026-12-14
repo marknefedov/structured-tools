@@ -218,6 +218,8 @@ impl McpSession {
             if name == "read_symbol" {
                 let symbol = data.as_object_mut().ok_or("invalid symbol reply")?;
                 symbol.retain(|key, _| key == "source");
+            } else if name == "incoming_calls" {
+                data = symbols::compact_incoming_calls(&target_root, &data)?;
             } else {
                 data = symbols::compact_references(&target_root, &data)?;
             }

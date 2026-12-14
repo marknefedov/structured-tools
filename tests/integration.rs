@@ -315,13 +315,34 @@ fn tools(root: &Path) {
     write(root, "pull", "");
     m.tool("restart_language_server", diag.clone());
     assert_eq!(m.tool("diagnostics", diag)[0]["message"], "test");
-    let refs = m.tool("referencing_symbols", full);
+    // The test server ignores includeDeclaration=false, as Jedi can do.
+    assert_eq!(m.tool("referencing_symbols", args.clone()), json!([]));
+    assert_eq!(m.tool("references", args.clone())[0]["range"], range(3, 4));
+    write(root, "inline-use", "");
+    let refs = m.tool("referencing_symbols", full.clone());
     assert_eq!(refs[0]["symbol"]["name"], "f");
     assert_eq!(refs[0]["location"]["uri"], uri(root));
-    assert_eq!(refs[0]["location"]["range"]["start"]["line"], 0);
+    assert_eq!(refs[0]["location"]["range"], range(7, 8));
     let compact = json!(["lib.rs:1 Outer/f"]);
     assert_eq!(m.tool("referencing_symbols", args.clone()), compact);
     assert_eq!(m.tool("referencing_symbols", pos(LIB)), compact);
+    let callers = m.tool("incoming_calls", args.clone());
+    assert_eq!(callers, m.tool("incoming_calls", full));
+    assert_eq!(
+        callers[0]["incoming"][0]["fromRanges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut grouped = pos(LIB);
+    grouped["format"] = json!("compact");
+    assert_eq!(
+        m.tool("incoming_calls", grouped.clone()),
+        json!({"lib.rs":[1]})
+    );
+    grouped["format"] = json!("unexpected");
+    m.error("incoming_calls", grouped, "expected format");
     let queries = "type_definition signature_help document_highlights code_actions";
     for name in queries.split_whitespace() {
         m.tool(name, args.clone());
@@ -355,6 +376,7 @@ fn tools(root: &Path) {
     m.error("safe_delete_symbol", args.clone(), "still referenced");
     assert_eq!(body(), BODY);
     fs::remove_file(root.join("used")).unwrap();
+    fs::remove_file(root.join("inline-use")).unwrap();
     m.tool("safe_delete_symbol", args);
     assert_eq!(body(), "")
 }

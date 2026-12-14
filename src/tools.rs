@@ -34,7 +34,7 @@ catalog! {
     signature_help(path): "textDocument/signatureHelp", 0, "Get signatures at a call site.";
     code_actions(path): "textDocument/codeAction", 0, "List available actions at a range or position across applicable servers. Does not execute commands.";
     type_hierarchy(path): "textDocument/prepareTypeHierarchy", 0, "Get direct supertypes and/or subtypes.";
-    incoming_calls(path): "textDocument/prepareCallHierarchy", 0, "Find direct callers.";
+    incoming_calls(path): "textDocument/prepareCallHierarchy", 0, "Find callers in the active build. Use compact for distinct one-based call lines by file, full for caller names and ranges. Check feature flags for missing calls.";
     outgoing_calls(path): "textDocument/prepareCallHierarchy", 0, "Find direct callees.";
     diagnostics(path): "textDocument/diagnostic", 0, "Get diagnostics for a file or named symbol across applicable primary and auxiliary servers.";
     rename_preview(path, new_name): "textDocument/rename", 0, "Preview a validated workspace rename without writing.";
@@ -60,14 +60,21 @@ pub fn is_dry_run(call: &V) -> bool {
 pub fn list() -> Vec<V> {
     TOOLS.iter().copied().map(schema).collect()
 }
-fn has_format(name: &str) -> bool {
-    matches!(name, "read_symbol" | "referencing_symbols")
+fn default_format(name: &str) -> Option<Key> {
+    match name {
+        "read_symbol" | "referencing_symbols" => Some("compact"),
+        "incoming_calls" => Some("full"),
+        _ => None,
+    }
 }
 pub fn compact_output(name: &str, args: &V) -> Result<bool> {
     let Some(format) = args.get("format") else {
-        return Ok(has_format(name));
+        return Ok(default_format(name) == Some("compact"));
     };
-    ensure!(has_format(name), "{name} does not support format");
+    ensure!(
+        default_format(name).is_some(),
+        "{name} does not support format"
+    );
     match format.as_str() {
         Some("compact") => Ok(true),
         Some("full") => Ok(false),
@@ -99,20 +106,19 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
         _ if req.contains(&"name") => json!({
             "name":text("Unique symbol name or parent/child path (prefix / for full path).")}),
         _ => json!({
-            "name":text("Unique name or parent/child path (prefix / for full path). Provide either 'name' OR both 'line' and 'character'."),
-            "line":num("Zero-based line. Provide with 'character' instead of 'name'."),
-            "character":num("Zero-based UTF-16 column. Provide with 'line' instead of 'name'.")}),
+            "name":text("Unique name or parent/child (/ for exact path), or supply line and character instead."),
+            "line":num("Zero-based line."),
+            "character":num("Zero-based UTF-16 column.")}),
     };
-    p["root"] = text("Optional project root directory when working across multiple repositories.");
+    p["root"] = text("Project root override.");
     if name != "restart_language_server" {
-        p["path"] = text("File path (absolute recommended, or relative to project root).");
+        p["path"] = text("Absolute or project-relative file path.");
         if name != "status" {
-            p["server"] =
-                text("Optional language server name (call status to see available servers).");
+            p["server"] = text("Language server override. See status.");
         }
     }
-    if has_format(name) {
-        p["format"] = json!({"type":"string","enum":["compact","full"],"default":"compact"});
+    if let Some(default) = default_format(name) {
+        p["format"] = json!({"type":"string","enum":["compact","full"],"default":default});
     }
     if req.contains(&"content") {
         p["content"] = text("Literal replacement or inserted text.");
@@ -331,7 +337,7 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
         return edits::apply(pool, src, data, preview, started, version, guard).await;
     }
     if name == "referencing_symbols" {
-        return symbols::enclosing(pool, src.group, data).await;
+        return symbols::enclosing(pool, src, &start, data).await;
     }
     if steps.is_empty() {
         return Ok(data);
@@ -533,8 +539,16 @@ fn contracts_and_encodings() {
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
         let name = t["name"].as_str().unwrap();
         let format = &t["inputSchema"]["properties"]["format"];
-        if matches!(name, "read_symbol" | "referencing_symbols") {
-            assert_eq!(format["default"], "compact");
+        if matches!(
+            name,
+            "read_symbol" | "referencing_symbols" | "incoming_calls"
+        ) {
+            let default = if name == "incoming_calls" {
+                "full"
+            } else {
+                "compact"
+            };
+            assert_eq!(format["default"], default);
             assert_eq!(format["enum"], json!(["compact", "full"]));
         } else {
             assert!(format.is_null(), "{name}");

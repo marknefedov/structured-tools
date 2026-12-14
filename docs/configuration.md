@@ -68,7 +68,7 @@ backslash in JSON strings.
   "extra_paths": ["/opt/lsp/bin"],
   "servers": {
     "rust-analyzer": {
-      "initialization_options": { "cargo": { "features": "all" } }
+      "initialization_options": { "cargo": { "features": [] } }
     },
     "my-sql": {
       "command": ["postgres-language-server", "lsp-proxy"],
@@ -80,6 +80,33 @@ backslash in JSON strings.
   }
 }
 ```
+
+### Cargo features
+
+rust-analyzer can miss calls in modules excluded by the current build.
+For headless MCP, set `cargo.features` in the rust-analyzer entry above.
+Choose the features for the project you are inspecting. For example, the
+[Bevy benchmark](benchmarks.md) used the following initialization options.
+
+```json
+{
+  "cargo": {
+    "features": [
+      "bevy_dev_tools/bevy_ci_testing",
+      "bevy_dev_tools/screenrecording",
+      "bevy_pbr/meshlet",
+      "bevy_anti_alias/dlss"
+    ]
+  }
+}
+```
+
+Use a project-specific user config via `STRUCTURED_TOOLS_CONFIG` to avoid
+applying these names to unrelated workspaces. Reconnect all clients to
+reload it. If an editor starts the server, configure the features there.
+The [rust-analyzer setting](https://rust-analyzer.github.io/book/configuration.html#rust-analyzercargofeatures)
+also accepts `"all"`. Some features conflict. In the tested Bevy revision,
+enabling `force_disable_dlss` alongside `dlss` excludes the DLSS module.
 
 ## Top-level fields
 

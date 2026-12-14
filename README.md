@@ -168,6 +168,15 @@ Bevy's `App::is_plugin_added` behind disabled features. Enabling
 rust-analyzer restored both calls. In a separate Bevy rerun, Astra scored
 8/8 with each JSON format.
 
+### Finding call sites
+
+For file paths and line numbers, try [`incoming_calls` with compact output](docs/mcp.md#call-lines-by-file).
+In a [32-question follow-up](docs/benchmarks.md), grouping calls by file
+used **49.2% fewer evidence tokens** than compact references (4,106 vs.
+8,082). With both formats, Astra scored 28/32 under default Cargo features
+and 32/32 after enabling the features that covered seven missing Bevy calls.
+Use full output when you need caller names or exact ranges.
+
 ## Documentation
 
 | Guide | What it covers |

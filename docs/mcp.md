@@ -120,14 +120,35 @@ Where a tool requires a **Target**, choose one way to identify the symbol.
 | `signature_help` | `path`, Target | Parameter signatures at a call site. |
 | `document_highlights` | `path`, Target | File-local occurrences (read/write kinds when provided by the server). |
 | `type_hierarchy` | `path`, Target, optional `direction` (`"both"` default \| `"supertypes"` \| `"subtypes"`) | Direct supertypes and/or subtypes. |
-| `incoming_calls` | `path`, Target | Direct callers for each prepared call-hierarchy item. |
+| `incoming_calls` | `path`, Target, optional `format` | Caller details by default, or [call lines by file](#call-lines-by-file). |
 | `outgoing_calls` | `path`, Target | Direct callees for each prepared call-hierarchy item. |
 
-This call uses a hierarchical name to find callers of `Group::attach`.
+### Call lines by file
+
+Use `incoming_calls` with `"format":"compact"` to see which files and lines
+call a function. For example, to find calls to `Group::attach`, send
 
 ```json
-{"name": "incoming_calls", "arguments": {"path": "src/mux/group.rs", "name": "impl Group/attach"}}
+{"name":"incoming_calls","arguments":{"path":"src/mux/group.rs","name":"impl Group/attach","format":"compact"}}
 ```
+
+On this checkout, rust-analyzer reported six call lines in two files.
+
+```json
+{"src/mux/group.rs":[1077,1116,1144],"src/mux/mod.rs":[263,288,320]}
+```
+
+Each list contains sorted, distinct **one-based** start lines. Two calls on
+one line share an entry. Paths use the same rules as compact references.
+An empty caller list returns `{}`. The default `"format":"full"` preserves
+caller names, ranges and separate targets. Use it for ambiguous targets or
+if the server supplies callers without ranges.
+
+When a server lacks call hierarchy support, try `referencing_symbols` and
+inspect candidate lines. References can include imports and non-call uses.
+Both tools depend on the active build. If you expect callers behind a Rust
+feature flag, check the [Cargo features](configuration.md#cargo-features)
+and search the source before concluding there are none.
 
 ## Diagnostics and code actions
 
