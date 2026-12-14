@@ -228,23 +228,44 @@ pub fn compact_incoming_calls(root: &Path, hierarchy: &V) -> Reply {
         [] => return Err("no call hierarchy target. Try referencing_symbols".into()),
         _ => return Err("multiple call hierarchy targets. Use full format".into()),
     };
-    compact_callers(root, &target["incoming"])
+    Ok(compact_callers(root, &target["incoming"])?.0)
 }
-pub(crate) fn compact_callers(root: &Path, incoming: &V) -> Reply {
+// A repeated range is common with multiple server targets. Only distinct
+// start columns on the same line count as separate positions.
+pub(crate) fn compact_callers(root: &Path, incoming: &V) -> Result<(V, V)> {
     let callers = incoming
         .as_array()
         .ok_or("no incoming call data. Try referencing_symbols")?;
-    let mut files = BTreeMap::<String, BTreeSet<u64>>::new();
+    let mut files = BTreeMap::<String, BTreeSet<(u64, Option<u64>)>>::new();
     for caller in callers {
         let uri = string(&caller["from"], "uri")?;
         let ranges = items(&caller["fromRanges"]);
         ensure!(!ranges.is_empty(), "missing call ranges. Use full format");
         let lines = files.entry(display_path(root, uri)).or_default();
         for range in ranges {
-            lines.insert(display_line(range)?);
+            lines.insert((display_line(range)?, range["start"]["character"].as_u64()));
         }
     }
-    Ok(serde_json::to_value(files)?)
+    let mut calls = json!({});
+    let mut multiple = json!({});
+    for (file, positions) in files {
+        let mut lines = Vec::new();
+        let mut columns = 0;
+        for (line, column) in positions {
+            if lines.last() != Some(&line) {
+                lines.push(line);
+                columns = 0;
+            }
+            if column.is_some() {
+                columns += 1;
+                if columns > 1 {
+                    multiple[&file][line.to_string()] = json!(columns);
+                }
+            }
+        }
+        calls[file] = json!(lines);
+    }
+    Ok((calls, multiple))
 }
 /// Accept both Location and LocationLink. Keep a null result distinct
 /// from an explicit empty list of locations.
@@ -309,6 +330,19 @@ pub async fn enclosing(pool: &Pool, src: &Source, position: &V, locations: V) ->
     }
     Ok(V::Array(result))
 }
+#[test]
+fn distinct_call_positions() {
+    let range = |column| json!({"start":{"line":8,"character":column}});
+    let from = json!({"uri":"untitled:other"});
+    let input = json!([
+        {"from":from,"fromRanges":[range(10),range(2),range(2)]},
+        {"from":from,"fromRanges":[range(10),range(17),{"start":{"line":8}},{"start":{"line":10}}]}
+    ]);
+    let (lines, multiple) = compact_callers(Path::new("."), &input).unwrap();
+    assert_eq!(lines, json!({"untitled:other":[9,11]}));
+    assert_eq!(multiple, json!({"untitled:other":{"9":3}}));
+}
+
 #[test]
 fn compact_call_locations() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

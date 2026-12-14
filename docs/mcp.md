@@ -231,6 +231,14 @@ Group up to 32 unique names by defining file. Use `names` in place of
 batch shares one outline, one deadline and one optional disk scan. Up to
 two hierarchy lookups run concurrently.
 
+When the server reports distinct start columns on one line, the batch
+also returns `multiple` with the position count for that line. For
+example, `{"calls":{"file.cpp":[9,11]},"multiple":{"file.cpp":{"9":2}}}`
+represents three start positions across two lines. Repeated reports of
+the same position count once. This reflects the server's ranges. Macro
+expansions, missing columns and incomplete indexes can obscure actual
+expressions. Single-name, coordinate and summary output stay line-based.
+
 ```json
 {"name":"incoming_calls","arguments":{"path":"src/symbols.rs","names":["resolve_rows","selection"],"within":"src","summary":true}}
 ```

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Search distinctive names once. Use read_symbol(context=true) for behavior. For ambiguous callers use incoming_calls with names. Inspect review.possible omissions, review.check suspect hits and scan gaps (search_within if present). Avoid duplicate searches. After edits inspect feedback, check diffs and run tests.";
+pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Use shell for local work. For shared names start with incoming_calls(names). Multiple positions per line appear in multiple. Verify only uncertain sites and scan gaps. Keep verification on for incomplete indexes. After edits inspect feedback, check diffs and run tests.";
 
 pub struct Options {
     pub batch: bool,
@@ -92,6 +92,12 @@ impl Options {
         for row in rows.values_mut() {
             if let Some(calls) = row.get_mut("calls") {
                 self.filter(calls);
+            }
+            if let Some(multiple) = row.get_mut("multiple") {
+                self.filter(multiple);
+                if multiple.as_object().is_some_and(|files| files.is_empty()) {
+                    row.as_object_mut().unwrap().remove("multiple");
+                }
             }
         }
         let report = if verify {
@@ -197,12 +203,16 @@ async fn lookup(pool: &Pool, src: &Source, outline: &[Value], name: &str) -> Rep
     let incoming = src
         .request(pool, "callHierarchy/incomingCalls", json!({"item":item}))
         .await?;
-    let lines = symbols::compact_callers(&pool.root, &incoming)?;
+    let (lines, multiple) = symbols::compact_callers(&pool.root, &incoming)?;
     let declaration = position["line"]
         .as_u64()
         .and_then(|n| n.checked_add(1))
         .ok_or("invalid declaration")?;
-    Ok(json!({"declaration":declaration,"calls":lines}))
+    let mut row = json!({"declaration":declaration,"calls":lines});
+    if multiple.as_object().is_some_and(|files| !files.is_empty()) {
+        row["multiple"] = multiple;
+    }
+    Ok(row)
 }
 
 /// The same read-only operation for agents with a shell but no MCP client.
@@ -390,6 +400,30 @@ fn connections(root: &Path, uri: &str, data: Reply, key: &str) -> Value {
             None => format!("{path} {name}"),
         }
     }))
+}
+
+#[test]
+fn filter_multiple_positions_with_callers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let options = Options::parse(
+        root,
+        &json!({"names":["f","g"],"within":"src","exclude_tests":true}),
+        true,
+    )
+    .unwrap();
+    let mut data = json!({
+        "f":{"calls":{"src/lib.rs":[7],"src/test_lib.rs":[9],"examples/use.rs":[1]},
+             "multiple":{"src/lib.rs":{"7":3},"src/test_lib.rs":{"9":2},"examples/use.rs":{"1":4}}},
+        "g":{"calls":{"src/test_lib.rs":[8]},"multiple":{"src/test_lib.rs":{"8":2}}}
+    });
+    options
+        .finish(root, Path::new("src/lib.rs"), &mut data, false)
+        .unwrap();
+    assert_eq!(
+        data["f"],
+        json!({"calls":{"src/lib.rs":[7]},"multiple":{"src/lib.rs":{"7":3}}})
+    );
+    assert_eq!(data["g"], json!({"calls":{}}));
 }
 
 #[test]

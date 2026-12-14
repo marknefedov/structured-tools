@@ -244,10 +244,78 @@ assignment used a warm index. These are exploratory runs on two tasks
 with easily searchable names. There is no demonstrated agent accuracy
 gain or general repository-size threshold here.
 
+### Repeated comparison on two more Godot reviews
+
+**The compact result became more accurate. The agent still tied shell
+on correctness and spent more tokens in aggregate.** We ran two fresh
+pairs of Astra 6.3 agents per task with the same wrapper, tokenizer and
+limits above. Each agent with access to the revised tools chose to use
+`incoming_calls`. It also ran a shell search. The revised guidance
+suggested starting with a batch for shared names and checking uncertain
+sites and gaps. Both arms got every required call site and behavior
+answer right in all four comparisons.
+
+| Command and result tokens | Shell, first | Optional, first | Shell, repeat | Optional, repeat |
+| --- | ---: | ---: | ---: | ---: |
+| Plane intersections under `modules/` | 3,002 | 3,236 | 2,954 | 3,276 |
+| Basis transforms under `scene/3d/` | 3,803 | 3,241 | 3,133 | 4,358 |
+| Total | 6,805 | 6,477 (−4.8%) | 6,087 | 7,634 (+25.4%) |
+
+The total rose from 12,892 to 14,111 (+9.5%). Time inside commands rose
+from 1.84 to 5.83 seconds with a warm index on a shared machine. These
+are two distinct questions. Repeated runs capture some variation in how
+the agent searches. They cannot establish an effect across repositories,
+models or tasks. In particular, perfect shell scores leave no room to
+demonstrate a gain in final-answer accuracy.
+
+The [probe](../benchmarks/godot.py) includes the reviewed answer keys.
+Count concrete direct calls in tracked `.cpp` and `.h` files, including
+editor code. Exclude declarations, definitions, comments, strings and
+same-named methods on other types.
+
+- `Plane` has four `intersects_ray` calls, three `intersects_segment`
+  calls and no `intersect_3` calls in scope. Only `intersect_3` guards
+  the output write. Ray and segment allow a small negative parameter
+  through `-CMP_EPSILON` and do not clamp the result.
+- `Basis` has eight `inverse` calls on six lines, four `orthonormalized`
+  calls and seven `transposed` calls. All three operate on copies.
+  Transposing `diag(2,3,4)` leaves it unchanged. Inversion produces
+  `diag(1/2,1/3,1/4)`.
+
+To check the Basis counts independently, we added a distinct deprecation
+message to the three declarations in a disposable copy of
+`core/math/basis.h`. GCC 14.2 compiled 21 candidate translation units
+with `-fsyntax-only -Wdeprecated-declarations` and their build flags.
+We counted only diagnostics for those methods under `scene/3d/`.
+GCC identified two separate columns on each of lines 109 and 146 in
+`retarget_modifier_3d.cpp`. The previous compact result represented
+17 of 19 positions. With [multiple](mcp.md#batch-callers) it represented
+19/19. In a warm replay without the optional disk scan, this added 24
+response tokens (203 to 227) and no additional LSP request. The Plane
+response stayed at 130. With background indexing disabled, the first
+batch returned zero in-scope positions on both tasks.
+
+#### Other experiments on the same questions
+
+Each entry below is a single exploratory run. These alternatives were
+part of development and share the same two questions.
+
+| Approach | Plane | Basis | What the agent did |
+| --- | ---: | ---: | --- |
+| Earlier optional tools | 3,828 | 5,457 | Used tools only on Basis |
+| Prototype bundling source and caller snippets | 5,049 | 5,404 | Also searched both trees. We dropped the prototype |
+| Guidance suggesting `verify:false` for indexed builds | 2,676 | 3,246 | Both agents chose shell only |
+| Required first batch with `verify:false` and the warm index | 2,843 | 3,382 | Both agents also checked source |
+
+A required warm batch without the new position counts used 3,210 on
+Basis. All these agents answered correctly. Skipping verification saved
+text in the forced pair compared with the first shell runs. It can hide
+omissions during indexing, so verification remains on by default.
+
 ### What clangd found
 
 The [Godot probe](../benchmarks/godot.py) grades the complete sets of
-method, path and line triples and checks rename spans and replacement
+method, path and line triples, position counts, rename spans and replacement
 text including duplicates. Hints receive separate scores. The earlier
 [nine checks](#language-server-checks) are useful smoke tests. In a
 synthetic negative control all nine passed despite a missing caller, an
@@ -641,8 +709,8 @@ respectively. First queries with existing build artifacts took 40.63 and
 
 With contextual reads, batch queries, extraction and shorter field descriptions,
 the 25-tool catalog including edit feedback takes 4,456 tokens. The initial
-agent catalog takes 1,342 (11.8% below v0.3.0). The new initialization instructions add 69
-tokens in static mode or 76 in agent mode, measured separately.
+agent catalog takes 1,342 (11.8% below v0.3.0). The new initialization instructions add 60
+tokens in static mode or 67 in agent mode, measured separately.
 
 We also tested a small project per language with two calling files, an
 unrelated symbol of the same name and a string containing the name. After

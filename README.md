@@ -207,7 +207,10 @@ registrations. The source check flagged all four. Astra answered both
 review tasks correctly with either workflow. In the final pair, optional
 tools used **7.7% less** command and result text on the five-method review
 and **47.5% more** on the shared-name review. Each comparison is one run
-per workflow.
+per workflow. In [four more paired runs](docs/benchmarks.md#repeated-comparison-on-two-more-godot-reviews)
+across two other Godot reviews, both workflows answered correctly.
+Optional tools used **9.5% more** text overall, even though the compact
+result now captures all 19 compiler-confirmed Basis call positions.
 
 [Context and resource checks](docs/benchmarks.md#context-and-resource-checks)
 found the same 32 of 35 known callers in seven repositories with a

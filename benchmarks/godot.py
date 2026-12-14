@@ -58,17 +58,57 @@ SHARED = {
 }
 
 
+# Repeated line numbers in the answer key represent distinct expressions.
+# GCC warnings on specially marked Basis declarations verified the counts.
+BASIS = {
+    "inverse": {
+        "scene/3d/lightmap_gi.cpp": [1184, 1452],
+        "scene/3d/retarget_modifier_3d.cpp": [109, 109, 146, 146, 157],
+        "scene/3d/voxelizer.cpp": [412],
+    },
+    "orthonormalized": {
+        "scene/3d/convert_transform_modifier_3d.cpp": [472],
+        "scene/3d/cpu_particles_3d.cpp": [1239],
+        "scene/3d/mesh_instance_3d.cpp": [824],
+        "scene/3d/retarget_modifier_3d.cpp": [400],
+    },
+    "transposed": {
+        "scene/3d/lightmap_gi.cpp": [1184],
+        "scene/3d/physics/vehicle_body_3d.cpp": [622, 628, 643, 863],
+        "scene/3d/retarget_modifier_3d.cpp": [402],
+        "scene/3d/voxelizer.cpp": [412],
+    },
+}
+PLANE = {
+    "intersects_ray": {
+        "modules/navigation_3d/editor/navigation_link_3d_gizmo_plugin.cpp": [231],
+        "modules/navigation_3d/editor/navigation_obstacle_3d_editor_plugin.cpp": [
+            454,
+            493,
+            671,
+        ],
+    },
+    "intersects_segment": {
+        PHYSICS + "/godot_shape_3d.cpp": [130],
+        "modules/gridmap/editor/grid_map_editor_plugin.cpp": [469],
+        "modules/navigation_3d/3d/nav_mesh_queries_3d.cpp": [1272],
+    },
+    "intersect_3": {},
+}
+
+
 def locations(rows):
-    return {
+    return Counter(
         (name, path, line)
         for name, files in rows.items()
         for path, lines in files.items()
         for line in lines
-    }
+    )
 
 
 def score(expected, keys, data, review):
-    truth = locations(expected)
+    expected_counts = locations(expected)
+    truth = set(expected_counts)
     errors = {
         name: data.get(key, {}).get("error", "missing result")
         for name, key in keys.items()
@@ -76,9 +116,21 @@ def score(expected, keys, data, review):
     }
     for unknown in data.keys() - set(keys.values()):
         errors[unknown] = "unexpected result"
-    actual = locations(
+    counts = locations(
         {name: data[key]["calls"] for name, key in keys.items() if name not in errors}
     )
+    actual = set(counts)
+    for (name, _, _), occurrences in counts.items():
+        if occurrences != 1:
+            errors[name] = "duplicate call line"
+    for name, key in keys.items():
+        for path, lines in data.get(key, {}).get("multiple", {}).items():
+            for line, count in lines.items():
+                site = (name, path, int(line))
+                if site not in actual or type(count) is not int or count < 2:
+                    errors[name] = "invalid multiple entry"
+                else:
+                    counts[site] = count
 
     def suggestions(kind):
         result = set()
@@ -99,7 +151,15 @@ def score(expected, keys, data, review):
         "flagged_extra": len(checks & extra),
         "other_checks": sorted(checks - extra),
         "missing": sorted(missing),
-        "exact": not errors and actual == truth,
+        "expected_positions": expected_counts.total(),
+        "matched_positions": (expected_counts & counts).total(),
+        "extra_positions": (counts - expected_counts).total(),
+        "wrong_counts": sorted(
+            (*site, expected_counts[site], counts[site])
+            for site in truth & actual
+            if counts[site] != expected_counts[site]
+        ),
+        "exact": not errors and counts == expected_counts,
         "errors": errors,
         "suggested_missing": len(hints & missing),
         "other_suggestions": sorted(hints - missing),
@@ -195,6 +255,8 @@ def run(proc, root, passes, warmup):
             ("collision", "AABB::", COLLISION),
             ("rename", "AABB::", {}),
             ("shared", "AABB::", SHARED),
+            ("plane", "", PLANE),
+            ("basis", "", BASIS),
         ]:
             keys = {name: prefix + name for name in expected}
             args = {
@@ -207,6 +269,10 @@ def run(proc, root, passes, warmup):
                 args["within"] = PHYSICS
             if label == "shared":
                 args["exclude_tests"] = True
+            if label == "plane":
+                args.update(path="core/math/plane.cpp", within="modules")
+            if label == "basis":
+                args.update(path="core/math/basis.cpp", within="scene/3d")
             tool = "incoming_calls"
             if label == "rename":
                 tool = "rename_preview"

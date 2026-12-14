@@ -29,6 +29,23 @@ class GraderTests(unittest.TestCase):
         self.assertEqual(result["other_suggestions"], [("axis", "file.cpp", 5)])
         self.assertFalse(score(truth, keys, {}, hints)["exact"])
 
+    def test_distinct_calls_on_one_line(self):
+        keys = {"axis": "axis"}
+        truth = {"axis": {"file.cpp": [2, 2, 3]}}
+        row = {"axis": {"calls": {"file.cpp": [2, 3]}}}
+        result = score(truth, keys, row, {})
+        self.assertEqual(result["found"], 2)
+        self.assertEqual(result["matched_positions"], 2)
+        self.assertFalse(result["exact"])
+        duplicate = {"axis": {"calls": {"file.cpp": [2, 2, 3]}}}
+        self.assertFalse(score(truth, keys, duplicate, {})["exact"])
+        row["axis"]["multiple"] = {"file.cpp": {"2": 2}}
+        self.assertTrue(score(truth, keys, row, {})["exact"])
+        row["axis"]["multiple"] = {"file.cpp": {"3": 2}}
+        self.assertFalse(score(truth, keys, row, {})["exact"])
+        row["axis"]["multiple"] = {"file.cpp": {"2": 2, "99": 2}}
+        self.assertFalse(score(truth, keys, row, {})["exact"])
+
     def test_rename_checks_spans_text_and_multiplicity(self):
         name = "get_longest_axis_index"
         sites = {
