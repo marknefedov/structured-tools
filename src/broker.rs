@@ -30,7 +30,7 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
     #[cfg(not(unix))]
     fs::create_dir_all(&dir)?;
     let mut h = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(&(root, VERSION, 6), &mut h);
+    std::hash::Hash::hash(&(root, VERSION, 8), &mut h);
     Ok(dir.join(format!("{:016x}.addr", std::hash::Hasher::finish(&h))))
 }
 fn connect(path: &Path) -> Result<TcpStream> {

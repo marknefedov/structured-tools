@@ -23,7 +23,8 @@ fn limit(key: &str, fallback: u64, max: u64) -> Duration {
     let v = std::env::var(key).ok().and_then(|v| v.parse().ok());
     Duration::from_secs(v.filter(|v| (1..=max).contains(v)).unwrap_or(fallback))
 }
-fn request_limit() -> Duration {
+pub(crate) const INDEXING: &str = "workspace still indexing, retry shortly";
+pub(crate) fn request_limit() -> Duration {
     limit("STRUCTURED_TOOLS_TIMEOUT_SECS", 40, 90)
 }
 pub(super) fn array(v: &Value) -> &[Value] {
@@ -131,7 +132,40 @@ enum Callback {
     Server(Value, String, Value),
     Edit(Reply<Value>, Vec<String>, Guard),
 }
-struct Read(Reply<(Value, i64)>, u64, String, i64, Instant, bool, bool);
+struct Read {
+    reply: Reply<(Value, i64)>,
+    rev: u64,
+    uri: String,
+    ver: i64,
+    deadline: Instant,
+    single: bool,
+    push: bool,
+    fresh: Option<Instant>,
+    empty_at: Option<Instant>,
+}
+impl Read {
+    fn accepts(&mut self, params: &Value) -> bool {
+        if !self.push {
+            return false;
+        }
+        let Some(opened) = self.fresh else {
+            return true;
+        };
+        if !params["version"].is_null()
+            || !params["diagnostics"].as_array().is_some_and(Vec::is_empty)
+        {
+            return true;
+        }
+        // A versionless clear from didClose can arrive just after the next
+        // didOpen. Ignore it. Later empty reports can precede semantic
+        // diagnostics, so give the server a short window to replace them.
+        let now = Instant::now();
+        if now.duration_since(opened) >= Duration::from_millis(100) {
+            self.empty_at = Some(now + Duration::from_millis(150));
+        }
+        false
+    }
+}
 struct Waiter(Source, Reply<Source>, bool, Instant);
 
 pub(super) struct Group {
@@ -583,8 +617,10 @@ impl Group {
                 if ok {
                     if open {
                         self.diagnostics.insert(key.clone(), msg.clone());
-                        let f = |(&id, r): (&Id, &Read)| (r.5 && r.2 == key).then_some(id);
-                        for id in self.reads.iter().filter_map(f).collect::<Vec<_>>() {
+                        let f = |(&id, r): (&Id, &mut Read)| {
+                            (r.uri == key && r.accepts(&msg["params"])).then_some(id)
+                        };
+                        for id in self.reads.iter_mut().filter_map(f).collect::<Vec<_>>() {
                             self.finish(id, Ok(msg["params"]["diagnostics"].clone()));
                         }
                     }
@@ -897,7 +933,7 @@ impl Group {
             .for_each(|w| _ = w.1.send(Err(reason.into())));
         self.reads
             .drain()
-            .for_each(|(_, r)| _ = r.0.send(Err(reason.into())));
+            .for_each(|(_, r)| _ = r.reply.send(Err(reason.into())));
     }
     pub fn prepare(&mut self, source: Source, outline: bool) -> Wait<Source> {
         self.last_used = Instant::now();
@@ -923,7 +959,7 @@ impl Group {
             let res = if !ready {
                 Err("language server initialization timed out".into())
             } else if indexing && !outline {
-                Err("workspace still indexing, retry shortly".into())
+                Err(INDEXING.into())
             } else if now >= deadline {
                 Err("language server warmup timed out".into())
             } else if !revisions.valid(src.revision, Some(&src.uri)) {
@@ -974,30 +1010,51 @@ impl Group {
         let ver = self.versions.get(&uri).and_then(Value::as_i64).unwrap_or(0);
         let prov = &self.result.as_ref().unwrap()["capabilities"]["diagnosticProvider"];
         let push = q.method == "textDocument/diagnostic" && !prov.is_object() && prov != true;
-        let r = Read(reply, rev, uri.clone(), ver, dl, push, single);
+        let fresh = (push && q.fresh_diagnostics && self.temporary.contains_key(&uri))
+            .then_some(self.last_used);
+        let r = Read {
+            reply,
+            rev,
+            uri: uri.clone(),
+            ver,
+            deadline: dl,
+            single,
+            push,
+            fresh,
+            empty_at: None,
+        };
         self.reads.insert(id, r);
         if !push {
             let m = json!({"jsonrpc":"2.0","id":id,"method":q.method,"params":q.params});
             self.out.send(m);
-        } else if let Some(d) = self.diagnostics.get(&uri) {
+        } else if let Some(d) = self.diagnostics.get(&uri)
+            && self.reads.get_mut(&id).unwrap().accepts(&d["params"])
+        {
             self.finish(id, Ok(d["params"]["diagnostics"].clone()));
         }
         rx
     }
     fn finish(&mut self, id: Id, result: Result<Value>) {
-        let Read(reply, rev, uri, ver, _, _, single) = self.reads.remove(&id).unwrap();
+        let Read {
+            reply,
+            rev,
+            uri,
+            ver,
+            single,
+            ..
+        } = self.reads.remove(&id).unwrap();
         self.last_used = Instant::now();
         let ok = self.valid(rev, single.then_some(uri.as_str()));
         let out = ok.then(|| result.map(|v| (v, ver)));
         _ = reply.send(out.unwrap_or_else(|| Err(CHANGED.into())));
-        if !self.reads.values().any(|q| q.2 == uri) && self.temporary.remove(&uri).is_some() {
+        if !self.reads.values().any(|q| q.uri == uri) && self.temporary.remove(&uri).is_some() {
             self.close(&uri, &json!(uri));
         }
     }
     fn cancel(&mut self, pred: impl Fn(&Read) -> bool) {
         let f = |(&id, r): (&Id, &Read)| pred(r).then_some(id);
         for id in self.reads.iter().filter_map(f).collect::<Vec<_>>() {
-            let err = if self.reads[&id].5 {
+            let err = if self.reads[&id].push {
                 "server did not publish diagnostics before timeout"
             } else {
                 self.out.notify("$/cancelRequest", json!({"id":id}));
@@ -1008,7 +1065,7 @@ impl Group {
     }
     fn release(&mut self, key: &str) {
         if self.temporary.contains_key(key) {
-            self.cancel(|r| r.2 == key);
+            self.cancel(|r| r.uri == key);
         }
     }
     pub fn notify_watched_files(&mut self, files: &[String]) {
@@ -1028,7 +1085,15 @@ impl Group {
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
         self.flush();
-        self.cancel(|r| r.0.is_closed() || now >= r.4);
+        self.cancel(|r| r.reply.is_closed() || now >= r.deadline);
+        let settled = self
+            .reads
+            .iter()
+            .filter_map(|(&id, r)| r.empty_at.is_some_and(|at| now >= at).then_some(id))
+            .collect::<Vec<_>>();
+        for id in settled {
+            self.finish(id, Ok(json!([])));
+        }
         self.fail_callbacks(|_, d| d.is_some_and(|t| now >= t));
         let exp = |_: &Id, r: &mut Pending| r.4.is_some_and(|t| t.elapsed().as_secs() >= 300);
         for (n, r) in self.requests.extract_if(.., exp) {
@@ -1248,6 +1313,7 @@ mod tests {
             params: json!({}),
             source: source(&g, None),
             timeout: None,
+            fresh_diagnostics: false,
         });
         other.client(7, open("changed"));
         g.reply(json!({"id":g.next,"result":"stale"}));
@@ -1255,6 +1321,32 @@ mod tests {
         g.last_used -= Duration::from_secs(700);
         assert!(!g.tick());
     }
+    #[test]
+    fn versionless_feedback_waits_for_semantic_results() {
+        let (mut g, _up, _rx) = group(true);
+        let push = |rows: Value| json!({"method":"textDocument/publishDiagnostics","params":{"uri":URI,"diagnostics":rows}});
+        for findings in [json!([{"message":"type mismatch"}]), json!([])] {
+            let mut query = source(&g, None).query("textDocument/diagnostic", json!({}), None);
+            query.fresh_diagnostics = true;
+            let mut reply = g.query(query);
+            let id = g.next;
+            g.server(push(json!([])));
+            assert!(g.reads[&id].empty_at.is_none());
+            g.reads.get_mut(&id).unwrap().fresh = Some(Instant::now() - Duration::from_secs(1));
+            g.server(push(json!([])));
+            assert!(g.reads[&id].empty_at.is_some());
+            assert!(reply.try_recv().is_err());
+            if findings == json!([]) {
+                g.reads.get_mut(&id).unwrap().empty_at = Some(Instant::now());
+                g.tick();
+            } else {
+                g.server(push(findings.clone()));
+            }
+            assert_eq!(reply.try_recv().unwrap().unwrap().0, findings);
+            assert!(g.temporary.is_empty());
+        }
+    }
+
     #[test]
     fn queue_and_request_limits() {
         let (mut g, mut up, mut rx) = group(true);

@@ -5,6 +5,7 @@ use crate::registry::{self, Registry};
 use crate::{Result, broker, error};
 pub use agent::Pool;
 use group::{Group, Peer, Revisions};
+pub(crate) use group::{INDEXING, request_limit};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};

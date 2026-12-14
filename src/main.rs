@@ -7,7 +7,9 @@ macro_rules! ensure {
     };
 }
 mod broker;
+mod calls;
 mod edits;
+mod feedback;
 mod lsp;
 mod mux;
 mod registry;
@@ -22,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, process::ExitCode};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools --agent\nStart MCP with on-demand tools and 120 seconds of broker reuse between agents.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
+const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools --agent\nStart MCP with on-demand tools and 120 seconds of broker reuse between agents.\n\nstructured-tools calls FILE NAME... [--within DIR] [--exclude-tests] [--summary] [--no-verify]\nFind declarations and direct callers. Output JSON with optional review hints.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct Error(String);
@@ -74,6 +76,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     };
     match (first.to_str(), rest) {
         (Some("--agent"), []) => return run_mcp(true),
+        (Some("calls"), _) => return calls::cli(rest),
         (Some("shim"), _) => return shim::run_cli(rest),
         (Some("lsp"), [d, c @ ..]) if d == "--" && !c.is_empty() => return mux::proxy(c.to_vec()),
         (Some("lsp"), _) => return Err("expected lsp -- SERVER [ARGS...]".into()),
@@ -234,32 +237,48 @@ impl McpSession {
         } else if let Some(rel) = rewritten {
             args.insert("path".into(), json!(rel));
         }
+        let options = if name == "incoming_calls" {
+            Some(calls::Options::parse(&target_root, av, compact)?)
+        } else {
+            None
+        };
         // Keep the broker's reply stable for clients sharing a language server.
         let (mut data, failed) =
             self.call_broker(&target_root, json!({"name": name, "arguments": args}))?;
         let mut review = None;
-        if !failed && name == "incoming_calls" {
-            let lines = symbols::compact_incoming_calls(&target_root, &data);
-            if verify
-                && let Ok(lines) = &lines
-                && let Some(path) = av["path"].as_str()
-            {
-                review = review::calls(&target_root, Path::new(path), &data[0]["item"], lines);
+        if failed {
+            return Ok((data, true, None));
+        }
+        if let Some(options) = options {
+            let path = Path::new(tools::string(av, "path")?);
+            if options.batch {
+                review = options.finish(&target_root, path, &mut data, verify)?;
+            } else {
+                let mut lines = symbols::compact_incoming_calls(&target_root, &data);
+                if let Ok(lines) = &mut lines {
+                    options.filter(lines);
+                    if verify {
+                        review =
+                            review::calls(&target_root, path, &data[0]["item"], lines, &options);
+                    }
+                }
+                if compact {
+                    data = lines?;
+                }
             }
-            if compact {
-                data = lines?;
-            }
-        } else if !failed && matches!(name, "rename_preview" | "rename_symbol") {
+        } else if matches!(name, "rename_preview" | "rename_symbol") {
             if let Some(obj) = data.as_object_mut() {
                 review = obj.remove("review");
                 if compact && let Some(Value::Array(files)) = obj.remove("files") {
                     obj.insert("file_count".into(), json!(files.len()));
                 }
             }
-        } else if compact && !failed {
+        } else if compact {
             if name == "read_symbol" {
                 let symbol = data.as_object_mut().ok_or("invalid symbol reply")?;
-                symbol.retain(|key, _| key == "source");
+                symbol.retain(|key, _| key == "source" || key == "context");
+            } else if matches!(name, "implementations" | "references") {
+                data = symbols::compact_locations(&target_root, &data)?;
             } else {
                 data = symbols::compact_references(&target_root, &data)?;
             }
@@ -496,7 +515,10 @@ fn handle(session: &mut McpSession, msg: Value, out: &mut impl Write) -> Result<
             } else {
                 json!({})
             };
-            json!({"protocolVersion": ver, "capabilities": {"tools": caps}, "serverInfo": {"name": "structured-tools", "version": VERSION}})
+            json!({"protocolVersion": ver, "capabilities": {"tools": caps}, "serverInfo": {"name": "structured-tools", "version": VERSION},
+                "instructions": if session.catalog.dynamic() {
+                    format!("{} Use load_tool for additional operations.",calls::GUIDE)
+                } else { calls::GUIDE.to_owned() }})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools": session.catalog.list()}),

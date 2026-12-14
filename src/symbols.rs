@@ -18,7 +18,7 @@ fn flatten(list: &V, parent: &str, out: &mut Vec<V>) {
         flatten(&s["children"], &path, out);
     }
 }
-fn rows(list: &V) -> Vec<V> {
+pub(crate) fn rows(list: &V) -> Vec<V> {
     let mut out = vec![];
     flatten(list, "", &mut out);
     out
@@ -31,7 +31,9 @@ fn matches(s: &V, q: &str) -> bool {
     }
 }
 pub fn resolve(list: &V, target: &str) -> Reply {
-    let list = rows(list);
+    resolve_rows(&rows(list), target)
+}
+pub(crate) fn resolve_rows(list: &[V], target: &str) -> Reply {
     let matches = list.iter().filter(|s| matches(s, target)).take(10);
     let hits: Vec<_> = matches.collect();
     if hits.len() > 1 {
@@ -187,7 +189,7 @@ pub async fn search(p: &Pool, src: Option<Source>, server: Option<&str>, q: &str
     outcome.unwrap_or(Ok(()))?;
     Ok(V::Array(result))
 }
-fn display_path(root: &Path, uri: &str) -> String {
+pub(crate) fn display_path(root: &Path, uri: &str) -> String {
     file_path(uri)
         .and_then(|p| {
             let rel = simplified(&p).strip_prefix(simplified(root)).ok()?;
@@ -211,7 +213,10 @@ pub fn compact_incoming_calls(root: &Path, hierarchy: &V) -> Reply {
         [] => return Err("no call hierarchy target. Try referencing_symbols".into()),
         _ => return Err("multiple call hierarchy targets. Use full format".into()),
     };
-    let callers = target["incoming"]
+    compact_callers(root, &target["incoming"])
+}
+pub(crate) fn compact_callers(root: &Path, incoming: &V) -> Reply {
+    let callers = incoming
         .as_array()
         .ok_or("no incoming call data. Try referencing_symbols")?;
     let mut files = BTreeMap::<String, BTreeSet<u64>>::new();
@@ -226,6 +231,30 @@ pub fn compact_incoming_calls(root: &Path, hierarchy: &V) -> Reply {
     }
     Ok(serde_json::to_value(files)?)
 }
+/// Accept both Location and LocationLink. Keep a null result distinct
+/// from an explicit empty list of locations.
+pub fn compact_locations(root: &Path, data: &V) -> Reply {
+    let rows = match data {
+        V::Null => return Ok(V::Null),
+        V::Object(_) => std::slice::from_ref(data),
+        V::Array(list) => list.as_slice(),
+        _ => return Err("invalid locations".into()),
+    };
+    let mut files = BTreeMap::<String, BTreeSet<u64>>::new();
+    for row in rows {
+        let (uri, range) = if row.get("targetUri").is_some() {
+            (string(row, "targetUri")?, &row["targetSelectionRange"])
+        } else {
+            (string(row, "uri")?, &row["range"])
+        };
+        files
+            .entry(display_path(root, uri))
+            .or_default()
+            .insert(display_line(range)?);
+    }
+    Ok(serde_json::to_value(files)?)
+}
+
 pub fn compact_references(root: &Path, references: &V) -> Reply {
     let rows = references.as_array().ok_or("invalid reference list")?;
     let mut result = Vec::with_capacity(rows.len());
@@ -300,6 +329,13 @@ fn compact_reference_locations() {
     let uri = file_uri(&root.join("src").join("a b.rs")).unwrap();
     let loc =
         |uri: &str, line: u64| json!({"uri":uri,"range":{"start":{"line":line,"character":0}}});
+    let link = json!({"targetUri":uri,"targetSelectionRange":{"start":{"line":2}}});
+    assert_eq!(
+        compact_locations(root, &json!([loc(&uri, 12), link, loc(&uri, 12)])).unwrap(),
+        json!({"src/a b.rs":[3,13]})
+    );
+    assert_eq!(compact_locations(root, &V::Null).unwrap(), V::Null);
+    assert!(compact_locations(root, &json!([{"targetUri":uri}])).is_err());
     let row = json!({"location":loc(&uri, 12),"symbol":{"name_path":"A/f"}});
     let outside = file_uri(&root.with_file_name("other.rs")).unwrap();
     let refs = json!([row, row, {"location":loc(&outside,0),"symbol":null},

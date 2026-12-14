@@ -7,12 +7,12 @@ The symbol tools take inspiration from [Serena](https://oraios.github.io/serena/
 
 ## On-demand tools
 
-With no arguments, `tools/list` always includes all 24 operations. Use
+With no arguments, `tools/list` always includes all 25 operations. Use
 this mode for clients that cache the initial list.
 
 `structured-tools --agent` starts with `find_symbol`, `read_symbol`,
 `incoming_calls`, `referencing_symbols`, `diagnostics`, `rename_symbol`
-and a loader. Its `tool` argument lists the 18 other names. For example,
+and a loader. Its `tool` argument lists the 19 other names. For example,
 to make `definition` available, send these `tools/call` parameters.
 
 ```json
@@ -81,7 +81,7 @@ means unknown. Even an idle server may exclude files from the active build.
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `symbols` | `path` | File symbol hierarchy and ranges. |
-| `read_symbol` | `path`, `name`, optional `format` | Exact source text, with optional symbol metadata. |
+| `read_symbol` | `path`, `name`, optional `format`, `context` | Exact source text, with optional metadata, call relationships and diagnostics. |
 | `find_symbol` | `query`, optional filters below | Matching symbols in a workspace or file. |
 
 `find_symbol` searches the workspace by default. Set `scope` to `"file"` and
@@ -102,7 +102,7 @@ This example finds `Group` and its immediate children in the current repository.
 Both still return JSON. To keep the response shape from v0.2.0, pass
 `"format": "full"` on each call that needs metadata.
 
-`read_symbol` returns just the `source` field, preserving the symbol's exact
+By default, `read_symbol` returns just the `source` field, preserving the symbol's exact
 text. Full results also include its name, name path, kind and ranges.
 
 ```json
@@ -127,6 +127,29 @@ object, request the full result. The following example uses a name target.
 {"name":"referencing_symbols","arguments":{"path":"src/lib.rs","name":"total","format":"full"}}
 ```
 
+### Understand a function
+
+When the question involves behavior across functions, ask for context.
+
+```json
+{"name":"read_symbol","arguments":{"path":"src/edits.rs","name":"extract","context":true}}
+```
+
+The result keeps `source` and adds `context.line` (the declaration),
+`callers` (usage lines when available, otherwise the caller declaration),
+`callees` (declarations) and `diagnostics` intersecting this symbol.
+Lines are one-based. Same-file relationships appear first. Each list
+shows up to 12 items, each up to 200
+characters. A caller shows up to nine call positions. An ellipsis marks
+truncation. Use the individual tools when you need complete ranges.
+
+This query shares one call hierarchy preparation and checks only the
+selected server. Once the source is available, extra queries share a
+four-second budget. Errors appear in the affected field or in
+`hierarchy_error`. An empty list means the server reported no items.
+Use `diagnostics` for auxiliary servers and run tests for behavior.
+Plain reads skip this extra work.
+
 ## Navigation and inspection
 
 Where a tool requires a **Target**, choose one way to identify the symbol.
@@ -140,15 +163,31 @@ Where a tool requires a **Target**, choose one way to identify the symbol.
 | --- | --- | --- |
 | `definition` | `path`, Target | Go to definition. |
 | `type_definition` | `path`, Target | Go to type definition. |
-| `implementations` | `path`, Target | Find implementations. |
-| `references` | `path`, Target | Find all references, including the declaration. |
+| `implementations` | `path`, Target, optional `format` | Find implementations. |
+| `references` | `path`, Target, optional `format` | Find all references, including the declaration. |
 | `referencing_symbols` | `path`, Target, optional `format` | Find references (excluding the declaration) and their enclosing symbols. See [compact symbol results](#compact-symbol-results). |
 | `hover` | `path`, Target | Type signature and documentation at target. |
 | `signature_help` | `path`, Target | Parameter signatures at a call site. |
 | `document_highlights` | `path`, Target | File-local occurrences (read/write kinds when provided by the server). |
 | `type_hierarchy` | `path`, Target, optional `direction` (`"both"` default \| `"supertypes"` \| `"subtypes"`) | Direct supertypes and/or subtypes. |
-| `incoming_calls` | `path`, Target, optional `format`, `verify` | [Call lines by file](#call-lines-by-file) by default, or full caller details. |
+| `incoming_calls` | `path`, Target or `names`, optional `within`, `exclude_tests`, `summary`, `format`, `verify` | [Call lines by file](#call-lines-by-file) by default, or full caller details. |
 | `outgoing_calls` | `path`, Target | Direct callees for each prepared call-hierarchy item. |
+
+### Compact implementation and reference locations
+
+`implementations` and `references` keep the full language-server result
+by default. Use `"format":"compact"` for sorted, distinct one-based lines
+by file. An empty array becomes `{}`. A null result stays null. For
+location links, the line comes from the target selection range. Use full
+results for columns, ranges and multiple hits on the same line.
+
+For example, load `implementations` on demand to find methods satisfying
+an interface. On Go 1.27.5, from the toolchain's `src` directory, query
+`http.Handler.ServeHTTP` with these parameters.
+
+```json
+{"name":"implementations","arguments":{"path":"net/http/server.go","line":89,"character":2,"format":"compact"}}
+```
 
 ### Call lines by file
 
@@ -177,6 +216,56 @@ Both tools depend on the active build. If you expect callers behind a Rust
 feature flag, check the [Cargo features](configuration.md#cargo-features)
 and search the source before concluding there are none.
 
+### Batch callers
+
+Group up to 32 unique names by defining file. Use `names` in place of
+`name` or coordinates. Each row has a one-based `declaration` line and
+`calls` grouped by file, or an `error` for that name. With `summary`,
+`lines` counts distinct file/line pairs and `files` counts paths. The
+batch shares one outline, one deadline and one optional disk scan. Up to
+two hierarchy lookups run concurrently.
+
+```json
+{"name":"incoming_calls","arguments":{"path":"src/symbols.rs","names":["resolve","selection"],"within":"src","summary":true}}
+```
+
+For compact single or batch queries, `within` restricts **callers** to a
+recursive project-relative directory without parent components or symlinks.
+`exclude_tests` skips directories named `test`, `tests`, `__tests__` or
+`testdata` and conventional file names such as `test_*.py`, `*_test.go`,
+`tests.rs`, `*.test.ts` and `*.spec.ts`. Inline test modules can remain.
+The filters apply to the returned locations and disk check. The language
+server may still index the entire workspace.
+
+By default, a second text block reports `review.files_scanned` and flags
+discrepancies. Inspect `possible` for calls the server missed and `check`
+for hits such as a function passed as a callback. For example, an import
+alias can produce this result.
+
+```json
+{"review":{"files_scanned":909,"possible":{"json_script":["django/template/defaultfilters.py:91 return _json_script(value, element_id)"]}}}
+```
+
+The check recognizes common call syntax and some single-line `as` imports.
+It can miss dynamic calls, multiline aliases or unsaved text, and can flag
+examples in strings. Inspect the flagged lines and search any gaps. Use
+`verify:false` when you only need the semantic result.
+
+Shell clients can use the same read-only query without an MCP integration.
+
+```sh
+structured-tools calls src/symbols.rs resolve selection --within src --summary
+```
+
+It prints a JSON object with `results` and optional `review`. Individual
+errors preserve successful rows and set a nonzero exit status. Use
+`--exclude-tests` or `--no-verify` as needed. This command requests no
+extra broker lifetime by default. Set `STRUCTURED_TOOLS_KEEP_WARM_SECS`
+for repeated queries. If rust-analyzer reports ongoing indexing, the
+CLI keeps the connection open and retries that read while the configured
+request timeout permits. For a large cold workspace, try
+`STRUCTURED_TOOLS_TIMEOUT_SECS=90`.
+
 ### Reviewing possible omissions
 
 `incoming_calls`, `rename_preview` and `rename_symbol` can return a second
@@ -187,7 +276,7 @@ An example of the second block follows.
 {"review":{"possible_cfg":{"src/extra.rs":[10,20]}}}
 ```
 
-- On Rust calls with one target and usable ranges, `possible_cfg` lists
+- On single-name or coordinate Rust calls with one target and usable ranges, `possible_cfg` lists
   call-like text absent from the returned lines near a `cfg(feature)`
   attribute or inside a module that appears feature-gated.
 - For renames, including dry runs, the scan looks for the old identifier
@@ -230,9 +319,9 @@ edit ranges to UTF-16.
 
 ## Editing
 
-**Edits apply by default.** Use `rename_preview` to inspect a rename or pass
-`"dry_run": true` to any of the five editing tools to validate and return a
-proposed `WorkspaceEdit` without writing.
+**Extraction previews by default.** Rename, replacement, insertion and deletion
+apply by default. For those operations, pass `"dry_run":true` for a validated
+`WorkspaceEdit` without writing. You can also use `rename_preview`.
 
 ```json
 {"name": "rename_symbol", "arguments": {"path": "src/main.rs", "name": "run", "new_name": "execute", "dry_run": true}}
@@ -240,6 +329,7 @@ proposed `WorkspaceEdit` without writing.
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
+| `extract_function` | `path`, `line`, `end_line`, optional `character`, `end_character`, `preview_id` | Preview a same-file extraction, then apply by ID. |
 | `rename_preview` | `path`, Target, `new_name`, optional `verify` | Return the server's proposed workspace rename without modifying files. |
 | `rename_symbol` | `path`, Target, `new_name`, optional `dry_run`, `format`, `verify` | Apply a workspace rename across existing project files. |
 | `replace_symbol_body` | `path`, `name`, `content`, optional `dry_run` | Replace the full symbol definition, including its signature. |
@@ -248,10 +338,74 @@ proposed `WorkspaceEdit` without writing.
 | `safe_delete_symbol` | `path`, `name`, optional `dry_run` | Require `selectionRange`, a confirmed declaration, no outside references and a clean source scan. |
 
 An applied `rename_symbol` returns a summary such as
-`{"applied":true,"via":"disk","file_count":3}`. Pass `"format":"full"` for
+`{"applied":true,"via":"disk","file_count":3,"feedback":{"checked":3}}`. Pass `"format":"full"` for
 the `files` array of URIs instead of the count. Both preview forms return
 `documentChanges`. See [reviewing possible omissions](#reviewing-possible-omissions)
 for the optional second block.
+
+### Automatic edit feedback
+
+The six tools that write code compare diagnostics before and after applying
+each edit. They use the same language server and prefer the editor's live
+text when it owns the file. The result arrives with the edit response.
+Previews, dry runs and changes made outside these tools skip the check.
+Set `"feedback":false` on a write to skip both diagnostic requests.
+This is independent of `verify`, which controls a text search for omissions.
+
+```json
+{"applied":true,"via":"disk","files":["file:///project/app.go"],"feedback":{"checked":1,"new":["app.go:3 error undefined: broken"]}}
+```
+
+- `checked` counts files for which the server returned both reports.
+  `new` lists errors, warnings and unclassified diagnostics added in those
+  files. Locations use one-based lines. A clean comparison returns only
+  `checked` inside `feedback`.
+- `unchecked` counts changed files without a comparison, including timeouts,
+  outdated editor text and files over budget. If only the second report
+  arrived, `current` lists findings that might predate the edit.
+- The response shows at most six findings across both lists. `omitted` counts
+  additional findings. Messages longer than 180 characters are shortened.
+  Run `diagnostics` for details or to include auxiliary servers.
+
+The broker checks up to four changed files, starting with the target. It
+budgets 4 MiB total using the larger of each file's two sizes. Requests run
+concurrently within each phase, with about 850 ms before the write and
+1.2 s after. Missing feedback never rolls back a successful edit. If
+`applied` is true, inspect the result before attempting further changes.
+
+The comparison matches by file, severity, source, code and message. A line
+shift alone does not count as a new error. Fixing an error and introducing
+an identical one elsewhere in the same file can cancel out. Reports can
+also arrive late or omit compiler errors. Check the diff and run relevant
+builds and tests even when `new` is absent.
+
+### Extract a function
+
+In agent mode, load `extract_function` first. Select complete statements
+using zero-based lines, including the last line. Omitted columns select
+from the first non-whitespace character through the last non-whitespace
+character. Explicit columns use UTF-16, with an exclusive end.
+
+```json
+{"name":"extract_function","arguments":{"path":"cart.go","line":3,"end_line":6}}
+```
+
+Inspect the returned `changes`. Each hunk has a **one-based** original
+`line` and exact `before` and `after` text. To apply, repeat the same
+request with the returned `preview_id` in `arguments`. The server recomputes
+the action. A changed file, range or result invalidates the preview.
+The ID checks freshness. The client's normal edit permissions still apply.
+
+The language server chooses the helper name. Use `rename_symbol` if needed.
+Review the diff, check diagnostics and run relevant tests. Extraction
+preserves existing bugs too, so include a regression test when fixing one.
+
+The tool requires a unique enabled function extraction with plain edits
+to the selected file. It can resolve a deferred action. Commands, snippet
+edits, other files and previews over 64 KiB are rejected. We exercised
+headless gopls and rust-analyzer. The tested TypeScript server returned
+a command, so the tool stopped without executing it. Editor capabilities
+can affect which actions are available.
 
 ### How edits are applied
 
@@ -284,7 +438,7 @@ Each MCP process handles calls sequentially. Separate clients can query the
 same server concurrently. Overlapping requests for a closed file share a
 temporary `didOpen` until the last request finishes.
 
-On headless rust-analyzer, `symbols`, `read_symbol` and file-scoped
+On headless rust-analyzer, `symbols`, plain `read_symbol` and file-scoped
 `find_symbol` can run after initialization. Semantic queries and edits wait
 up to 25 seconds from startup or the start of a subsequent indexing period
 reported through `experimental/serverStatus`. Repeated busy notifications

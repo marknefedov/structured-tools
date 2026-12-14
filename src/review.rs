@@ -1,5 +1,5 @@
 //! Bounded text checks. Matches can flag omissions or veto deletion, never add edits.
-use crate::{edits::Plan, lsp::*, tools::Source};
+use crate::{calls::Options, edits::Plan, lsp::*, tools::Source};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -37,12 +37,18 @@ pub fn edits(root: &Path, plan: &Plan, name: &str) -> Option<Value> {
     scan(root, &path, name, overlay, None)
 }
 
-pub fn calls(root: &Path, path: &Path, item: &Value, lines: &Value) -> Option<Value> {
+pub fn calls(
+    root: &Path,
+    path: &Path,
+    item: &Value,
+    lines: &Value,
+    options: &Options,
+) -> Option<Value> {
     if path.extension()? != "rs" {
         return None;
     }
     let name = item["name"].as_str().unwrap_or_default();
-    scan(root, path, name, HashMap::new(), Some(lines))
+    scan(root, path, name, HashMap::new(), Some((lines, options)))
 }
 
 type Hits = BTreeMap<String, Vec<usize>>;
@@ -181,7 +187,7 @@ fn scan(
     path: &Path,
     name: &str,
     overlay: HashMap<&Path, &str>,
-    calls: Option<&Value>,
+    calls: Option<(&Value, &Options)>,
 ) -> Option<Value> {
     let name = name.strip_prefix("r#").unwrap_or(name);
     let ext = path
@@ -193,28 +199,93 @@ fn scan(
     }
     let rust = ext == "rs";
     let mut report = Report::default();
-    let mut dirs = vec![root.to_owned()];
+    let mut count = 0;
+    (report.partial, report.truncated) = walk(
+        root,
+        path,
+        ext,
+        overlay,
+        calls.map(|(_, o)| o),
+        |p, rel, text, budget| {
+            if !text.contains(name) {
+                return true;
+            }
+            let mut gate = None;
+            let mut offset = 0;
+            for (i, line) in text.split_inclusive('\n').enumerate() {
+                let before = &text[..offset];
+                offset += line.len();
+                let n = i + 1;
+                if !candidate(line, name, calls.is_some()) {
+                    continue;
+                }
+                if let Some(lines) = calls.and_then(|(m, _)| m[rel].as_array())
+                    && lines
+                        .binary_search_by_key(&(n as u64), |v| v.as_u64().unwrap_or_default())
+                        .is_ok()
+                {
+                    continue;
+                }
+                let cfg = rust
+                    && (near_cfg(before)
+                        || (line.trim_start().starts_with("#[cfg(") && line.contains("feature"))
+                        || *gate.get_or_insert_with(|| gated_module(root, p, budget)));
+                if calls.is_some() && !cfg {
+                    continue;
+                }
+                if count >= MAX_LINES {
+                    return false;
+                }
+                let hits = if cfg {
+                    &mut report.possible_cfg
+                } else {
+                    &mut report.remaining
+                };
+                hits.entry(rel.to_owned()).or_default().push(n);
+                count += 1;
+            }
+            true
+        },
+    );
+    report.finish()
+}
+
+// Share a single directory walk, byte budget and time limit across all targets.
+// The callback can stop the scan early when its output limit is reached.
+fn walk(
+    root: &Path,
+    path: &Path,
+    ext: &str,
+    overlay: HashMap<&Path, &str>,
+    options: Option<&Options>,
+    mut visit: impl FnMut(&Path, &str, &str, &mut u64) -> bool,
+) -> (bool, bool) {
+    let mut dirs = vec![
+        options
+            .and_then(|o| o.within.as_ref())
+            .map_or_else(|| root.to_owned(), |p| root.join(p)),
+    ];
+    let mut partial = false;
     let source = root.join(path);
-    let (mut entries, mut budget, mut count) = (0, MAX_BYTES, 0);
+    let (mut entries, mut budget) = (0, MAX_BYTES);
     let deadline = Instant::now() + Duration::from_secs(3);
     while let Some(dir) = dirs.pop() {
         let Ok(list) = fs::read_dir(dir) else {
-            report.partial = true;
+            partial = true;
             continue;
         };
         let first = dirs.len();
         for entry in list {
             entries += 1;
             if entries > MAX_ENTRIES || budget == 0 || Instant::now() >= deadline {
-                report.partial = true;
-                return report.finish();
+                return (true, false);
             }
             let Ok(entry) = entry else {
-                report.partial = true;
+                partial = true;
                 continue;
             };
             let Ok(kind) = entry.file_type() else {
-                report.partial = true;
+                partial = true;
                 continue;
             };
             let p = entry.path();
@@ -234,58 +305,30 @@ fn scan(
             if !kind.is_file() || !related(ext, &p) {
                 continue;
             }
+            let Some(rel) = p
+                .strip_prefix(root)
+                .ok()
+                .and_then(|path| crate::rel_str(path).ok())
+            else {
+                partial = true;
+                continue;
+            };
+            if options.is_some_and(|o| !o.accepts(&rel)) {
+                continue;
+            }
             let disk;
             let text = if let Some(text) = overlay.get(p.as_path()) {
                 *text
             } else {
                 let Some(data) = read(root, &p, &mut budget) else {
-                    report.partial = true;
+                    partial = true;
                     continue;
                 };
                 disk = data;
                 &disk
             };
-            if !text.contains(name) {
-                continue;
-            }
-            let Ok(rel) = crate::rel_str(p.strip_prefix(root).ok()?) else {
-                report.partial = true;
-                continue;
-            };
-            let mut gate = None;
-            let mut offset = 0;
-            for (i, line) in text.split_inclusive('\n').enumerate() {
-                let before = &text[..offset];
-                offset += line.len();
-                let n = i + 1;
-                if !candidate(line, name, calls.is_some()) {
-                    continue;
-                }
-                if let Some(lines) = calls.and_then(|m| m[&rel].as_array())
-                    && lines
-                        .binary_search_by_key(&(n as u64), |v| v.as_u64().unwrap_or_default())
-                        .is_ok()
-                {
-                    continue;
-                }
-                let cfg = rust
-                    && (near_cfg(before)
-                        || (line.trim_start().starts_with("#[cfg(") && line.contains("feature"))
-                        || *gate.get_or_insert_with(|| gated_module(root, &p, &mut budget)));
-                if calls.is_some() && !cfg {
-                    continue;
-                }
-                if count >= MAX_LINES {
-                    report.truncated = true;
-                    return report.finish();
-                }
-                let hits = if cfg {
-                    &mut report.possible_cfg
-                } else {
-                    &mut report.remaining
-                };
-                hits.entry(rel.clone()).or_default().push(n);
-                count += 1;
+            if !visit(&p, &rel, text, &mut budget) {
+                return (partial, true);
             }
         }
         // Visit the source subtree before large sibling trees such as
@@ -295,12 +338,165 @@ fn scan(
             dirs.swap(first + i, last);
         }
     }
-    report.finish()
+    (partial, false)
+}
+
+// Text is only a cross-check. It cannot resolve overloads, imports or build
+// configurations. Keep it separate from the language server's counts.
+fn looks_like_call(line: &str, name: &str) -> bool {
+    if ["#", "//", "*"]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+    {
+        return false;
+    }
+    line.match_indices(name).any(|(i, _)| {
+        let (left, right) = (&line[..i], &line[i + name.len()..]);
+        if left.ends_with(word) || right.starts_with(word) {
+            return false;
+        }
+        let previous = left.split_whitespace().next_back();
+        if matches!(previous, Some("def" | "function" | "func" | "fn" | "class")) {
+            return false;
+        }
+        let rest = right.trim_start();
+        rest.starts_with('(')
+            || rest.starts_with("::<")
+            || rest.starts_with('<') && rest.contains(">(")
+    })
+}
+
+// Common one-line imports such as "from pkg import foo as bar".
+// An alias may also refer to a different module, so only flag candidates.
+fn aliases<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    let mut names = vec![];
+    if !text.contains(" as ") {
+        return names;
+    }
+    for line in text.lines().map(str::trim_start) {
+        if !line.starts_with("from ") && !line.starts_with("import ") && !line.starts_with("use ") {
+            continue;
+        }
+        for (i, _) in line.match_indices(name) {
+            if line[..i].ends_with(word) {
+                continue;
+            }
+            if let Some(after) = line[i + name.len()..].strip_prefix(" as ") {
+                let alias = after.split(|c| !word(c)).next().unwrap_or_default();
+                if !alias.is_empty() && !names.contains(&alias) {
+                    names.push(alias);
+                    if names.len() == 8 {
+                        return names;
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+pub fn batch(
+    root: &Path,
+    path: &Path,
+    rows: &serde_json::Map<String, Value>,
+    options: &Options,
+) -> Option<Value> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let mut targets = vec![];
+    let mut info = json!({});
+    for (key, row) in rows {
+        if let Some(calls) = row.get("calls") {
+            let name = key.rsplit('/').next().unwrap_or_default();
+            let name = name.strip_prefix("r#").unwrap_or(name);
+            if ext.is_empty() || name.is_empty() || !name.chars().all(word) {
+                info["partial"] = json!(true);
+                continue;
+            }
+            targets.push((key, name, calls));
+        }
+    }
+    let mut count = 0;
+    if !targets.is_empty() {
+        let mut scanned = 0;
+        let (partial, truncated) = walk(
+            root,
+            path,
+            ext,
+            HashMap::new(),
+            Some(options),
+            |_, rel, text, _| {
+                scanned += 1;
+                for &(key, name, calls) in &targets {
+                    let lines = crate::tools::items(&calls[rel]);
+                    if lines.is_empty() && !text.contains(name) {
+                        continue;
+                    }
+                    let aliases = aliases(text, name);
+                    for (i, line) in text.lines().enumerate() {
+                        let n = (i + 1) as u64;
+                        let reported = lines
+                            .binary_search_by_key(&n, |v| v.as_u64().unwrap_or_default())
+                            .is_ok();
+                        let line = line.trim();
+                        let found = looks_like_call(line, name)
+                            || aliases.iter().any(|a| looks_like_call(line, a));
+                        if found == reported {
+                            continue;
+                        }
+                        if count >= MAX_LINES {
+                            return false;
+                        }
+                        let kind = if reported { "check" } else { "possible" };
+                        let entries = &mut info[kind][key];
+                        if entries.is_null() {
+                            *entries = json!([]);
+                        }
+                        let snippet: String = line.chars().take(140).collect();
+                        entries
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!(format!("{rel}:{n} {snippet}")));
+                        count += 1;
+                    }
+                }
+                true
+            },
+        );
+        info["files_scanned"] = json!(scanned);
+        if partial {
+            info["partial"] = json!(true);
+        }
+        if truncated {
+            info["truncated"] = json!(true);
+        }
+    }
+    (!info.as_object()?.is_empty()).then_some(info)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn check_calls_and_aliases() {
+        let source = "from a import escape as quote\nuse a::escape as encode;\n";
+        assert_eq!(aliases(source, "escape"), vec!["quote", "encode"]);
+        assert!(looks_like_call("return foo::<u8>();", "foo"));
+        assert!(looks_like_call("foo<T>(arg)", "foo"));
+        for line in [
+            "// foo()",
+            "func foo()",
+            "def foo():",
+            "register(foo)",
+            "notfoo()",
+            "foo_bar()",
+        ] {
+            assert!(!looks_like_call(line, "foo"), "{line}");
+        }
+    }
+
     #[test]
     fn identifiers_and_gates() {
         let src = Source {

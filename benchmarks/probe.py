@@ -122,7 +122,7 @@ def rpc(proc, method, params):
     raise RuntimeError("MCP server disconnected")
 
 
-def probe(proc, project, root, server, passes, structural):
+def probe(proc, project, root, server, passes, structural, context=False):
     default, source, cases = CASES[project]
     server = server or default
     rpc(
@@ -199,6 +199,12 @@ def probe(proc, project, root, server, passes, structural):
         named = {"path": path, "name": name}
         text = (root / path).read_bytes().decode("utf-8").replace("\r\n", "\n")
         replacement = name + "Probe"
+
+        def has_source(data):
+            return (
+                name in data["source"] and data["source"].replace("\r\n", "\n") in text
+            )
+
         checks = [
             ("definition", caller, lambda d: declaration in locations(d)),
             ("references", target, lambda d: {declaration, use} <= set(locations(d))),
@@ -219,13 +225,7 @@ def probe(proc, project, root, server, passes, structural):
                     for s in d
                 ),
             ),
-            (
-                "read_symbol",
-                named,
-                lambda d: (
-                    name in d["source"] and d["source"].replace("\r\n", "\n") in text
-                ),
-            ),
+            ("read_symbol", named, has_source),
             ("hover", target, lambda d: name in json.dumps(d["contents"])),
             (
                 "document_highlights",
@@ -238,6 +238,54 @@ def probe(proc, project, root, server, passes, structural):
                 lambda d: {declaration, use} <= set(edits(d, replacement)),
             ),
         ]
+        if context:
+
+            def full_caller(data):
+                return any(
+                    edge["from"]["uri"] == (root / other).as_uri()
+                    and any(
+                        span["start"]["line"] == use_line - 1
+                        for span in edge["fromRanges"]
+                    )
+                    for target in data
+                    for edge in target.get("incoming") or []
+                )
+
+            def has_caller(data):
+                for row in data["context"].get("callers", []):
+                    if row.startswith(other + ":"):
+                        numbers = row[len(other) + 1 :].split(" ", 1)[0].split(",")
+                        if str(use_line) in numbers:
+                            return True
+                return False
+
+            # Compare a bounded overview with the four independent requests.
+            # Full hierarchy data retains more detail than the overview.
+            checks = [
+                ("read_symbol", named, has_source),
+                (
+                    "incoming_calls",
+                    dict(named, format="full", verify=False),
+                    full_caller,
+                ),
+                (
+                    "outgoing_calls",
+                    named,
+                    lambda d: any(isinstance(t.get("outgoing"), list) for t in d),
+                ),
+                ("diagnostics", named, lambda d: isinstance(d, list)),
+                (
+                    "read_symbol",
+                    dict(named, context=True),
+                    lambda d: (
+                        has_source(d)
+                        and d["context"]["line"] == line
+                        and has_caller(d)
+                        and isinstance(d["context"].get("callees"), list)
+                        and isinstance(d["context"].get("diagnostics"), list)
+                    ),
+                ),
+            ]
         if structural:
             # Check how the broker uses the server's outline. This is a
             # consistency check, not an independent parser for five languages.
@@ -291,10 +339,20 @@ def probe(proc, project, root, server, passes, structural):
                 "tool": tool,
                 "ok": False,
             }
+            if args.get("context"):
+                record["context"] = True
             start = time.monotonic()
             try:
                 data, size = call(tool, **args)
                 record.update(bytes=size, ok=bool(check(data)))
+                if args.get("context"):
+                    info = data["context"]
+                    record.update(
+                        caller=has_caller(data),
+                        declaration=info["line"] == line,
+                        callees=isinstance(info.get("callees"), list),
+                        diagnostics=isinstance(info.get("diagnostics"), list),
+                    )
             except (ValueError, KeyError, TypeError, AttributeError) as err:
                 reason = str(err)
                 if tool == "safe_delete_symbol" and reason.startswith(
@@ -322,7 +380,13 @@ def main():
     parser.add_argument("project", choices=CASES)
     parser.add_argument("root", type=Path)
     parser.add_argument("--server")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--context",
+        action="store_true",
+        help="Compare source, hierarchy and diagnostics with one contextual read",
+    )
+    mode.add_argument(
         "--structural",
         action="store_true",
         help="Run four structural edit dry runs instead of the nine navigation and rename checks",
@@ -340,7 +404,15 @@ def main():
     with subprocess.Popen(
         [args.binary], text=True, encoding="utf-8", stdin=-1, stdout=-1
     ) as proc:
-        probe(proc, args.project, root, args.server, args.passes, args.structural)
+        probe(
+            proc,
+            args.project,
+            root,
+            args.server,
+            args.passes,
+            args.structural,
+            args.context,
+        )
 
 
 if __name__ == "__main__":
