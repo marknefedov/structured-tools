@@ -100,15 +100,11 @@ pub async fn structural(p: &Pool, src: &Source, name: &str, sym: &V, a: &V, lock
     };
     let edit = json!({"changes":{(src.uri.clone()):[{"range":range,"newText":content}]}});
     let mut plan = plan(p, src, edit, a["dry_run"] == true, started, 0, lock)?;
-    plan.kind = kind;
-    let mut result = p.apply(plan, a["feedback"] != false).await?;
-    if name == "replace_symbol_body"
-        && result["feedback"].is_object()
-        && changed_header(src, sym, content)
-    {
-        result["feedback"]["check_callers"] = json!(true);
+    if name == "replace_symbol_body" && changed_header(src, sym, content) {
+        kind = Kind::Signature(symbols::selection(sym).ok());
     }
-    Ok(result)
+    plan.kind = kind;
+    p.apply(plan, a["feedback"] != false).await
 }
 fn selection(src: &Source, a: &V) -> Reply {
     let point = |key: &str, col: &str, first: bool| -> Reply {
@@ -415,6 +411,7 @@ pub struct Rename {
 }
 pub enum Kind {
     Structural,
+    Signature(Option<V>),
     Extract { range: V, id: Option<String> },
     Delete(String),
     Rename(Rename),

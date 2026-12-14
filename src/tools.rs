@@ -25,7 +25,7 @@ catalog! {
     read_symbol(path, name): "textDocument/documentSymbol", 0, "Read source. Context adds callers, callees and diagnostics. Full adds metadata.";
     find_symbol(query): "workspace/symbol", 0, "Find symbols in a workspace or file.";
     definition(path): "textDocument/definition", 0, "Locate a definition.";
-    references(path): "textDocument/references", 0, "Uses including the declaration. Compact groups lines by file.";
+    references(path): "textDocument/references", 0, "One-based references. Compact groups lines. Occurrences repeats lines per start. Sites adds [line, byte columns, text]. Usage requests no declaration and splits call-like syntax from other uses.";
     referencing_symbols(path): "textDocument/references", 0, "Uses excluding declaration as path:line enclosing/name. Full adds metadata.";
     implementations(path): "textDocument/implementation", 0, "Find implementations. Compact groups lines by file.";
     hover(path): "textDocument/hover", 0, "Get types and documentation.";
@@ -139,6 +139,10 @@ pub fn compact_output(name: &str, args: &V) -> Result<bool> {
     match format.as_str() {
         Some("compact") => Ok(true),
         Some("full") => Ok(false),
+        Some("sites" | "occurrences" | "usage") if name == "references" => Ok(false),
+        _ if name == "references" => {
+            Err("expected format compact, full, occurrences, sites or usage".into())
+        }
         _ => Err("expected format to be 'compact' or 'full'".into()),
     }
 }
@@ -194,6 +198,10 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
     }
     if let Some(default) = default_format(name) {
         p["format"] = json!({"type":"string","enum":["compact","full"],"default":default});
+    }
+    if name == "references" {
+        p["format"]["enum"] = json!(["compact", "full", "occurrences", "sites", "usage"]);
+        p["within"] = text("Directory relative to root, recursive.");
     }
     if name == "incoming_calls" {
         p["names"] = json!({"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,
@@ -425,8 +433,8 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
         let filter = symbol.as_ref().map(|s| &s["range"]);
         return fan_out(pool, method, sources, a, filter).await;
     }
-    let start = match symbol {
-        Some(s) => symbols::selection(&s)?,
+    let start = match &symbol {
+        Some(s) => symbols::selection(s)?,
         None => convert(src, &position(a, "")?)?,
     };
     if action {
@@ -440,9 +448,15 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
         let range = json!({"start":start,"end":stop});
         return fan_out(pool, method, sources, a, Some(&range)).await;
     }
+    let scope = if name == "references" && a.get("within").is_some() {
+        Some(crate::calls::Options::parse(&pool.root, a, true)?)
+    } else {
+        None
+    };
     let mut params = json!({"textDocument":{"uri":src.uri},"position":start});
     if method == "textDocument/references" {
-        params["context"] = json!({"includeDeclaration":name=="references"});
+        params["context"] =
+            json!({"includeDeclaration":name=="references" && a["format"]!="usage"});
     }
     let rename = method == "textDocument/rename";
     if rename {
@@ -459,6 +473,34 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
             verify: a["verify"] != false,
         });
         return pool.apply(plan, a["feedback"] != false).await;
+    }
+    if name == "references" {
+        let mut data = data;
+        // Some servers echo the selected declaration even when excluded.
+        // Leave coordinate queries alone, as they can target a use.
+        let declaration = symbol
+            .as_ref()
+            .filter(|_| a["format"] == "usage")
+            .and_then(|s| s.get("selectionRange"))
+            .filter(|range| range.is_object());
+        if (scope.is_some() || declaration.is_some()) && !data.is_null() {
+            let rows = data.as_array_mut().ok_or("invalid reference list")?;
+            for row in rows.iter() {
+                string(row, "uri")?;
+            }
+            rows.retain(|row| {
+                let uri = row["uri"].as_str().unwrap();
+                let selected = uri == src.uri && declaration == Some(&row["range"]);
+                !selected
+                    && scope
+                        .as_ref()
+                        .is_none_or(|o| o.accepts(&symbols::display_path(&pool.root, uri)))
+            });
+        }
+        if let Some(format @ ("sites" | "occurrences" | "usage")) = a["format"].as_str() {
+            return symbols::reference_rows(pool, src, data, format).await;
+        }
+        return Ok(data);
     }
     if name == "referencing_symbols" {
         return symbols::enclosing(pool, src, &start, data).await;

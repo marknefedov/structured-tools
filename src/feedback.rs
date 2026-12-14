@@ -1,6 +1,12 @@
 //! A bounded comparison on the editing server. No workspace scan, extra
 //! server startup or mutation is needed to collect feedback.
-use crate::{edits::Plan, lsp::*, mux::Pool, symbols::display_path, tools::Source};
+use crate::{
+    edits::{Kind, Plan},
+    lsp::*,
+    mux::Pool,
+    symbols::display_path,
+    tools::Source,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +22,9 @@ pub struct Feedback {
     group: u64,
     files: Vec<Target>,
     total: usize,
+    sampled_changes: usize,
+    signature: bool,
+    dependents: usize,
 }
 
 struct Target {
@@ -101,6 +110,52 @@ async fn snapshot(
     diagnostics(pool, &src, budget.checked_sub(start.elapsed())?).await
 }
 
+// Ask before the edit, while even a method about to be renamed still resolves.
+// References include bound values, which call hierarchy alone can miss.
+async fn dependents(
+    pool: &Pool,
+    source: &Source,
+    position: &Value,
+    mut budget: usize,
+) -> (usize, Vec<Target>) {
+    let params = json!({"textDocument":{"uri":source.uri},"position":position,
+        "context":{"includeDeclaration":false}});
+    let Ok(data) = source
+        .request_with_timeout(pool, "textDocument/references", params, Some(BEFORE))
+        .await
+    else {
+        return (0, vec![]);
+    };
+    let uris: std::collections::BTreeSet<_> = crate::tools::items(&data)
+        .iter()
+        .filter_map(|row| row["uri"].as_str())
+        .filter(|uri| *uri != source.uri)
+        .collect();
+    let mut files = vec![];
+    for &uri in uris.iter().take(2) {
+        let Ok(path) = uri_path(&pool.root, uri) else {
+            continue;
+        };
+        let Ok(src) = pool.source_in_group(&path, source.group).await else {
+            continue;
+        };
+        if src.uri == source.uri
+            || src.text.len() > budget
+            || files.iter().any(|f: &Target| f.path == path)
+        {
+            continue;
+        }
+        budget -= src.text.len();
+        files.push(Target {
+            path,
+            label: display_path(&pool.root, &src.uri),
+            expected: (*src.text).clone(),
+            baseline: diagnostics(pool, &src, BEFORE).await,
+        });
+    }
+    (uris.len(), files)
+}
+
 impl Feedback {
     pub async fn capture(pool: &Pool, plan: &Plan) -> Self {
         let mut files = vec![];
@@ -139,12 +194,25 @@ impl Feedback {
                 });
             }
         }
+        let signature = matches!(&plan.kind, Kind::Signature(_));
+        let (dependents, mut others) = if let Kind::Signature(Some(position)) = &plan.kind {
+            tokio::time::timeout(BEFORE, dependents(pool, &plan.source, position, budget))
+                .await
+                .unwrap_or_default()
+        } else {
+            (0, vec![])
+        };
         while let Some(task) = tasks.join_next().await {
             if let Ok((i, baseline)) = task {
                 files[i].baseline = baseline;
             }
         }
+        let sampled_changes = files.len();
+        files.append(&mut others);
         Self {
+            sampled_changes,
+            signature,
+            dependents,
             group: plan.source.group,
             files,
             total: plan.changes.len(),
@@ -172,7 +240,17 @@ impl Feedback {
                 results[i] = current;
             }
         }
-        report(self.total, self.files, results)
+        let split = self.sampled_changes;
+        let other_files = self.files.split_off(split);
+        let other_results = results.split_off(split);
+        let mut info = report(self.total, self.files, results);
+        if self.signature {
+            info["check_callers"] = json!(true);
+            if self.dependents > 0 {
+                info["callers"] = report(self.dependents, other_files, other_results);
+            }
+        }
+        info
     }
 }
 

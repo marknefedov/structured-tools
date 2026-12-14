@@ -125,8 +125,8 @@ settings. To check the connection, try this request in your agent.
 > if needed and check which language server handled that file.
 
 For the workflows below, [build from source](#build-from-source) if
-`structured-tools --help` lacks the `calls` command. The initial agent catalog
-takes **1,342 tokens** versus 4,456 for the full list (70% less) in compact
+`structured-tools --help` lacks the `refs` command. The initial agent catalog
+takes **1,342 tokens** versus 4,511 for the full list (70% less) in compact
 JSON with `o200k_base`. Clients vary in how they present tools.
 
 `read_symbol`, `referencing_symbols`, `incoming_calls` and applied
@@ -146,6 +146,7 @@ started directly.
 | Find a literal or inspect a small local change | Shell search and a narrow file read | Expand only if the result is ambiguous |
 | Understand behavior across files | [`read_symbol` with `context:true`](docs/mcp.md#understand-a-function) | Source, caller lines, callees and local diagnostics in one response |
 | Find implementations of an interface | [`implementations` with compact output](docs/mcp.md#compact-implementation-and-reference-locations) | Inspect the relevant methods and tests |
+| Distinguish same-named methods | [`refs` or `references`](docs/mcp.md#reference-views) with a qualified name | Check other uses such as callbacks and code outside the active build |
 | Trace several functions | [`incoming_calls` with `names`](docs/mcp.md#batch-callers) per defining file | Inspect flagged discrepancies and gaps in coverage |
 | Move statements into a helper | [`extract_function`](docs/mcp.md#extract-a-function) | Review the preview before applying, then check the diff and run tests |
 | Fix a bug | Write a failing test, inspect the affected function, make the smallest change | Inspect edit feedback and rerun the test |
@@ -154,11 +155,24 @@ Applied edits include [automatic feedback](docs/mcp.md#automatic-edit-feedback)
 from the editing language server. A new error can appear in the same response
 as the edit, for example `app.go:3 error undefined: broken`. Look for
 `unchecked` when coverage is incomplete and `check_callers` when a signature
-may have changed. Keep running tests even when no new error appears.
+may have changed. For a changed signature, `feedback.callers` can show
+new errors in up to two untouched files. Keep running tests even when
+no new error appears.
 For rapid intermediate edits, `"feedback":false` skips the check.
 See [measurements by language](docs/benchmarks.md#automatic-edit-feedback).
 
-The batch caller query also works directly in a shell.
+For a shell agent, start with the narrowest query that answers the
+question. From a Go toolchain's `src` directory, for example, use the
+first command below to distinguish multiplication on integers from
+multiplication on rational numbers. The second shows source and byte
+columns for edits.
+
+```sh
+structured-tools refs math/big/int.go '(*Int).Mul' --root . --within math/big --usage
+structured-tools refs math/big/int.go '(*Int).Mul' --root . --within math/big --source
+```
+
+For several direct caller queries in this repository, use the batch command.
 
 ```sh
 structured-tools calls src/symbols.rs resolve_rows selection --within src --summary
@@ -166,12 +180,23 @@ structured-tools calls src/symbols.rs resolve_rows selection --within src --summ
 
 For short-lived sessions on a memory budget, set
 `STRUCTURED_TOOLS_KEEP_WARM_SECS=0`. Repeated queries can take longer
-if the server has to reindex. The standalone `calls` command already
-requests zero extra idle time.
+if the server has to reindex. The standalone `calls` and `refs` commands request zero extra idle time.
 
 ## Benchmarks
 
 ### Does it help a coding agent?
+
+**Astra 6.3 passed all seven tasks with either setup.** With optional
+structured-tools it used **23.2% less command and output text** and
+20 shell rounds instead of 29. The four call audits accounted for most
+of the savings. The Go and TypeScript refactors together used 13.4%
+more text. The agent skipped the tools on the local bug fix.
+
+These [paired trials and a separate Go check](docs/benchmarks.md#optional-reference-queries)
+used warm servers and a shell adapter. They show where an agent can save
+context. They do not establish lower billed usage or better accuracy.
+
+#### Earlier trials with a required first lookup
 
 Astra 6.3 used less tool context on the broad Rust tasks. Plain search
 used less on the smaller, directory-scoped questions. Both approaches

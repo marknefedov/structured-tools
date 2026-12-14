@@ -329,6 +329,27 @@ fn tools(root: &Path) {
         assert_eq!(m.tool(tool, params), json!({"lib.rs":[1]}));
     }
     write(root, "inline-use", "");
+    assert_eq!(
+        m.tool(
+            "references",
+            json!({"path":LIB,"name":"f","format":"sites"})
+        ),
+        json!({"sites":{"lib.rs":[[1,[4,8],BODY]]}})
+    );
+    assert_eq!(
+        m.tool(
+            "references",
+            json!({"path":LIB,"name":"f","format":"occurrences"})
+        ),
+        json!({"lib.rs":[1,1]})
+    );
+    assert_eq!(
+        m.tool(
+            "references",
+            json!({"path":LIB,"name":"f","format":"usage"})
+        ),
+        json!({"call_like":{},"other":{"lib.rs":[1]}})
+    );
     let refs = m.tool("referencing_symbols", full.clone());
     assert_eq!(refs[0]["symbol"]["name"], "f");
     assert_eq!(refs[0]["location"]["uri"], uri(root));
@@ -787,6 +808,18 @@ fn batches(root: &Path) {
     assert_eq!(partial["partial"], true);
     assert_eq!(partial["search_within"], json!(["thirdparty"]));
     assert!(partial["possible"]["f"].is_array());
+    write(root, "src/gaps.rs", "f();\nf();\nf();\n");
+    let hints = review(&mut m);
+    let hints = hints["possible"]["f"].as_array().unwrap();
+    assert_eq!(hints.len(), 5);
+    assert_eq!(
+        hints
+            .iter()
+            .filter(|v| v.as_str().unwrap().contains(' '))
+            .count(),
+        2
+    );
+    assert!(hints.iter().any(|v| v == "src/gaps.rs:3"));
     write(root, "src/broken.rs", [0xff]);
     assert!(review(&mut m).get("search_within").is_none());
     let q = json!({"path":LIB,"names":["Outer/f"],"verify":false});
@@ -817,6 +850,25 @@ fn batches(root: &Path) {
         json!({"declaration":1,"lines":1,"files":1})
     );
     assert!(parsed.get("review").is_none());
+    for (flags, expected) in [
+        (vec![], json!({"lib.rs":[1]})),
+        (vec!["--root", ".", "--within", "src"], json!({})),
+        (vec!["--source"], json!({"sites":{"lib.rs":[[1,[4],BODY]]}})),
+        // The server echoes the selected declaration. A named query excludes it.
+        (vec!["--usage"], json!({"call_like":{},"other":{}})),
+    ] {
+        let out = command(root)
+            .args(["refs", LIB, "f"])
+            .args(flags)
+            .env("STRUCTURED_TOOLS_KEEP_WARM_SECS", "0")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            expected
+        );
+    }
 }
 
 fn inspect(root: &Path) {
@@ -903,9 +955,17 @@ fn feedback(root: &Path) {
     write(root, LIB, BODY);
     let edit = json!({"path":LIB,"name":"f","content":"fn f(x: i32) {}"});
     assert_eq!(
-        m.tool(name, edit)["feedback"],
+        m.tool(name, edit.clone())["feedback"],
         json!({"checked":1,"check_callers":true})
     );
+    write(root, LIB, BODY);
+    write(root, "caller.rs", "fn entry() { f(); }");
+    assert_eq!(
+        m.tool(name, edit)["feedback"],
+        json!({"checked":1,"check_callers":true,
+            "callers":{"checked":1,"new":["caller.rs:1 error missing value"]}})
+    );
+    fs::remove_file(root.join("caller.rs")).unwrap();
     write(root, LIB, BODY);
     write(root, "baseline-error", "");
     let result = m.tool(name, args.clone());

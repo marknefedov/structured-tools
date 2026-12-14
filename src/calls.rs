@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Use shell for local work. For shared names start with incoming_calls(names). Multiple positions per line appear in multiple. Verify only uncertain sites and scan gaps. Keep verification on for incomplete indexes. After edits inspect feedback, check diffs and run tests.";
+pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Prefer shell for local work. For shared names try references(format=usage) before broad searches. Batch callers with incoming_calls(names). Inspect multiple for repeats. Verify uncertain sites and index gaps. After edits inspect feedback, check diffs and run tests.";
 
 pub struct Options {
     pub batch: bool,
@@ -246,12 +246,72 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
     ensure!(!names.is_empty(), "{usage}");
     options["names"] = json!(names);
     let params = json!({"name":"incoming_calls","arguments":options});
+    let (data, review) = query_cli(&params)?;
+    let errors = data
+        .as_object()
+        .is_some_and(|rows| rows.values().any(|r| r.get("error").is_some()));
+    let mut out = json!({"results":data});
+    if let Some(report) = review {
+        out["review"] = report;
+    }
+    crate::write_json(&mut std::io::stdout().lock(), &out)?;
+    ensure!(!errors, "one or more lookups failed, see per-name errors");
+    Ok(())
+}
+
+pub fn refs_cli(args: &[std::ffi::OsString]) -> Result<()> {
+    let usage =
+        "usage: structured-tools refs FILE NAME [--root DIR] [--within DIR] [--source | --usage]";
+    let mut args = args
+        .iter()
+        .map(|arg| arg.to_str().ok_or("expected UTF-8 argument"));
+    let path = args.next().ok_or(usage)??;
+    if matches!(path, "-h" | "--help") {
+        println!(
+            "{usage}\nOne-based occurrences in the active build. --source shows [line, byte columns, text]. --usage requests no declaration and separates call-like syntax from other references."
+        );
+        return Ok(());
+    }
+    let name = args.next().ok_or(usage)??;
+    ensure!(!path.starts_with('-') && !name.starts_with('-'), "{usage}");
+    let mut options = json!({"path":path,"name":name});
+    let mut format = "occurrences";
+    while let Some(arg) = args.next() {
+        match arg? {
+            "--source" if format == "occurrences" => format = "sites",
+            "--usage" if format == "occurrences" => format = "usage",
+            "--root" if options.get("root").is_none() => {
+                options["root"] = json!(args.next().ok_or(usage)??)
+            }
+            "--within" if options.get("within").is_none() => {
+                options["within"] = json!(args.next().ok_or(usage)??)
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    options["format"] = json!(format);
+    let params = json!({"name":"references","arguments":options});
+    let (data, _) = query_cli(&params)?;
+    crate::write_json(&mut std::io::stdout().lock(), &data)?;
+    ensure!(!data.is_null(), "no reference data");
+    ensure!(
+        format == "occurrences" || data.get("omitted").is_none(),
+        "partial reference results"
+    );
+    Ok(())
+}
+
+fn query_cli(params: &Value) -> Result<(Value, Option<Value>)> {
     // Keep the connection alive during a cold rust-analyzer index. Closing
     // a one-shot client here can discard the index on every invocation.
     let mut session = crate::McpSession::open(false)?;
+    // A one-shot CLI has no roots/list handshake. Outside a Git checkout,
+    // resolving a nested source from its directory loses sibling packages.
+    // Git discovery still takes precedence over this workspace fallback.
+    session.roots = crate::Roots::Resolved(vec![session.cwd.clone()]);
     let deadline = Instant::now() + crate::mux::request_limit();
     let (data, failed, review) = loop {
-        let reply = session.run_tool(&params)?;
+        let reply = session.run_tool(params)?;
         if !reply.1 || reply.0 != crate::mux::INDEXING {
             break reply;
         }
@@ -263,18 +323,9 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(1));
     };
     if failed {
-        return Err(data.as_str().unwrap_or("caller lookup failed").into());
+        return Err(data.as_str().unwrap_or("symbol lookup failed").into());
     }
-    let errors = data
-        .as_object()
-        .is_some_and(|rows| rows.values().any(|r| r.get("error").is_some()));
-    let mut out = json!({"results":data});
-    if let Some(report) = review {
-        out["review"] = report;
-    }
-    crate::write_json(&mut std::io::stdout().lock(), &out)?;
-    ensure!(!errors, "one or more lookups failed, see per-name errors");
-    Ok(())
+    Ok((data, review))
 }
 
 // One outline, one hierarchy preparation and one server. Context is opt-in:

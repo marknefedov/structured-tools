@@ -86,7 +86,9 @@ def client(proc, root, server, path):
     rpc(proc, "notifications/initialized", {})
 
     def call(tool, **kwargs):
-        params = dict(path=path, root=str(root), server=server, **kwargs)
+        params = dict(
+            path=kwargs.pop("path", path), root=str(root), server=server, **kwargs
+        )
         reply = rpc(proc, "tools/call", {"name": tool, "arguments": params})
         text = reply["content"][0]["text"]
         if reply.get("isError"):
@@ -112,6 +114,9 @@ def go_guards(call, root, command):
     result = call("replace_symbol_body", name="checkout", content=changed)
     if not result.get("feedback", {}).get("check_callers"):
         raise RuntimeError(f"No caller warning: {result}")
+    errors = result["feedback"].get("callers", {}).get("new", [])
+    if not any("cart_test.go:" in e and "not enough arguments" in e for e in errors):
+        raise RuntimeError(f"No diagnostic for broken caller: {result}")
     run = subprocess.run(
         command, cwd=root, capture_output=True, text=True, timeout=120, check=False
     )

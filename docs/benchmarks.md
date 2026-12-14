@@ -1,5 +1,121 @@
 # Benchmarks
 
+## Optional reference queries
+
+In seven paired assignments, **Astra 6.3 passed 7/7 either way**. Four
+impact reviews saved 5,835 command and result tokens together (34.5%).
+The two API refactors cost 763 more (13.4%). The remaining difference came
+from two shell-only solutions to a local bug. The agent offered tools
+skipped them on that task. Excluding that pair leaves a 22.5% reduction
+across the six assignments where the agent used the tool.
+
+| Task | Shell tokens | Optional tools | Change | Shell rounds → optional | Checks passed by both |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Godot `angle_to` | 2,879 | 1,806 | −37.3% | 3 → 2 | 32 calls |
+| Godot `intersects_segment` | 4,093 | 1,987 | −51.5% | 2 → 2 | 29 calls |
+| Godot `get_center` | 5,429 | 4,326 | −20.3% | 3 → 2 | 86 calls |
+| Go position lookup audit | 4,499 | 2,946 | −34.5% | 5 → 2 | 80 calls |
+| Go API migration | 3,740 | 4,009 | +7.2% | 7 → 4 | 14 calls migrated |
+| Go out-of-range fix | 5,337 | 3,935 | −26.3% | 6 → 5 | Regression and boundary tests |
+| TypeScript compiler refactor | 1,948 | 2,442 | +25.4% | 3 → 3 | 21 exact changes |
+| **Total** | **27,925** | **21,451** | **−23.2%** | **29 → 20** | **7/7 tasks** |
+
+### Costs and limits
+
+Each run used a fresh medium-reasoning Astra 6.3 agent. Both arms had
+the same normal shell, Git, ripgrep, scripting and relevant compiler
+access, 14 shell rounds and 19,000 visible characters per round. The
+optional arm could run `st refs FILE NAME` or add `--source` through a
+shell adapter to a warm MCP session. The guide suggested trying references
+first for shared names. Agents could choose their own strategy. All six
+adopters used `references`. None used semantic writes. A round could run
+many commands, including several lookups. The [usage split](mcp.md#reference-views)
+was added after these seven pairs.
+
+Each command and its visible output count once with `o200k_base`. Adding
+the 450 tokens of tool-specific instructions across the optional prompts
+leaves **21.6% less** measured text. No MCP catalog was sent to these
+agents. In a native client the initial `--agent` catalog and guide add
+1,409 tokens, and the `references` schema alone takes another 229 when
+loaded. Paying those costs in every fresh task could erase the savings.
+No billed usage, reasoning, history replay or cache data was available.
+
+First command to last result summed to **109.4 s → 72.7 s**, excluding
+indexing, initial planning and final answers. Time inside commands rose
+from **5.0 s to 13.6 s**. Machines were shared. Neither number measures
+CPU time. These selected tasks have one pair each. A tie at full accuracy
+cannot show that the tool prevents agent mistakes. We discarded pilot
+comparisons after finding that the shell wrapper passed an exhausted
+pipe to commands such as `rg` with no path. All seven pairs above used
+fresh agents and disconnected stdin (`subprocess.DEVNULL`).
+
+### Repeating the mixed assignments
+
+For each impact review, ask for a map from receiver and method to files
+and one-based call lines. Count a repeated number for each additional call
+on that line. Exclude declarations, registrations, strings, comments,
+callbacks and unrelated receivers. Require the exact multiset per file.
+
+- Use the [pinned Godot checkout](#godot-c-engine-audit). Search tracked
+  C++ files outside `thirdparty/`. For `angle_to`, use Vector2, Vector3
+  and Quaternion across `.cpp` and `.h` including tests. For
+  `intersects_segment`, use AABB, Plane, Face3 and Rect2 across `.cpp`
+  including tests. For `get_center`, use AABB, Plane, Rect2 and Rect2i
+  across `.cpp` and `.h` excluding `tests/`. Check against all textual
+  matches and receiver declarations. For example, the two expressions at
+  `editor/scene/3d/path_3d_editor_plugin.cpp:191` both use Vector3.
+- For Go 1.27.5 copy the top-level production Go files of `go/token`,
+  `go/ast`, `go/parser`, `go/scanner`, `go/printer` and `go/format` to a
+  `sample.org/go` module, plus `token` tests except `example_test.go`
+  and `position_bench_test.go`. Rewrite imports among those packages to
+  the module path and run `gofmt`. Audit `File.Pos`, `File.Offset`,
+  `Pos.IsValid` and `Position.IsValid`, including tests.
+- In separate copies, remove `File.Position` and migrate its callers to
+  `PositionFor(..., true)` while preserving `FileSet.Position`, or fix
+  extreme negative `Pos` values mapping to the end of a file. Run
+  `go test ./...`. The migration check allows spacing within the updated
+  expression and a related comment correction. For the bug, require the
+  new test to fail on the original code. Separately check offsets for
+  `math.MinInt`, values near it, normal bounds, `math.MaxInt`, `NoPos`
+  and debug-mode panics.
+- Use `src/compiler`, `src/tsconfig-base.json` and `package.json` from
+  TypeScript `c63de15a992d37f0d6cec03ac7631872838602cb`. In
+  `src/compiler/program.ts` rename the directly nested `createProgram`
+  functions `getSourceFile`, `getCommonSourceDirectory` and `getTypeChecker`
+  to `lookupProgramSource`, `computeProgramDirectory` and
+  `ensureProgramChecker` respectively. Compare file bytes, including
+  expanded public shorthand keys, shadowed names and CRLF. No build.
+
+### A repeated Go check
+
+We then ran three fresh pairs on a different task. In Go 1.27.5 on Linux
+amd64, find all direct `Mul` and `Quo` invocations on `*Int`, `*Rat` and
+`*Float` in `math/big`, including internal tests and excluding `big_test`.
+All six agents matched the **71 calls** in the independent `go/types` key.
+Two shell agents built their own analyzers. The tool agents read references
+from other packages, then searched again to separate calls from callbacks.
+After adding `--within` and `--usage`, three more fresh agents repeated
+the task against the same shell controls. All three matched the key.
+
+| Workflow | Command and result tokens by run | Sum | Median | Sum of first command to last result |
+| --- | --- | ---: | ---: | ---: |
+| Shell | 4,631 / 1,203 / 920 | 6,754 | 1,203 | 35.5 s |
+| Optional references | 2,908 / 2,946 / 2,559 | 8,413 | 2,908 | 18.0 s |
+| Optional scoped usage | 2,661 / 1,199 / 2,379 | 6,239 | 2,379 | 22.6 s |
+
+Scoping cut total tool text 25.8% from the initial tool run. The new
+total was 7.6% below shell, but the median was higher. Each scoped
+prompt added 75 instruction tokens. This is a repeat on a known case,
+so keep it separate from the seven-task result.
+
+From the Go toolchain's `src` directory, an example query is
+`structured-tools refs math/big/rat.go '(*Rat).Mul' --root . --within math/big --usage`.
+Check any `other` sites and the package names. From this repository,
+run `go run benchmarks/go_calls.go` to print the key, or pass an answer
+file as a final argument to grade it. Use JSON with `Int.Mul`, `Int.Quo`
+and the corresponding keys for Rat and Float. Each value maps bare file
+names to arrays of line numbers. Keep the key outside the agent workspace.
+
 ## Astra with and without structured-tools
 
 **Use structured-tools selectively.** Astra 6.3 needed less command and
@@ -481,6 +597,18 @@ support for these specific selections. More complex control flow can yield diffe
 
 ### Automatic edit feedback
 
+To test a change that breaks a different file, run
+`python3 benchmarks/feedback.py all --callers --passes 2`. After indexing
+a two-file project, the probe adds a required parameter and checks for a
+new error in the untouched caller, then restores the signature and checks
+that the error clears. Both cycles passed on all five servers. Warm median
+time per edit, including repairs, was 5.8 ms with gopls, 4.1 ms with
+rust-analyzer, 279 ms with Pyright, 949 ms with typescript-language-server
+and 45 ms with clangd. These small fixtures each have one dependent file.
+The [bounded sample](mcp.md#automatic-edit-feedback) can miss other files.
+
+#### Errors inside an edited file
+
 Run `python3 benchmarks/feedback.py all --passes 4` with the optimized
 binary and servers on `PATH`, or replace `all` with `go`, `rust`, `python`,
 `typescript` or `cpp`. Set `STRUCTURED_TOOLS` to select a binary. This uses
@@ -708,7 +836,7 @@ respectively. First queries with existing build artifacts took 40.63 and
 22.86 seconds on this machine.
 
 With contextual reads, batch queries, extraction and shorter field descriptions,
-the 25-tool catalog including edit feedback takes 4,456 tokens. The initial
+the 25-tool catalog including edit feedback takes 4,511 tokens. The initial
 agent catalog takes 1,342 (11.8% below v0.3.0). The new initialization instructions add 60
 tokens in static mode or 67 in agent mode, measured separately.
 

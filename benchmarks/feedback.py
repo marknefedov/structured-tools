@@ -103,20 +103,104 @@ def exercise(call, file, path, header, body, passes):
     return times
 
 
-def run(binary, lang, passes):
+# Header, untouched file, source, argument to replace, new arguments.
+CALLERS = {
+    "go": ("", "use.go", "package feedback\nvar _ = total(1)", "x int", "x, y int"),
+    "rust": (
+        "mod usecase;\n",
+        "src/usecase.rs",
+        "pub fn get() -> i32 { super::total(1) }",
+        "x: i32",
+        "x: i32, y: i32",
+    ),
+    "typescript": (
+        "export ",
+        "use.ts",
+        'import {total} from "./app";\nconst result = total(1);',
+        "x: number",
+        "x: number, y: number",
+    ),
+    "python": (
+        "",
+        "usecase.py",
+        "from app import total\nresult = total(1)",
+        "x: int",
+        "x: int, y: int",
+    ),
+    "cpp": (
+        "inline ",
+        "use.cpp",
+        '#include "app.h"\nint x=total(1);',
+        "int x",
+        "int x, int y",
+    ),
+}
+
+
+def exercise_caller(call, lang, root, file, passes):
+    _, path, source, old, new = CALLERS[lang]
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            call("diagnostics", path=path)
+            refs = call("references", name="total", format="usage")
+            if path in refs["call_like"]:
+                break
+        except (ValueError, TypeError):
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"No indexed reference in {path}")
+        time.sleep(0.5)
+    before = file.read_bytes()
+    body = call("read_symbol", name="total")["source"]
+    values = []
+    for _ in range(passes):
+        for changed, content in [(True, body.replace(old, new)), (False, body)]:
+            start = time.monotonic()
+            reply = call("replace_symbol_body", name="total", content=content)
+            values.append(1000 * (time.monotonic() - start))
+            feedback = reply.get("feedback", {})
+            callers = feedback.get("callers", {})
+            errors = callers.get("new", [])
+            ok = any(e.startswith(path + ":") and " error " in e for e in errors)
+            if (
+                not reply.get("applied")
+                or feedback.get("check_callers") is not True
+                or callers.get("checked") != 1
+                or ok != changed
+                or (root / path).read_text() != source + "\n"
+            ):
+                raise RuntimeError(f"Incorrect caller feedback for {path}: {reply}")
+        if file.read_bytes() != before:
+            raise RuntimeError("Repair failed")
+    return median(values)
+
+
+def run(binary, lang, passes, callers=False):
     server, path, marker, config, header, body = CASES[lang]
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
+        if callers and lang == "cpp":
+            path = "app.h"
         file = root / path
         file.parent.mkdir(exist_ok=True)
+        if callers:
+            prefix, other, source, _, _ = CALLERS[lang]
+            header = prefix + header
+            (root / other).write_text(source + "\n")
         (root / marker).write_text(config)
         file.write_text(header + body + "\n")
         with subprocess.Popen(
             [binary], cwd=root, text=True, encoding="utf-8", stdin=-1, stdout=-1
         ) as proc:
-            times = exercise(
-                client(proc, root, server, path), file, path, header, body, passes
-            )
+            call = client(proc, root, server, path)
+            if callers:
+                ms = exercise_caller(call, lang, root, file, passes)
+                print(
+                    f"{server} passed {passes} caller break/repair cycles, median {ms:.1f} ms/edit"
+                )
+                return
+            times = exercise(call, file, path, header, body, passes)
     print(
         f"{server} passed {passes} cycles per mode, median ms/edit "
         f"off {median(times[False]):.1f}, on {median(times[True]):.1f}"
@@ -130,12 +214,17 @@ def main():
         "--binary", default=os.environ.get("STRUCTURED_TOOLS", "structured-tools")
     )
     parser.add_argument("--passes", type=int, default=1)
+    parser.add_argument(
+        "--callers",
+        action="store_true",
+        help="Break and repair a signature used by an untouched file",
+    )
     args = parser.parse_args()
     binary = shutil.which(args.binary)
     if not binary or args.passes < 1:
         parser.error("Provide a binary and a positive pass count")
     for lang in CASES if args.language == "all" else [args.language]:
-        run(os.path.abspath(binary), lang, args.passes)
+        run(os.path.abspath(binary), lang, args.passes, args.callers)
 
 
 if __name__ == "__main__":

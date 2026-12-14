@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, process::ExitCode};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools --agent\nStart MCP with on-demand tools and 120 seconds of broker reuse between agents.\n\nstructured-tools calls FILE NAME... [--within DIR] [--exclude-tests] [--summary] [--no-verify]\nFind declarations and direct callers. Output JSON with optional review hints.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
+const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools --agent\nStart MCP with on-demand tools and 120 seconds of broker reuse between agents.\n\nstructured-tools refs FILE NAME [--root DIR] [--within DIR] [--source | --usage]\nShow occurrences, source lines or likely calls and other uses.\n\nstructured-tools calls FILE NAME... [--within DIR] [--exclude-tests] [--summary] [--no-verify]\nFind declarations and direct callers. Output JSON with optional review hints.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct Error(String);
@@ -77,6 +77,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     match (first.to_str(), rest) {
         (Some("--agent"), []) => return run_mcp(true),
         (Some("calls"), _) => return calls::cli(rest),
+        (Some("refs"), _) => return calls::refs_cli(rest),
         (Some("shim"), _) => return shim::run_cli(rest),
         (Some("lsp"), [d, c @ ..]) if d == "--" && !c.is_empty() => return mux::proxy(c.to_vec()),
         (Some("lsp"), _) => return Err("expected lsp -- SERVER [ARGS...]".into()),
@@ -211,7 +212,9 @@ impl McpSession {
             None => true,
         };
         let mut args = av.as_object().cloned().unwrap_or_default();
-        args.remove("format");
+        if name != "references" {
+            args.remove("format");
+        }
         fn nonempty<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
             v.as_str()
                 .filter(|s| !s.is_empty())

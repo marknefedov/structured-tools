@@ -308,7 +308,11 @@ pub fn server() {
     let findings = |doc: &Value| {
         let text = doc["text"].as_str().unwrap();
         let mut rows = vec![json!({"message":"existing", "severity":2, "range":range(0,1)})];
-        if text.contains("fn g(") || text.contains("bad") {
+        if text.contains("fn g(")
+            || text.contains("bad")
+            || (text.contains("f();")
+                && fs::read_to_string("lib.rs").is_ok_and(|s| s.contains("x: i32")))
+        {
             rows.push(json!({"message":"missing value", "severity":1, "range":range(3,4)}));
         }
         json!(rows)
@@ -450,6 +454,13 @@ pub fn server() {
             "textDocument/references" if !exists("hold") => {
                 assert_eq!(p["position"]["character"], 3);
                 let mut refs = vec![json!({"uri":uri,"range":range(3,4)})];
+                if exists("caller.rs") {
+                    for _ in 0..2 {
+                        refs.push(
+                            json!({"uri":uri.replace("lib.rs","caller.rs"),"range":range(3,4)}),
+                        );
+                    }
+                }
                 if exists("inline-use") {
                     refs.push(json!({"uri":uri,"range":range(7,8)}))
                 }

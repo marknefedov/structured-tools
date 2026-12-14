@@ -520,11 +520,20 @@ pub fn batch(
                         if entries.is_null() {
                             *entries = json!([]);
                         }
-                        let snippet: String = line.chars().take(140).collect();
-                        entries
-                            .as_array_mut()
-                            .unwrap()
-                            .push(json!(format!("{rel}:{n} {snippet}")));
+                        // Keep full hints for an empty index and for suspect
+                        // semantic hits. For common names, sample two lines
+                        // per target and keep the remaining locations.
+                        let entries = entries.as_array_mut().unwrap();
+                        let hint = if reported
+                            || entries.len() < 2
+                            || calls.as_object().is_none_or(|m| m.is_empty())
+                        {
+                            let snippet: String = line.chars().take(140).collect();
+                            format!("{rel}:{n} {snippet}")
+                        } else {
+                            format!("{rel}:{n}")
+                        };
+                        entries.push(json!(hint));
                         count += 1;
                     }
                 }

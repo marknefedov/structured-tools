@@ -291,6 +291,149 @@ pub fn compact_locations(root: &Path, data: &V) -> Reply {
     Ok(serde_json::to_value(files)?)
 }
 
+// Group by location before touching disk. A value reference is as important
+// as a call during a migration. Avoid loading an outline for every use.
+pub async fn reference_rows(pool: &Pool, src: &Source, data: V, format: &str) -> Reply {
+    if data.is_null() {
+        return Ok(V::Null);
+    }
+    let mut files = BTreeMap::<&str, BTreeMap<u64, BTreeSet<u64>>>::new();
+    for row in data.as_array().ok_or("invalid reference list")? {
+        let uri = string(row, "uri")?;
+        let (line, col) = coord(&row["range"]["start"]).ok_or("missing reference position")?;
+        files
+            .entry(uri)
+            .or_default()
+            .entry(line)
+            .or_default()
+            .insert(col);
+    }
+    if format == "occurrences" {
+        let mut result = json!({});
+        for (uri, lines) in files {
+            let mut numbers = vec![];
+            for (line, cols) in lines {
+                let n = line.checked_add(1).ok_or("invalid reference line")?;
+                numbers.extend(std::iter::repeat_n(n, cols.len()));
+            }
+            result[display_path(&pool.root, uri)] = json!(numbers);
+        }
+        return Ok(result);
+    }
+    let usage = format == "usage";
+    let mut result = if usage {
+        json!({"call_like":{},"other":{}})
+    } else {
+        json!({"sites":{}})
+    };
+    let mut omitted = 0;
+    let mut remaining = 120;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    for (i, (uri, lines)) in files.into_iter().enumerate() {
+        let count = lines.len();
+        if remaining == 0 || i >= 48 || std::time::Instant::now() >= deadline {
+            omitted += count;
+            continue;
+        }
+        let source = if uri == src.uri {
+            Some(src.clone())
+        } else if let Ok(path) = uri_path(&pool.root, uri) {
+            let time = deadline.saturating_duration_since(std::time::Instant::now());
+            tokio::time::timeout(time, pool.source_in_group(&path, src.group))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        let Some(source) = source.filter(|s| s.revision == src.revision) else {
+            omitted += count;
+            continue;
+        };
+        let mut rows = vec![];
+        let (mut calls, mut other) = (vec![], vec![]);
+        let mut seen = 0;
+        for (n, line) in source.text.lines().enumerate() {
+            if seen == remaining || seen == count {
+                break;
+            }
+            if let Some(cols) = lines.get(&(n as u64))
+                && let Some(bytes) = site_columns(line, src.encoding, cols)
+            {
+                seen += 1;
+                if usage {
+                    for byte in bytes {
+                        if call_like(&line[byte - 1..]) {
+                            calls.push(n + 1);
+                        } else {
+                            other.push(n + 1);
+                        }
+                    }
+                } else {
+                    rows.push(json!([n + 1, bytes, line]));
+                }
+            }
+        }
+        omitted += count - seen;
+        remaining -= seen;
+        let path = display_path(&pool.root, uri);
+        if !rows.is_empty() {
+            result["sites"][&path] = V::Array(rows);
+        }
+        if !calls.is_empty() {
+            result["call_like"][&path] = json!(calls);
+        }
+        if !other.is_empty() {
+            result["other"][&path] = json!(other);
+        }
+    }
+    if omitted != 0 {
+        result["omitted"] = json!(omitted);
+    }
+    Ok(result)
+}
+
+// This is a spelling hint at the precise reference column, not a parser.
+// Keep every other position available for generic calls, macros and callbacks.
+fn call_like(tail: &str) -> bool {
+    let rest = tail.trim_start_matches(|c: char| c == '_' || c == '$' || c.is_alphanumeric());
+    rest.len() < tail.len() && rest.trim_start().starts_with('(')
+}
+
+#[test]
+fn usage_at_reference_column() {
+    assert!(call_like("do_2 (a)"));
+    assert!(!call_like("f, x.f()"));
+    assert!(!call_like("f<T>()"));
+    assert!(!call_like("(*T).f"));
+}
+
+fn site_columns(
+    line: &str,
+    encoding: PositionEncoding,
+    cols: &BTreeSet<u64>,
+) -> Option<Vec<usize>> {
+    if line.len() > 512 || cols.len() > 64 {
+        return None;
+    }
+    cols.iter()
+        .map(|col| {
+            let start = json!({"line":0,"character":col});
+            let off = encoding.offset(line, &start)?;
+            // Reject stale positions including columns past the end of the line.
+            (off < line.len()).then_some(off + 1)
+        })
+        .collect()
+}
+
+#[test]
+fn utf16_reference_columns() {
+    let locate = |cols| site_columns("🦀f(f)", PositionEncoding::Utf16, &cols);
+    assert_eq!(locate(BTreeSet::from([2, 4])), Some(vec![5, 7]));
+    assert_eq!(locate(BTreeSet::from([1])), None);
+    assert_eq!(locate(BTreeSet::from([80])), None);
+}
+
 pub fn compact_references(root: &Path, references: &V) -> Reply {
     let rows = references.as_array().ok_or("invalid reference list")?;
     let mut result = Vec::with_capacity(rows.len());

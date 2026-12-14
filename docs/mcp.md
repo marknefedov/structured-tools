@@ -170,7 +170,7 @@ Where a tool requires a **Target**, choose one way to identify the symbol.
 | `definition` | `path`, Target | Go to definition. |
 | `type_definition` | `path`, Target | Go to type definition. |
 | `implementations` | `path`, Target, optional `format` | Find implementations. |
-| `references` | `path`, Target, optional `format` | Find all references, including the declaration. |
+| `references` | `path`, Target, optional `format`, `within` | [Reference views](#reference-views) include the declaration by default. |
 | `referencing_symbols` | `path`, Target, optional `format` | Find references (excluding the declaration) and their enclosing symbols. See [compact symbol results](#compact-symbol-results). |
 | `hover` | `path`, Target | Type signature and documentation at target. |
 | `signature_help` | `path`, Target | Parameter signatures at a call site. |
@@ -194,6 +194,46 @@ an interface. On Go 1.27.5, from the toolchain's `src` directory, query
 ```json
 {"name":"implementations","arguments":{"path":"net/http/server.go","line":89,"character":2,"format":"compact"}}
 ```
+
+### Reference views
+
+Use `references` when a value can be passed around or several types share
+a method name. In `--agent` mode first load `references` with `load_tool`.
+For example, from a Go toolchain's `src` directory, request these arguments
+or use the equivalent shell command.
+
+```json
+{"name":"references","arguments":{"root":".","path":"math/big/rat.go","name":"(*Rat).Mul","within":"math/big","format":"usage"}}
+```
+
+```sh
+structured-tools refs math/big/rat.go '(*Rat).Mul' --root . --within math/big --usage
+```
+
+| Shell option | MCP format | Result |
+| --- | --- | --- |
+| Default for `refs` | `occurrences` | File to one-based line numbers. Two distinct start columns on the same line give two entries. |
+| `--source` | `sites` | `sites` maps each file to rows of `[line, byte columns, text]`. Columns count UTF-8 bytes from one on the untrimmed line, including indentation. |
+| `--usage` | `usage` | Requests references without the declaration. `call_like` groups identifiers followed by an opening parenthesis on that line. `other` preserves the remaining occurrences, including callbacks. |
+
+The CLI uses Git root discovery with the working directory as a fallback.
+Use `--root .` to anchor `refs` at the current directory inside a larger
+checkout. MCP accepts the usual `root` argument.
+
+For a specific directory, use `--within DIR` or `within` with any reference
+format. The directory is recursive and relative to the project root.
+The filter applies before sampling. The server still searches its active
+build. A null result means no data. The shell exits unsuccessfully for
+null or omitted results.
+
+Use the spelling split as a hint. Generic calls and calls split across lines
+can land in `other`. Declarations echoed by a server, casts and macros can
+look like calls. Inspect uncertain sites and check build coverage before
+editing. The two source-based formats use the editing session's view of
+project files, with limits of 48 files, 120 distinct lines and two seconds
+for retrieval. Lines over 512 bytes or with over 64 starts are skipped.
+`omitted` counts skipped lines, including unreadable or stale files. Use
+`occurrences` for the unabridged positions by line.
 
 ### Call lines by file
 
@@ -261,6 +301,10 @@ alias can produce this result.
 ```json
 {"review":{"files_scanned":909,"possible":{"json_script":["django/template/defaultfilters.py:91 return _json_script(value, element_id)"]}}}
 ```
+
+When the server found calls for a batch target, `possible` includes
+source on the first two hints for that target and just `path:line` on
+subsequent hints. Empty results and `check` keep the source snippets.
 
 If the scan runs out of budget, `review.search_within` can narrow the
 follow-up search. A batch that finishes scanning first-party files before
@@ -372,7 +416,7 @@ The six tools that write code compare diagnostics before and after applying
 each edit. They use the same language server and prefer the editor's live
 text when it owns the file. The result arrives with the edit response.
 Previews, dry runs and changes made outside these tools skip the check.
-Set `"feedback":false` on a write to skip both diagnostic requests.
+Set `"feedback":false` on a write to skip feedback.
 This is independent of `verify`, which controls a text search for omissions.
 
 ```json
@@ -383,14 +427,20 @@ This is independent of `verify`, which controls a text search for omissions.
   `new` lists errors, warnings and unclassified diagnostics added in those
   files. Locations use one-based lines.
 - `check_callers:true` advises a build and caller review when
-  `replace_symbol_body` appears to change a signature. The comparison
-  covers only edited files. This hint compares text before the first
+  `replace_symbol_body` appears to change a signature. This hint compares
+  text before the first
   opening brace in C, C++, Go, Rust, JavaScript and TypeScript, or the
   first line in Python. Complex signatures and decorators can fool it.
+- In that case the server also requests references before the edit and
+  samples up to two other files in URI order, subject to the same time and
+  byte budgets. `feedback.callers` reports their own `checked`, `unchecked`,
+  `new` and `current` values. This sample includes value uses. It can miss
+  dynamic dispatch, inactive code and unindexed references. If the lookup
+  times out or finds no other file, the warning remains without a sample.
 - `unchecked` counts changed files without a comparison, including timeouts,
   outdated editor text and files over budget. If only the second report
   arrived, `current` lists findings that might predate the edit.
-- The response shows at most six findings across both lists. `omitted` counts
+- Each report shows at most six findings across both lists. `omitted` counts
   additional findings. Messages longer than 180 characters are shortened.
   Run `diagnostics` for details or to include auxiliary servers.
 
