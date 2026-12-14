@@ -465,16 +465,38 @@ for the optional second block.
 structured-tools check src/calls.rs src/main.rs
 ```
 
-Supply the edited files **and** the callers to check. The CLI groups
-1–16 paths by project and refreshes the supplied dependencies before
-requesting diagnostics. It reports at most 12 errors and warnings per
+When you know the affected files, supply the edited files and the callers.
+The CLI groups 1–16 paths by project and refreshes the supplied dependencies
+before requesting diagnostics.
+
+For one edited file, let the language server find uses of 1–16 distinct
+symbols defined there. For example, after changing a helper in a Go router,
+run the following from the module root.
+
+```sh
+structured-tools check mux.go --uses mapFromPairsToString
+```
+
+`--uses` checks the definition first, then up to 15 other project files
+in path order, once per file. Paths are relative to the project root.
+The server can return imports, tests and values as well as calls. Unknown
+symbols, failed lookups and omitted files produce a nonzero exit status.
+The summary counts attempted files. A clean result covers only the files
+returned in the active build. Index gaps, deleted symbols and indirect
+uses can leave affected code outside the check.
+
+Both forms report at most 12 errors and warnings per
 file, errors first, with one-based lines and columns. Columns use the
 server encoding for a single server and UTF-16 for merged results.
 Reported errors or failed primary checks produce a nonzero exit status.
 Auxiliary servers are best effort. Warnings alone succeed. Open buffers
 still take precedence over disk. The broker ignores early unversioned
 empty push reports that could be stale. A server sending only such a
-report can time out.
+report can time out. On startup, typescript-language-server can report
+syntax before types. For fresh requests with at least two seconds available
+during the server's first five seconds, the broker gives the first eligible
+empty report 500 ms to be superseded. Slower semantic results can still
+arrive too late.
 
 With MCP, pass `fresh:true` for a new report on a temporarily opened file
 and `changed:["lib.ts","app.ts"]` on the first `diagnostics` call after

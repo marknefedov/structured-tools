@@ -1,5 +1,71 @@
 # Benchmarks
 
+## Reviewing proposed changes
+
+We gave Astra 6.3 two proposed refactors to review. Each introduced a
+compile failure in unchanged code and an independent behavior change.
+In gorilla/mux a header match lost the ability to match later values.
+In reduxjs/reselect a memoization probe ignored a custom comparator.
+These defects were seeded in disposable checkouts. We verified each
+against the original source and isolated the behavior change from the
+build failure. The [trial kit](../benchmarks/reviews/README.md) includes
+the patches, prompts, executable checks and grading rules.
+
+Five fresh reviewers per project and arm all found both root causes
+with the correct changed lines and supporting evidence. Manual grading
+found **20/20 expected findings and zero extras in each arm**. These
+are four distinct defects repeated five times. With shell already at
+100%, these tasks cannot establish an accuracy improvement.
+
+| Project | Used CLI when offered | Median shell tokens | Median optional tokens | Median change | Total seconds in commands, shell → optional |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| mux | 1/5 | 2,421 | 2,575 | +6.4% | 0.84 → 1.48 |
+| reselect | 5/5 | 4,917 | 4,578 | −6.9% | 4.88 → 14.87 |
+
+Across [all 20 runs](../benchmarks/reviews/trials.csv), command and
+displayed output text rose from 36,367 to 37,325 tokens (+2.6%) when
+we offered the CLI. Charging the guide once per optional run raises the
+total to 37,695 (+3.7%). The largest Go run (5,562 tokens) skipped the
+tool. Dropping non-users would bias the comparison. Time in commands
+rose from 5.72 to 16.35 seconds. We have no provider token counts or
+end-to-end costs. For a small project with a quick compiler, start
+with the usual checks. Inspect runtime invariants separately.
+
+### Checking affected files directly
+
+Can the CLI find a type error when only the definition is named?
+We changed the return type of `total` without breaking its own file.
+We alternated valid, broken and repaired signatures five times per
+mode and language using a warm server. Each language had a single
+untouched caller. The benchmark checks the precise error position,
+exit code, file count and server process identity.
+
+| Server | Definition only, errors found | With `--uses total` | Median ms on broken edit, definition → both files |
+| --- | ---: | ---: | ---: |
+| gopls 0.25.0 | 0/5 | 5/5 | 3.5 → 5.7 |
+| Pyright 1.1.414 | 0/5 | 5/5 | 11.7 → 281.2 |
+| typescript-language-server 6.1.0, TS 5.9.3 | 0/5 | 5/5 | 368.7 → 745.7 |
+
+All 30 clean or repaired `--uses` invocations were clean. Checking only
+the definition cannot report errors outside it. This comparison measures
+scope and time. A project compiler can find these errors too. When you
+know both paths, passing them explicitly avoids the reference query.
+
+The agent runs used a development build. Later testing exposed two
+misses. Pyright could bind a use to an older definition, so we now
+refresh the edited file before looking up uses. A cold TypeScript server
+could send an empty syntax report while types were pending. We give
+that first report [more time](mcp.md#checking-manual-edits). It remains
+a bounded wait. After both changes, the table above and five fresh
+replays of each review patch passed. Each replay found the one Go error
+or both TypeScript errors. These checks cannot detect the runtime bugs.
+
+```sh
+cargo build --release --locked --bin structured-tools
+export STRUCTURED_TOOLS="$PWD/target/release/structured-tools"
+python3 benchmarks/check.py all --uses --passes 5
+```
+
 ## Repeated Go audit
 
 We froze [one new task and a compiler-derived answer key](../benchmarks/uint256/README.md)

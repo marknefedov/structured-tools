@@ -1,0 +1,37 @@
+diff --git a/src/devModeChecks/inputStabilityCheck.ts b/src/devModeChecks/inputStabilityCheck.ts
+index d3cdf76fe323f51f61a9dc7c6dd72c15a69a3389..6d9805d89d9c87565271a737e7d0100441460dac 100644
+--- a/src/devModeChecks/inputStabilityCheck.ts
++++ b/src/devModeChecks/inputStabilityCheck.ts
+@@ -0,0 +1 @@
++import type { SelectorArguments } from '../utils'
+@@ -26,0 +28,9 @@ const withoutResultEqualityCheck = (option: unknown) => {
++function getProbeOptions(memoizeOptions: readonly unknown[]) {
++  const probeMemoizeOptions: unknown[] = []
++  const { length } = memoizeOptions
++  for (let i = 0; i < length; i++) {
++    probeMemoizeOptions.push(withoutResultEqualityCheck(memoizeOptions[i]))
++  }
++  return probeMemoizeOptions
++}
++
+@@ -52 +62 @@ export const runInputStabilityCheck = (
+-  inputSelectorArgs: unknown[] | IArguments
++  inputSelectorArgs: SelectorArguments
+@@ -57,6 +67 @@ export const runInputStabilityCheck = (
+-  const probeMemoizeOptions: unknown[] = []
+-  const { length } = memoizeOptions
+-  for (let i = 0; i < length; i++) {
+-    probeMemoizeOptions.push(withoutResultEqualityCheck(memoizeOptions[i]))
+-  }
+-  const createAnEmptyObject = memoize(() => ({}), ...probeMemoizeOptions)
++  const createAnEmptyObject = memoize(() => ({}), getProbeOptions(memoizeOptions))
+diff --git a/src/utils.ts b/src/utils.ts
+index 535c43c993fba7c26d643899176625d685ab5e82..8b68cf38e35258a77ef788b9863811637cc1b310 100644
+--- a/src/utils.ts
++++ b/src/utils.ts
+@@ -5,0 +6,2 @@ export type NOT_FOUND_TYPE = typeof NOT_FOUND
++export type SelectorArguments = readonly unknown[]
++
+@@ -106 +108 @@ export function collectInputSelectorResults(
+-  inputSelectorArgs: unknown[] | IArguments
++  inputSelectorArgs: SelectorArguments

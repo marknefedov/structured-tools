@@ -2,7 +2,7 @@
 mod check;
 mod common;
 mod feedback_review;
-use check::{check_files, check_push};
+use check::{check_files, check_push, check_uses};
 use common::*;
 use feedback_review::{caller_aliases, caller_delayed, caller_partial, caller_push};
 use serde_json::{Value, json};
@@ -29,7 +29,7 @@ fn main() {
         mixed, editors, proxy, tools, sharing, snapshot, safety, revisions,
         trust, discovery, adopt, warnings, recovery, contention, initializing,
         disconnect, agent_first, custom, agent_catalog, keep_warm, review, go_versions, batches, extraction, inspect,
-        feedback, feedback_push, feedback_editor, feedback_rename, check_files, check_push, read_batch, reference_aliases, reference_batch,
+        feedback, feedback_push, feedback_editor, feedback_rename, check_files, check_push, check_uses, read_batch, reference_aliases, reference_batch,
         caller_aliases, caller_partial, caller_push, caller_delayed
     };
     let total = cases.len();

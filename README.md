@@ -181,8 +181,12 @@ structured-tools check src/symbols.rs src/tools.rs
 ```
 
 `check` shows errors and warnings and exits nonzero on errors or failed
-checks. Include changed dependencies alongside their callers. Run project
-tests and type checks as well. See [manual edits](docs/mcp.md#checking-manual-edits).
+checks. Include changed dependencies alongside their callers. If you
+changed a signature and don't know the callers, use, for example,
+`structured-tools check mux.go --uses mapFromPairsToString` in gorilla/mux.
+It checks the definition and up to 15 files with references in the active
+build. Run project tests and type checks as well.
+See [manual edits](docs/mcp.md#checking-manual-edits).
 
 From a Go toolchain's `src` directory, for example, use the
 first command below to distinguish multiplication on integers from
@@ -240,6 +244,12 @@ Excluding the shell-only Zustand pair leaves 32.3% less measured text.
 Including the short guide on all 11 leaves **29.1% less**. These are
 single runs with different builds during development. Token counts exclude
 reasoning, final answers, history replay and caching. Billing was unavailable.
+
+In [20 additional code reviews](docs/benchmarks.md#reviewing-proposed-changes)
+on gorilla/mux and reduxjs/reselect, both groups found all four seeded
+defects on every repetition. Offering `check --uses` increased total command
+and output text by 2.6%. For small changes with a fast compiler, start with
+the project's own checks.
 
 The [earlier warm adapter](docs/benchmarks.md#optional-reference-queries)
 measured 22.5% less text on the six tasks where Astra actually used it.

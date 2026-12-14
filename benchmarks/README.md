@@ -10,6 +10,8 @@ checkout of the same revision, the same task prompt and the same round
 limits. Keep the graders and their answers outside the checkout. The
 experiments used Astra 6.3 at medium reasoning effort on Linux amd64.
 
+- [Code review](reviews/README.md) includes two synthetic refactors on
+  pinned upstream snapshots, executable regressions and 20 Astra reviews.
 - [Repeated Go audit](uint256/README.md) includes one frozen task,
   three guides and 20 measurements on holiman/uint256.
 - [Feature edits](edits/README.md) include the upstream commands, setup,

@@ -78,3 +78,62 @@ pub(super) fn check_push(root: &Path) {
     assert!(out.contains("lib.rs:1:4 error missing value"), "{out}");
     assert_eq!(fs::read_to_string(root.join(LIB)).unwrap(), "fn bad() {}");
 }
+
+pub(super) fn check_uses(root: &Path) {
+    write(root, "pull", "");
+    write(root, "observe", "");
+    write(root, "require-checked", "");
+    write(root, "reference-aliases", "");
+    fs::create_dir(root.join("src")).unwrap();
+    write(root, "src/one.rs", "fn bad() {}");
+    write(root, "one.rs", "   f();");
+    write(base(root), "outside.rs", "fn bad() {}");
+    let one = file_uri(&root.join("one.rs"));
+    let paths = [
+        file_uri(&base(root).join("outside.rs")),
+        one.replace("one.rs", "%6Fne.rs"),
+        one,
+    ];
+    write(root, "reference-targets", paths.join("\n"));
+    let check = |names: &[&str], ok| {
+        output(
+            command(root)
+                .current_dir(root.join("src"))
+                .args(["check", "../lib.rs", "--uses"])
+                .args(names),
+            ok,
+        )
+    };
+
+    for names in [&[][..], &["f"; 17], &["--unknown"]] {
+        assert!(check(names, false).contains("usage:"));
+    }
+    // Both names resolve to f. Each file should be checked once across all aliases.
+    let out = check(&["f", "Outer/f"], true);
+    assert!(out.contains("lib.rs:1:1 warning existing"), "{out}");
+    assert!(out.contains("one.rs:1:1 warning existing"), "{out}");
+    assert!(out.contains("checked 2/2, errors 0, warnings 2"), "{out}");
+
+    assert_eq!(
+        fs::read_to_string(root.join("observe")).unwrap(),
+        format!("\"{BODY}\"\n\"   f();\"\n")
+    );
+    let err = check(&["missing", "f"], false);
+    assert!(err.contains("missing"), "{err}");
+    assert!(err.contains("checked 2/2, errors 0, warnings 2"), "{err}");
+
+    let paths: Vec<_> = (0..16)
+        .map(|i| {
+            let file = format!("user{i}.rs");
+            write(root, &file, "   f();");
+            file_uri(&root.join(file))
+        })
+        .collect();
+    write(root, "reference-targets", paths.join("\n"));
+    let err = check(&["f"], false);
+    assert!(err.contains("omitted"), "{err}");
+    assert!(
+        err.contains("checked 16/16, errors 0, warnings 16"),
+        "{err}"
+    );
+}

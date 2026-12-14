@@ -1,4 +1,4 @@
-"""Time offline two-file checks across manual edits on a warm language server."""
+"""Time offline checks across manual edits on a warm language server."""
 
 import argparse
 import os
@@ -34,7 +34,7 @@ CALLERS = {
 }
 
 
-def run(binary, lang, root, passes):
+def run(binary, lang, root, passes, uses=False):
     server, path, marker, config, header, good = CASES[lang]
     caller, bad, pos = CALLERS[lang]
     other = "use" + Path(path).suffix
@@ -51,10 +51,10 @@ def run(binary, lang, root, passes):
         STRUCTURED_TOOLS_KEEP_WARM_SECS="0",
     )
 
-    def check(files, errors, label):
+    def check(args, count, errors, label):
         start = time.monotonic()
         result = subprocess.run(
-            [binary, "check", *files],
+            [binary, "check", *args],
             check=False,
             cwd=root,
             env=env,
@@ -71,7 +71,7 @@ def run(binary, lang, root, passes):
         ]
         if (
             result.returncode != int(bool(errors))
-            or f"checked 2/2, errors {len(errors)}," not in details
+            or f"checked {count}/{count}, errors {len(errors)}," not in details
             or found != errors
         ):
             raise RuntimeError(
@@ -92,18 +92,33 @@ def run(binary, lang, root, passes):
                 raise RuntimeError(f"Expected {server}, running servers {running}")
             return running[server]
 
+        # Run separate edit cycles so no earlier check can notify the server
+        # of a change on behalf of --uses. Never name the caller in this mode.
+        if uses:
+            modes = [
+                ("edited only", [path], 1),
+                ("--uses total", [path, "--uses", "total"], 2),
+            ]
+        else:
+            modes = [
+                ("caller first", [other, path], 2),
+                ("caller last", [path, other], 2),
+            ]
         call("status", include_available=False)
-        check([other, path], [], "warmup")
+        _, args, count = modes[0]
+        check(args, count, [], "warmup")
         pid = server_pid()
-        for order, files in [("first", [other, path]), ("last", [path, other])]:
+        for mode, args, count in modes:
             times = {"good": [], "broken": [], "fixed": []}
             for i in range(passes):
                 for step, body in [("good", good), ("broken", bad), ("fixed", good)]:
                     source = prefix + body + "\n"
                     (root / path).write_text(source)
-                    label = f"caller {order}, pass {i + 1}, {step}"
-                    errors = [f"{other}:{pos}"] if step == "broken" else []
-                    times[step].append(check(files, errors, label))
+                    label = f"{mode}, pass {i + 1}, {step}"
+                    errors = (
+                        [f"{other}:{pos}"] if step == "broken" and count == 2 else []
+                    )
+                    times[step].append(check(args, count, errors, label))
                     if (root / other).read_text() != caller or (
                         root / path
                     ).read_text() != source:
@@ -111,10 +126,8 @@ def run(binary, lang, root, passes):
                     if server_pid() != pid:
                         raise RuntimeError(f"{label}, server restarted")
             metrics = ", ".join(f"{k} {median(v):.1f}" for k, v in times.items())
-            print(
-                f"PASS {server} caller {order} {other}:{pos}, median ms {metrics}",
-                flush=True,
-            )
+            result = f"{other}:{pos}" if count == 2 else "no errors"
+            print(f"PASS {server} {mode} {result}, median ms {metrics}", flush=True)
 
 
 def main():
@@ -124,6 +137,11 @@ def main():
         "--binary", default=os.environ.get("STRUCTURED_TOOLS", "structured-tools")
     )
     parser.add_argument("--passes", type=int, default=1)
+    parser.add_argument(
+        "--uses",
+        action="store_true",
+        help="Compare checking only the edited file with automatic caller discovery",
+    )
     args = parser.parse_args()
     binary = shutil.which(args.binary)
     if not binary or args.passes < 1:
@@ -132,7 +150,13 @@ def main():
     for language in CALLERS if args.language == "all" else [args.language]:
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                run(os.path.abspath(binary), language, Path(tmp).resolve(), args.passes)
+                run(
+                    os.path.abspath(binary),
+                    language,
+                    Path(tmp).resolve(),
+                    args.passes,
+                    args.uses,
+                )
         except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
             print(f"FAIL {language} {exc}", flush=True)
             failed = True

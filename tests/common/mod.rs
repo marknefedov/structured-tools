@@ -468,6 +468,9 @@ pub fn server() {
             "textDocument/implementation" => json!({"uri":uri,"range":range(3,4)}),
             "textDocument/references" if !exists("hold") => {
                 assert_eq!(p["position"]["character"], 3);
+                if exists("require-checked") {
+                    assert!(fs::read_to_string("observe").unwrap().contains("fn f()"));
+                }
                 let mut refs = vec![json!({"uri":uri,"range":range(3,4)})];
                 if exists("reference-aliases") {
                     let alias = uri.replace("lib.rs", "l%69b.rs");

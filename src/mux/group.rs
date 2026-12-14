@@ -141,6 +141,7 @@ struct Read {
     single: bool,
     push: bool,
     fresh: Option<Instant>,
+    cold_typescript: bool,
     empty_at: Option<Instant>,
 }
 impl Read {
@@ -161,7 +162,15 @@ impl Read {
         // diagnostics, so give the server a short window to replace them.
         let now = Instant::now();
         if now.duration_since(opened) >= Duration::from_millis(100) {
-            self.empty_at = Some(now + Duration::from_millis(150));
+            // On a cold TypeScript project, an empty syntax report can
+            // precede the first type errors by more than 150 ms. Give
+            // that first report extra time when the request allows it.
+            let grace = if self.cold_typescript && self.empty_at.is_none() {
+                500
+            } else {
+                150
+            };
+            self.empty_at = Some(now + Duration::from_millis(grace));
         }
         false
     }
@@ -1024,6 +1033,10 @@ impl Group {
             single,
             push,
             fresh,
+            cold_typescript: fresh.is_some()
+                && self.started.elapsed() < Duration::from_secs(5)
+                && dl.saturating_duration_since(self.last_used) >= Duration::from_secs(2)
+                && self.server_name() == Some("typescript-language-server"),
             empty_at: None,
         };
         self.reads.insert(id, r);
@@ -1355,6 +1368,28 @@ mod tests {
             assert_eq!(reply.try_recv().unwrap().unwrap().0, findings);
             assert!(g.temporary.is_empty());
         }
+    }
+
+    #[test]
+    fn cold_typescript_waits_for_type_errors_after_empty_syntax_report() {
+        let (mut g, _up, _rx) = group(true);
+        g.name = Some("typescript-language-server".into());
+        let mut query = source(&g, None).query(
+            "textDocument/diagnostic",
+            json!({}),
+            Some(Duration::from_secs(10)),
+        );
+        query.fresh_diagnostics = true;
+        let mut reply = g.query(query);
+        let id = g.next;
+        let now = Instant::now();
+        g.reads.get_mut(&id).unwrap().fresh = Some(now - Duration::from_millis(350));
+        let push = |rows: Value| json!({"method":"textDocument/publishDiagnostics","params":{"uri":URI,"diagnostics":rows}});
+        g.server(push(json!([])));
+        assert!(g.reads[&id].empty_at.unwrap() >= now + Duration::from_millis(500));
+        let errors = json!([{"message":"type mismatch"}]);
+        g.server(push(errors.clone()));
+        assert_eq!(reply.try_recv().unwrap().unwrap().0, errors);
     }
 
     #[test]
