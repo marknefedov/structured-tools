@@ -178,18 +178,3 @@ the example path with the one from `mise doctor`.
   "extra_paths": ["C:/Users/you/AppData/Local/mise/shims"]
 }
 ```
-
-### Windows and rust-analyzer
-
-If `mise which rust-analyzer` selects rustup's proxy while a standalone
-rust-analyzer is installed, list `rust-analyzer` before `rust` in your mise
-config. Keep your existing versions and options when reordering the entries.
-
-```toml
-[tools]
-rust-analyzer = "latest"
-rust = "latest"
-```
-
-Check `mise exec -- rust-analyzer --version` again. See
-[jdx/mise#16738](https://github.com/jdx/mise/issues/16738) for details.
