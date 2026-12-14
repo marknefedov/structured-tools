@@ -381,10 +381,18 @@ fn cpp_non_call(left: &str, rest: &str) -> bool {
             } else if c == q {
                 quote = None;
             }
-        } else if c == '"' || c == '\'' && !chars.peek().is_some_and(char::is_ascii_digit) {
+        } else if c == '"' || c == '\'' {
             quote = Some(c);
         } else if c == '/' && chars.peek() == Some(&'/') {
             return true;
+        } else if word(c) {
+            // Only a numeric token can contain separators such as 0x1'ff.
+            // Consume identifiers too, so u8'0' starts a character literal.
+            let number = c.is_ascii_digit();
+            while chars
+                .next_if(|&ch| word(ch) || number && matches!(ch, '.' | '\''))
+                .is_some()
+            {}
         }
     }
     if quote.is_some() {
@@ -595,6 +603,25 @@ mod tests {
         ] {
             assert!(looks_like_call(line, "axis", true), "{line}");
         }
+    }
+
+    #[test]
+    fn cpp_character_literals_and_digit_separators() {
+        for line in [
+            "if (ch == '0') box.axis();",
+            "return ch == '9' && axis();",
+            "check(u8'7', axis());",
+            "check(1'000, axis());",
+            "check(0x1'ff, axis());",
+            "check(0xAB'CD'EF, axis());",
+            r"check('\'', axis());",
+        ] {
+            assert!(looks_like_call(line, "axis", true), "{line}");
+        }
+        for line in [r#"check('0', "axis()");"#, "check(0x1'ff); // axis()"] {
+            assert!(!looks_like_call(line, "axis", true), "{line}");
+        }
+        assert!(!looks_like_call("check('a()');", "a", true));
     }
 
     #[test]

@@ -177,9 +177,13 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
         }),
         "symbols" => json!({}),
         "diagnostics" => json!({
-            "name":text("Filter by symbol name or path.")}),
+            "name":text("Filter by symbol name or path."),
+            "changed":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1},"description":"Edited files relative to the project root."},
+            "fresh":{"type":"boolean","description":"Wait for new push diagnostics after disk edits."}}),
         "read_symbol" => json!({
-            "name":text("Unique name or parent/child path."),
+            "name":{"description":"Name or parent/child path. Batch in order without context.",
+            "oneOf":[{"type":"string","minLength":1},{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,
+                "items":{"type":"string","minLength":1}}]},
             "context":{"type":"boolean"}}),
         _ if req.contains(&"name") => json!({
             "name":text("Unique symbol name or parent/child path (prefix / for full path).")}),
@@ -257,6 +261,7 @@ pub struct Query {
     pub source: Source,
     pub timeout: Timeout,
     pub fresh_diagnostics: bool,
+    pub diagnostics_since: Option<u64>,
 }
 impl Source {
     #[cfg(test)]
@@ -287,6 +292,7 @@ impl Source {
             params,
             timeout: timeout.into_iter().chain(left).min(),
             fresh_diagnostics: false,
+            diagnostics_since: None,
         }
     }
     pub async fn outline(&self, pool: &Pool) -> Reply {
@@ -379,8 +385,26 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     let (diag, action) = (name == "diagnostics", name == "code_actions");
     let coords = a.get("line").is_some() || a.get("character").is_some();
     let end = a.get("end_line").is_some() || a.get("end_character").is_some();
+    if let Some(value) = a.get("fresh") {
+        ensure!(
+            diag && value.is_boolean(),
+            "expected boolean fresh for diagnostics"
+        );
+    }
     if diag && coords {
         return Err("diagnostics accepts optional 'name', not line/character".into());
+    }
+    if let Some(changed) = a.get("changed") {
+        let files = changed.as_array().ok_or("expected changed file paths")?;
+        ensure!(
+            diag && files.len() <= 16,
+            "expected up to 16 changed files for diagnostics"
+        );
+        let paths = files
+            .iter()
+            .map(|f| path(&pool.root, &json!({"path":f})))
+            .collect::<Result<_>>()?;
+        pool.refresh_files(&file, paths).await?;
     }
     let inspect = match (name, a.get("context")) {
         ("read_symbol", Some(v)) => v.as_bool().ok_or("expected boolean context")?,
@@ -398,6 +422,15 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     let src = &sources[0];
     if name == "incoming_calls" && a.get("names").is_some() {
         return crate::calls::batch(pool, src, a).await;
+    }
+    if name == "read_symbol"
+        && let Some(names) = a["name"].as_array()
+    {
+        ensure!(
+            !coords && !inspect,
+            "batch reads do not support coordinates or context"
+        );
+        return crate::read::batch(src, &src.outline(pool).await?, names);
     }
     if name == "symbols" {
         return src.outline(pool).await;
@@ -488,9 +521,11 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
             for row in rows.iter() {
                 string(row, "uri")?;
             }
+            let mut keys = std::collections::HashMap::new();
             rows.retain(|row| {
-                let uri = row["uri"].as_str().unwrap();
-                let selected = uri == src.uri && declaration == Some(&row["range"]);
+                let raw = row["uri"].as_str().unwrap();
+                let uri = keys.entry(raw.to_owned()).or_insert_with(|| uri_key(raw));
+                let selected = *uri == src.uri && declaration == Some(&row["range"]);
                 !selected
                     && scope
                         .as_ref()
@@ -607,6 +642,7 @@ async fn fan_out(p: &Pool, method: Key, srcs: Vec<Source>, a: &V, range: Option<
     let multi = srcs.len() > 1;
     let primary = &srcs[0];
     let diag = method == "textDocument/diagnostic";
+    let fresh = diag && a["fresh"] == true;
     let filter = range.filter(|_| diag);
     let offset = |p: &V| primary.encoding.offset(&primary.text, p);
     let bounds = filter.and_then(|r| Some((offset(&r["start"])?, offset(&r["end"])?)));
@@ -636,7 +672,9 @@ async fn fan_out(p: &Pool, method: Key, srcs: Vec<Source>, a: &V, range: Option<
         let pool = p.clone();
         tasks.spawn(async move {
             let t = (i > 0).then_some(Duration::from_secs(5));
-            let res = src.request_with_timeout(&pool, method, params, t).await;
+            let mut query = src.query(method, params, t);
+            query.fresh_diagnostics = fresh;
+            let res = pool.request(query).await.map(|p| p.0);
             (i, src, res)
         });
     }

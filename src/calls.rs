@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Prefer shell for local work. For shared names try references(format=usage) before broad searches. Batch callers with incoming_calls(names). Inspect multiple for repeats. Verify uncertain sites and index gaps. After edits inspect feedback, check diffs and run tests.";
+pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Use shell locally. Batch related methods with read_symbol(name=[...]). For collisions try references(format=usage). Batch incoming_calls(names), inspect multiple for repeats. Check index gaps. Review feedback, run project tests and type checks.";
 
 pub struct Options {
     pub batch: bool,
@@ -301,14 +301,17 @@ pub fn refs_cli(args: &[std::ffi::OsString]) -> Result<()> {
     Ok(())
 }
 
-fn query_cli(params: &Value) -> Result<(Value, Option<Value>)> {
+pub(crate) fn query_cli(params: &Value) -> Result<(Value, Option<Value>)> {
     // Keep the connection alive during a cold rust-analyzer index. Closing
     // a one-shot client here can discard the index on every invocation.
-    let mut session = crate::McpSession::open(false)?;
-    // A one-shot CLI has no roots/list handshake. Outside a Git checkout,
-    // resolving a nested source from its directory loses sibling packages.
-    // Git discovery still takes precedence over this workspace fallback.
-    session.roots = crate::Roots::Resolved(vec![session.cwd.clone()]);
+    let mut session = crate::McpSession::cli()?;
+    query_session(&mut session, params)
+}
+
+pub(crate) fn query_session(
+    session: &mut crate::McpSession,
+    params: &Value,
+) -> Result<(Value, Option<Value>)> {
     let deadline = Instant::now() + crate::mux::request_limit();
     let (data, failed, review) = loop {
         let reply = session.run_tool(params)?;

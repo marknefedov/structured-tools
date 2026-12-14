@@ -305,17 +305,26 @@ pub fn server() {
     let indexing = exists("indexing");
     let pull = tag != "test" || exists("pull");
     let diagnostics = json!([{"message":tag,"range":if tag=="utf8"{range(5,7)}else{range(3,4)}}]);
-    let findings = |doc: &Value| {
+    let findings = |doc: &Value, docs: &HashMap<String, Value>| {
         let text = doc["text"].as_str().unwrap();
         let mut rows = vec![json!({"message":"existing", "severity":2, "range":range(0,1)})];
-        if text.contains("fn g(")
-            || text.contains("bad")
-            || (text.contains("f();")
-                && fs::read_to_string("lib.rs").is_ok_and(|s| s.contains("x: i32")))
-        {
+        let changed = || {
+            docs.iter()
+                .find(|(uri, _)| uri.ends_with("/lib.rs"))
+                .and_then(|(_, doc)| doc["text"].as_str())
+                .map_or_else(
+                    || fs::read_to_string("lib.rs").is_ok_and(|s| s.contains("x: i32")),
+                    |s| s.contains("x: i32"),
+                )
+        };
+        if text.contains("fn g(") || text.contains("bad") || (text.contains("f();") && changed()) {
             rows.push(json!({"message":"missing value", "severity":1, "range":range(3,4)}));
         }
         json!(rows)
+    };
+    let publish = |d: &Value, docs: &HashMap<String, Value>| {
+        send(json!({"method":"textDocument/publishDiagnostics","params":{
+            "uri":d["uri"],"version":d["version"],"diagnostics":findings(d, docs)}}));
     };
     let mut docs = HashMap::<String, Value>::new();
     let mut current = String::new();
@@ -375,6 +384,10 @@ pub fn server() {
                         continue;
                     }
                 }
+                if exists("caller-push") {
+                    publish(&docs[td["uri"].as_str().unwrap_or(&current)], &docs);
+                    continue;
+                }
                 let d = &docs[&current];
                 if exists("late-clear") {
                     send(
@@ -383,9 +396,7 @@ pub fn server() {
                     send(
                         json!({"method":"textDocument/publishDiagnostics","params":{"uri":d["uri"],"version":-1,"diagnostics":[]}}),
                     );
-                    send(
-                        json!({"method":"textDocument/publishDiagnostics","params":{"uri":d["uri"],"version":d["version"],"diagnostics":findings(d)}}),
-                    );
+                    publish(d, &docs);
                     continue;
                 }
                 send(
@@ -414,6 +425,9 @@ pub fn server() {
                     assert_eq!(target["text"], "fn f() {}");
                     json!(format!("fn {}() {{}}", c["text"].as_str().unwrap()))
                 };
+                if exists("caller-push") {
+                    publish(&docs[&current], &docs);
+                }
                 continue;
             }
             "workspace/didChangeWatchedFiles" => {
@@ -454,6 +468,15 @@ pub fn server() {
             "textDocument/references" if !exists("hold") => {
                 assert_eq!(p["position"]["character"], 3);
                 let mut refs = vec![json!({"uri":uri,"range":range(3,4)})];
+                if exists("reference-aliases") {
+                    let alias = uri.replace("lib.rs", "l%69b.rs");
+                    refs.push(json!({"uri":alias,"range":range(3,4)}));
+                    refs.push(json!({"uri":alias,"range":range(7,8)}));
+                    refs.push(json!({"uri":uri,"range":range(5,6)}));
+                }
+                if let Ok(files) = fs::read_to_string("reference-targets") {
+                    refs.extend(files.lines().map(|u| json!({"uri":u,"range":range(3,4)})));
+                }
                 if exists("caller.rs") {
                     for _ in 0..2 {
                         refs.push(
@@ -534,13 +557,17 @@ pub fn server() {
             "textDocument/diagnostic" if exists("observe") => {
                 let mut log = fs::OpenOptions::new().append(true).open("observe").unwrap();
                 writeln!(log, "{}", doc["text"]).unwrap();
+                if exists("slow-caller") && uri.ends_with("/a.rs") && !exists("cancelled") {
+                    waiting = json!({"id":id});
+                    continue;
+                }
                 if (exists("baseline-error") && doc["text"] == "fn f() {}")
                     || (exists("post-error") && doc["text"] != "fn f() {}")
                 {
                     send(json!({"id":id,"error":{"code":-32603,"message":"diagnostics failed"}}));
                     continue;
                 }
-                json!({"kind":"full","items":findings(doc)})
+                json!({"kind":"full","items":findings(doc, &docs)})
             }
             "textDocument/diagnostic" => json!({"kind":"full","items":diagnostics}),
             "textDocument/rename" => {

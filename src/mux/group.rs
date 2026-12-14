@@ -193,7 +193,9 @@ pub(super) struct Group {
     tokens: HashMap<String, (Id, Id, Value, Option<Instant>)>,
     callbacks: HashMap<String, (Id, Option<Instant>, Callback)>,
     registrations: BTreeMap<String, Value>,
-    diagnostics: HashMap<String, Value>,
+    // An open caller's document version can stay unchanged across an edit
+    // to its callee. Record the workspace revision at publication as well.
+    diagnostics: HashMap<String, (u64, Value)>,
     waiting: Vec<Waiter>,
     reads: HashMap<Id, Read>,
     started: Instant,
@@ -546,7 +548,7 @@ impl Group {
                 }
                 let old = p.open.insert(key.clone(), doc.clone());
                 if other {
-                    if let Some(d) = self.diagnostics.get(&key) {
+                    if let Some((_, d)) = self.diagnostics.get(&key) {
                         p.diagnostic(&key, d.clone());
                     }
                     return;
@@ -616,7 +618,8 @@ impl Group {
                 let (open, ok) = (cur.is_some(), cur.is_none_or(|v| ver.is_null() || v == ver));
                 if ok {
                     if open {
-                        self.diagnostics.insert(key.clone(), msg.clone());
+                        self.diagnostics
+                            .insert(key.clone(), (self.rev(), msg.clone()));
                         let f = |(&id, r): (&Id, &mut Read)| {
                             (r.uri == key && r.accepts(&msg["params"])).then_some(id)
                         };
@@ -1027,7 +1030,8 @@ impl Group {
         if !push {
             let m = json!({"jsonrpc":"2.0","id":id,"method":q.method,"params":q.params});
             self.out.send(m);
-        } else if let Some(d) = self.diagnostics.get(&uri)
+        } else if let Some((published, d)) = self.diagnostics.get(&uri)
+            && q.diagnostics_since.is_none_or(|rev| *published >= rev)
             && self.reads.get_mut(&id).unwrap().accepts(&d["params"])
         {
             self.finish(id, Ok(d["params"]["diagnostics"].clone()));
@@ -1070,10 +1074,15 @@ impl Group {
     }
     pub fn notify_watched_files(&mut self, files: &[String]) {
         files.iter().for_each(|u| self.release(u));
+        self.refresh_files(files);
+    }
+    pub fn refresh_files(&mut self, files: &[String]) {
         if !self.headless() || !self.initialized {
             return;
         }
-        let ok = |u: &String| local(&json!(u)).is_some_and(|p| self.covers(&p));
+        let ok = |u: &String| {
+            !self.temporary.contains_key(u) && local(&json!(u)).is_some_and(|p| self.covers(&p))
+        };
         let f = |u: &String| ok(u).then(|| json!({"uri":u,"type":2}));
         let cs: Vec<_> = files.iter().filter_map(f).collect();
         if !cs.is_empty() {
@@ -1314,6 +1323,7 @@ mod tests {
             source: source(&g, None),
             timeout: None,
             fresh_diagnostics: false,
+            diagnostics_since: None,
         });
         other.client(7, open("changed"));
         g.reply(json!({"id":g.next,"result":"stale"}));

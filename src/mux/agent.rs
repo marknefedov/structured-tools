@@ -63,6 +63,55 @@ impl Pool {
     pub async fn sources(&self, p: &Path, s: Option<&str>) -> Result<Vec<Source>> {
         self.file(p, s, (None, s.is_none(), false)).await
     }
+    pub async fn refresh_files(&self, target: &Path, files: Vec<PathBuf>) -> Result<()> {
+        let uris = files
+            .iter()
+            .map(|f| file_uri(f))
+            .collect::<Result<Vec<_>>>()?;
+        let target = target.to_owned();
+        let reopen = self
+            .call(move |r| {
+                let mut reopen = Vec::new();
+                let open = |uri: &str| {
+                    r.groups
+                        .values()
+                        .any(|g| g.peers.values().any(|p| p.owns(uri)))
+                };
+                let available: Vec<_> = files
+                    .iter()
+                    .zip(&uris)
+                    .filter(|(_, u)| !open(u))
+                    .map(|(f, _)| f)
+                    .collect();
+                for group in r.groups.values_mut() {
+                    group.refresh_files(&uris);
+                    // typescript-language-server relies on tsserver's own delayed
+                    // file watcher. Open changed dependencies before their caller.
+                    if group.idle()
+                        && group.server_name() == Some("typescript-language-server")
+                        && let Some(spec) = r.registry.spec_by_command(&group.command)
+                    {
+                        for &file in &available {
+                            if file != &target
+                                && group.covers(file)
+                                && spec.language_id_for(file).is_some()
+                            {
+                                reopen.push((group.gid, file.clone()));
+                            }
+                        }
+                    }
+                }
+                Ok(reopen)
+            })
+            .await?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (gid, file) in reopen {
+            let mut source = self.source_in_group(&file, gid).await?;
+            source.deadline = Some(deadline);
+            source.outline(self).await?;
+        }
+        Ok(())
+    }
     pub async fn source_in_group(&self, path: &Path, gid: Id) -> Result<Source> {
         let mut s = self.file(path, None, (Some(gid), false, false)).await?;
         Ok(s.remove(0))
@@ -437,6 +486,12 @@ impl Router {
     }
     fn start_server(&mut self, s: &ResolvedServer) -> Result<Id> {
         let mut params = lsp::initialize(&s.workspace_root, s.initialization_options.as_ref())?;
+        // A headless project has a fixed root. Pyright 1.1.408 waits
+        // for a workspace change before applying settings if we advertise
+        // dynamic workspace folders, stalling even the first outline.
+        if s.name == "pyright-langserver" {
+            params["capabilities"]["workspace"]["workspaceFolders"] = json!(false);
+        }
         // gopls can return a resolvable edit instead of a command. Keep
         // eager code actions on servers that already provide plain edits.
         if s.name == "gopls" {

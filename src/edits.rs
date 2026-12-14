@@ -21,7 +21,8 @@ fn changed_header(src: &Source, sym: &V, replacement: &str) -> bool {
         return false;
     };
     let delimiter = match src.language_id.as_str() {
-        "go" | "rust" | "c" | "cpp" | "typescript" | "javascript" => '{',
+        "go" | "rust" | "c" | "cpp" | "typescript" | "javascript" | "typescriptreact"
+        | "javascriptreact" => '{',
         "python" => '\n',
         _ => return false,
     };
@@ -551,6 +552,32 @@ impl Plan {
         self.stage()?.commit()
     }
 }
+#[test]
+fn react_signature_changes() {
+    let original = "function Card(props) { return <div />; }";
+    let sym = json!({"kind":12, "range":{
+        "start":{"line":0,"character":0},
+        "end":{"line":0,"character":original.len()}
+    }});
+    for language in ["typescriptreact", "javascriptreact"] {
+        let src = Source {
+            language_id: language.into(),
+            text: std::sync::Arc::new(original.into()),
+            ..Source::default()
+        };
+        assert!(changed_header(
+            &src,
+            &sym,
+            "function Card() { return <div />; }"
+        ));
+        assert!(!changed_header(
+            &src,
+            &sym,
+            "function Card(props) { return <span />; }"
+        ));
+    }
+}
+
 #[test]
 fn edit_validation() {
     let edit = |a, b| json!({"range":{"start":{"line":0,"character":a},"end":{"line":0,"character":b}},"newText":"x"});

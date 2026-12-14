@@ -38,17 +38,43 @@ pub(crate) fn leaf(name: &str) -> &str {
     last.rsplit_once(").").map_or(last, |(_, method)| method)
 }
 
+// Normalize the common gopls spellings (T).M and (*T[P]).M for
+// read-only Type/Method queries. A leading slash always means exact.
+fn receiver_method(name: &str, target: &str) -> bool {
+    let Some((owner, method)) = target.split_once('/') else {
+        return false;
+    };
+    let Some((recv, member)) = name.strip_prefix('(').and_then(|n| n.split_once(").")) else {
+        return false;
+    };
+    let recv = recv.strip_prefix('*').unwrap_or(recv);
+    let bare = recv.split_once('[').map_or(recv, |(t, _)| t);
+    !owner.is_empty() && (owner == bare || owner == recv) && method == member
+}
+
 pub(crate) fn resolve_rows(list: &[V], target: &str, allow_short: bool) -> Reply {
     let mut hits: Vec<_> = list
         .iter()
-        .filter(|s| matches(s, target))
+        .filter(|s| {
+            matches(s, target)
+                || (allow_short
+                    && s["name"]
+                        .as_str()
+                        .is_some_and(|name| receiver_method(name, target)))
+        })
         .take(10)
         .collect();
-    if hits.is_empty() && allow_short && !target.contains('/') {
+    // gopls can nest an interface method under I/Run while spelling
+    // the implementation (*T).Run. A suffix alone must not hide that body.
+    if allow_short && !target.contains('/') && !hits.iter().any(|row| row["name_path"] == target) {
         hits.extend(
             list.iter()
-                .filter(|s| s["name"].as_str().is_some_and(|name| leaf(name) == target))
-                .take(10),
+                .filter(|s| {
+                    s["name"]
+                        .as_str()
+                        .is_some_and(|name| name != target && leaf(name) == target)
+                })
+                .take(10 - hits.len()),
         );
     }
     if hits.len() > 1 {
@@ -297,12 +323,15 @@ pub async fn reference_rows(pool: &Pool, src: &Source, data: V, format: &str) ->
     if data.is_null() {
         return Ok(V::Null);
     }
-    let mut files = BTreeMap::<&str, BTreeMap<u64, BTreeSet<u64>>>::new();
+    let mut files = BTreeMap::<String, BTreeMap<u64, BTreeSet<u64>>>::new();
+    // Decode alternate URI spellings once per file, never per occurrence.
+    let mut keys = HashMap::new();
     for row in data.as_array().ok_or("invalid reference list")? {
-        let uri = string(row, "uri")?;
+        let raw = string(row, "uri")?;
+        let uri = keys.entry(raw).or_insert_with(|| uri_key(raw));
         let (line, col) = coord(&row["range"]["start"]).ok_or("missing reference position")?;
         files
-            .entry(uri)
+            .entry(uri.clone())
             .or_default()
             .entry(line)
             .or_default()
@@ -316,7 +345,7 @@ pub async fn reference_rows(pool: &Pool, src: &Source, data: V, format: &str) ->
                 let n = line.checked_add(1).ok_or("invalid reference line")?;
                 numbers.extend(std::iter::repeat_n(n, cols.len()));
             }
-            result[display_path(&pool.root, uri)] = json!(numbers);
+            result[display_path(&pool.root, &uri)] = json!(numbers);
         }
         return Ok(result);
     }
@@ -337,7 +366,7 @@ pub async fn reference_rows(pool: &Pool, src: &Source, data: V, format: &str) ->
         }
         let source = if uri == src.uri {
             Some(src.clone())
-        } else if let Ok(path) = uri_path(&pool.root, uri) {
+        } else if let Ok(path) = uri_path(&pool.root, &uri) {
             let time = deadline.saturating_duration_since(std::time::Instant::now());
             tokio::time::timeout(time, pool.source_in_group(&path, src.group))
                 .await
@@ -376,7 +405,7 @@ pub async fn reference_rows(pool: &Pool, src: &Source, data: V, format: &str) ->
         }
         omitted += count - seen;
         remaining -= seen;
-        let path = display_path(&pool.root, uri);
+        let path = display_path(&pool.root, &uri);
         if !rows.is_empty() {
             result["sites"][&path] = V::Array(rows);
         }
@@ -558,6 +587,28 @@ fn paths_kinds_and_ranges() {
 }
 
 #[test]
+fn receiver_paths_are_read_only() {
+    let list = rows(&json!([{"name":"(*Heap[T]).Delete"},{"name":"(Queue).Delete"}]));
+    for query in ["Heap/Delete", "Heap[T]/Delete"] {
+        assert_eq!(
+            resolve_rows(&list, query, true).unwrap()["name"],
+            "(*Heap[T]).Delete"
+        );
+        assert!(resolve_rows(&list, query, false).is_err());
+    }
+    assert!(resolve_rows(&list, "/Heap/Delete", true).is_err());
+    assert_eq!(
+        resolve_rows(&list, "Queue/Delete", true).unwrap()["name"],
+        "(Queue).Delete"
+    );
+    assert!(resolve_rows(&list, "Delete", true).is_err());
+    let both =
+        rows(&json!([{"name":"Heap","children":[{"name":"Delete"}]},{"name":"(*Heap[T]).Delete"}]));
+    assert!(resolve_rows(&both, "Heap/Delete", true).is_err());
+    assert!(resolve_rows(&both, "/Heap/Delete", true).is_ok());
+}
+
+#[test]
 fn short_reads_preserve_exact_and_ambiguous_names() {
     let list = rows(
         &json!([{"name":"N::Box::axis"},{"name":"Rect::axis"},{"name":"(T).Get"},{"name":"Get"}]),
@@ -575,6 +626,14 @@ fn short_reads_preserve_exact_and_ambiguous_names() {
             .contains("Rect::axis")
     );
     assert_eq!(resolve_rows(&list, "Get", true).unwrap()["name"], "Get");
+    let mixed = rows(&json!([{"name":"I","children":[{"name":"Get"}]},{"name":"(*T).Get"}]));
+    let err = resolve_rows(&mixed, "Get", true).unwrap_err().to_string();
+    assert!(err.contains("/I/Get") && err.contains("/(*T).Get"));
+    assert_eq!(resolve_rows(&mixed, "I/Get", true).unwrap()["name"], "Get");
+    assert_eq!(
+        resolve_rows(&mixed, "Get", false).unwrap()["name_path"],
+        "I/Get"
+    );
     assert_eq!(
         resolve_rows(&list[..3], "Get", true).unwrap()["name"],
         "(T).Get"

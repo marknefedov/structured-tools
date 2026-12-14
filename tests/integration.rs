@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
+mod check;
 mod common;
+mod feedback_review;
+use check::{check_files, check_push};
 use common::*;
+use feedback_review::{caller_aliases, caller_delayed, caller_partial, caller_push};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -25,7 +29,8 @@ fn main() {
         mixed, editors, proxy, tools, sharing, snapshot, safety, revisions,
         trust, discovery, adopt, warnings, recovery, contention, initializing,
         disconnect, agent_first, custom, agent_catalog, keep_warm, review, go_versions, batches, extraction, inspect,
-        feedback, feedback_push, feedback_editor, feedback_rename
+        feedback, feedback_push, feedback_editor, feedback_rename, check_files, check_push, read_batch, reference_aliases,
+        caller_aliases, caller_partial, caller_push, caller_delayed
     };
     let total = cases.len();
     let queue = std::sync::Mutex::new(cases.into_iter());
@@ -285,6 +290,58 @@ fn proxy(root: &Path) {
     a.change(&u, 3, json!({"text":BODY}));
     assert_eq!(a.status()["doc"]["version"], 3);
     assert_eq!(m.read(LIB), BODY)
+}
+
+fn read_batch(root: &Path) {
+    let mut m = Agent::new(root);
+    let params = json!({"path":LIB,"name":["missing","Outer/f"]});
+    let rows = m.tool("read_symbol", params.clone());
+    assert!(rows[0]["error"].as_str().unwrap().contains("missing"));
+    assert_eq!(rows[1], json!({"source":BODY}));
+    let rows = m.tool(
+        "read_symbol",
+        json!({"path":LIB,"name":["f"],"format":"full"}),
+    );
+    assert_eq!(rows[0]["name_path"], "Outer/f");
+    assert_eq!(rows[0]["source"], BODY);
+    for names in [
+        json!([]),
+        json!(vec!["f"; 17]),
+        json!([""]),
+        json!(["f", 1]),
+        json!(["f", "f"]),
+    ] {
+        m.error("read_symbol", json!({"path":LIB,"name":names}), "name");
+    }
+    m.error(
+        "read_symbol",
+        json!({"path":LIB,"name":["f"],"context":true}),
+        "batch",
+    );
+    m.error(
+        "diagnostics",
+        json!({"path":LIB,"fresh":1}),
+        "boolean fresh",
+    );
+
+    let read = |args: &[&str], ok| output(command(root).args(["read", LIB]).args(args), ok);
+    assert!(read(&[], true).contains("1-1 Outer/f"));
+    let filtered = read(&["--match", "F"], true);
+    assert_eq!(filtered.trim(), "1-1 Outer/f");
+    assert!(read(&["--match", "missing"], false).contains("no matching"));
+    assert!(read(&["--match"], false).contains("usage:"));
+    assert!(read(&["Outer/f"], true).contains(BODY));
+    let partial = command(root)
+        .args(["read", LIB, "missing", "f"])
+        .output()
+        .unwrap();
+    assert!(!partial.status.success());
+    assert!(String::from_utf8(partial.stdout).unwrap().contains(BODY));
+    assert!(
+        String::from_utf8(partial.stderr)
+            .unwrap()
+            .contains("missing")
+    );
 }
 
 fn tools(root: &Path) {
@@ -868,6 +925,19 @@ fn batches(root: &Path) {
             serde_json::from_slice::<Value>(&out.stdout).unwrap(),
             expected
         );
+    }
+}
+
+fn reference_aliases(root: &Path) {
+    write(root, "reference-aliases", "");
+    let mut m = Agent::new(root);
+    for (format, expected) in [
+        ("occurrences", json!({"lib.rs":[1,1,1]})),
+        ("sites", json!({"sites":{"lib.rs":[[1,[4,6,8],BODY]]}})),
+        ("usage", json!({"call_like":{},"other":{"lib.rs":[1,1]}})),
+    ] {
+        let q = json!({"path":LIB,"name":"f","format":format});
+        assert_eq!(m.tool("references", q), expected, "{format}");
     }
 }
 

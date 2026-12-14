@@ -8,10 +8,12 @@ macro_rules! ensure {
 }
 mod broker;
 mod calls;
+mod check;
 mod edits;
 mod feedback;
 mod lsp;
 mod mux;
+mod read;
 mod registry;
 mod review;
 mod shim;
@@ -24,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, process::ExitCode};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools --agent\nStart MCP with on-demand tools and 120 seconds of broker reuse between agents.\n\nstructured-tools refs FILE NAME [--root DIR] [--within DIR] [--source | --usage]\nShow occurrences, source lines or likely calls and other uses.\n\nstructured-tools calls FILE NAME... [--within DIR] [--exclude-tests] [--summary] [--no-verify]\nFind declarations and direct callers. Output JSON with optional review hints.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
+const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools --agent\nStart MCP with on-demand tools and 120 seconds of broker reuse between agents.\n\nstructured-tools read FILE [NAME... | --match TEXT]\nList symbols or print selected bodies from one outline.\n\nstructured-tools check FILE...\nShow diagnostics after manual edits. Errors and failed checks exit nonzero.\n\nstructured-tools refs FILE NAME [--root DIR] [--within DIR] [--source | --usage]\nShow occurrences, source lines or likely calls and other uses.\n\nstructured-tools calls FILE NAME... [--within DIR] [--exclude-tests] [--summary] [--no-verify]\nFind declarations and direct callers. Output JSON with optional review hints.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct Error(String);
@@ -76,6 +78,8 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     };
     match (first.to_str(), rest) {
         (Some("--agent"), []) => return run_mcp(true),
+        (Some("read"), _) => return read::cli(rest),
+        (Some("check"), _) => return check::cli(rest),
         (Some("calls"), _) => return calls::cli(rest),
         (Some("refs"), _) => return calls::refs_cli(rest),
         (Some("shim"), _) => return shim::run_cli(rest),
@@ -95,6 +99,7 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
 enum Roots {
     #[default]
     Unsupported,
+    Cli,
     Pending(Option<Value>),
     Resolved(Vec<PathBuf>),
     Failed,
@@ -127,6 +132,14 @@ impl McpSession {
             ..Default::default()
         })
     }
+    fn cli() -> Result<Self> {
+        // Unlike a client workspace, cwd is only a fallback when a
+        // standalone invocation finds neither Git nor a project config.
+        Ok(Self {
+            roots: Roots::Cli,
+            ..Self::open(false)?
+        })
+    }
     fn roots(&self) -> &[PathBuf] {
         let Roots::Resolved(r) = &self.roots else {
             return &[];
@@ -134,7 +147,8 @@ impl McpSession {
         r
     }
     fn discover(&self, p: &Path) -> Result<PathBuf> {
-        discover_project_root(p, self.roots(), self.home.as_deref())
+        let fallback = (self.roots == Roots::Cli).then_some(self.cwd.as_path());
+        discover_project_root(p, self.roots(), self.home.as_deref(), fallback)
     }
     fn evict_idle(&mut self) {
         if let Some(ttl) = self.idle_ttl {
@@ -278,8 +292,14 @@ impl McpSession {
             }
         } else if compact {
             if name == "read_symbol" {
-                let symbol = data.as_object_mut().ok_or("invalid symbol reply")?;
-                symbol.retain(|key, _| key == "source" || key == "context");
+                let rows = match &mut data {
+                    Value::Array(rows) => rows.as_mut_slice(),
+                    row => std::slice::from_mut(row),
+                };
+                for row in rows {
+                    let symbol = row.as_object_mut().ok_or("invalid symbol reply")?;
+                    symbol.retain(|key, _| matches!(key.as_str(), "source" | "context" | "error"));
+                }
             } else if matches!(name, "implementations" | "references") {
                 data = symbols::compact_locations(&target_root, &data)?;
             } else {
@@ -581,6 +601,32 @@ mod tests {
         let txt = String::from_utf8(out).unwrap();
         let p = |l: &str| serde_json::from_str(l).unwrap();
         (s, txt.lines().map(p).collect())
+    }
+    #[test]
+    fn cli_uses_cwd_only_after_project_markers() {
+        let temp = env::temp_dir().join(format!("st-cli-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("sub/src")).unwrap();
+        let base = temp.canonicalize().unwrap();
+        let cwd = base.join("sub");
+        let file = cwd.join("src/lib.rs");
+        std::fs::write(&file, "").unwrap();
+        let session = McpSession {
+            cwd: cwd.clone(),
+            roots: Roots::Cli,
+            ..Default::default()
+        };
+        assert_eq!(session.discover(&file).unwrap(), cwd);
+        std::fs::write(base.join(".structured-tools.json"), "{}").unwrap();
+        assert_eq!(session.resolve(Some("src/lib.rs"), None).unwrap().0, base);
+        let client = McpSession {
+            roots: Roots::Resolved(vec![cwd.clone()]),
+            ..session
+        };
+        assert_eq!(client.discover(&file).unwrap(), cwd);
+        std::fs::create_dir(cwd.join("src/.git")).unwrap();
+        assert_eq!(client.discover(&file).unwrap(), cwd.join("src"));
+        std::fs::remove_dir_all(temp).unwrap();
     }
     #[test]
     fn roots_lifecycle_and_path_containment() {
