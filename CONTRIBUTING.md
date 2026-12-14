@@ -9,21 +9,22 @@ to `master`. Use stable Rust with rustfmt and Clippy.
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
-cargo test --release --locked --test multiplex --test features --test shims
 ```
 
-The integration binaries double as scripted language servers. No external
-language server installation is required.
+Run just the parallel [integration suite](tests/integration.rs) with
+`cargo test --locked --test integration`. The test driver doubles as a
+scripted language server, so no external server installation is required.
+Set `STRUCTURED_TOOLS_TEST_BINARY` to an absolute executable path to test
+a specific build with the same driver.
 
 | Suite | Coverage |
 | --- | --- |
 | [Unit tests](src/) | LSP framing, URIs, position encodings, buffer replay, symbol resolution, edit validation and shim classification |
-| [Multiplexing](tests/multiplex.rs) | Concurrency, reply routing, worktree isolation, timeouts, disconnects, crash recovery and shutdown |
-| [Features](tests/features.rs) | Editor and MCP sharing, unsaved buffers, callbacks, conflict isolation, diagnostics and guarded edits |
-| [Shims](tests/shims.rs) | CLI operations, ownership, passthrough, recursion guards and sharing through launchers |
+| [Integration tests](tests/integration.rs) | Editor and MCP sharing, tools, guarded edits, project isolation, broker recovery, shim ownership and passthrough |
 
-[CI](.github/workflows/ci.yml) runs on Windows x64, Linux x64 and ARM64, and
-macOS ARM64 with stable Rust and [mr-boxington](https://github.com/jdx/mr-boxington).
+[CI](.github/workflows/ci.yml) tests pull requests on Windows x64 and Linux x64
+with stable Rust and [mr-boxington](https://github.com/jdx/mr-boxington).
+Pushes to `master` and manual runs also test Linux ARM64 and macOS ARM64.
 
 ## Publish a release
 
@@ -32,7 +33,8 @@ Increase `package.version` in [Cargo.toml](Cargo.toml) to the next stable
 [Cargo.lock](Cargo.lock) and merge both files into `master`. Pushes that
 leave the version unchanged run CI without publishing.
 
-GitHub Actions checks `structured-tools --version` on all four platforms.
+GitHub Actions checks `structured-tools --version`, runs the integration suite
+against each release executable and verifies the extracted archives on all four platforms.
 Once all checks pass, it tags the tested commit as `vMAJOR.MINOR.PATCH`
 and publishes the attested archives, signed Packslip manifest and
 `SHA256SUMS` to GitHub Releases.

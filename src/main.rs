@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 macro_rules! ensure {
     ($cond:expr, $($arg:tt)+) => {
         if !$cond {
@@ -5,7 +6,6 @@ macro_rules! ensure {
         }
     };
 }
-
 mod broker;
 mod edits;
 mod lsp;
@@ -14,575 +14,305 @@ mod registry;
 mod shim;
 mod symbols;
 mod tools;
-
-use lsp::{MAX_FRAME_BYTES, discover_project_root, file_path, is_truly_relative, simplified};
+use lsp::*;
 use serde_json::{Value, json};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
-use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
-
+use std::{env, process::ExitCode};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
+const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
-    #[error("{0}")]
-    Message(Cow<'static, str>),
-    #[error("{0}: {1}")]
-    Context(Cow<'static, str>, #[source] Box<Error>),
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    Int(#[from] std::num::ParseIntError),
-    #[error("timed out")]
-    Timeout(#[from] tokio::time::error::Elapsed),
-}
-
+#[error("{0}")]
+pub struct Error(String);
 pub type Result<T> = std::result::Result<T, Error>;
-
+type Target = Result<(PathBuf, Option<String>)>;
 impl Error {
-    pub fn context(self, context: impl Into<Cow<'static, str>>) -> Self {
-        Self::Context(context.into(), Box::new(self))
+    pub fn context(self, ctx: impl std::fmt::Display) -> Self {
+        Self(format!("{ctx}: {self}"))
     }
 }
-
-impl From<&'static str> for Error {
-    fn from(s: &'static str) -> Self {
-        Self::Message(Cow::Borrowed(s))
-    }
+macro_rules! from_err {
+    (into: $($t:ty),+) => { $(impl From<$t> for Error { fn from(e: $t) -> Self { Self(e.into()) } })+ };
+    ($($t:ty),+) => { $(impl From<$t> for Error { fn from(e: $t) -> Self { Self(e.to_string()) } })+ };
+    ($t:ty => $m:expr) => { impl From<$t> for Error { fn from(_: $t) -> Self { Self($m.into()) } } };
 }
-
-impl From<String> for Error {
-    fn from(s: String) -> Self {
-        Self::Message(Cow::Owned(s))
-    }
+from_err!(into: &str, String);
+from_err!(io::Error, serde_json::Error, std::num::ParseIntError);
+from_err!(tokio::time::error::Elapsed => "timed out");
+pub(crate) fn error(id: Value, code: i64, message: impl AsRef<str>) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message.as_ref()}})
 }
 
 fn main() -> ExitCode {
-    if let Some(res) = maybe_serve_internal_broker() {
-        return match res {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    match shim::maybe_dispatch() {
-        Ok(Some(code)) => return code,
-        Ok(None) => {}
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
-        }
-    }
-    if let Err(err) = run() {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let internal = env::var_os(INTERNAL_BROKER_ENV).as_deref() == Some(std::ffi::OsStr::new("1"));
+    let res = match (internal, args.as_slice()) {
+        (true, [f, dir]) if f == "--broker" => serve_broker(dir),
+        _ => match shim::maybe_dispatch() {
+            Ok(Some(code)) => return code,
+            Ok(None) => run(&args),
+            Err(err) => Err(err),
+        },
+    };
+    if let Err(err) = res {
         eprintln!("error: {err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
-
-fn maybe_serve_internal_broker() -> Option<Result<()>> {
-    if env::var_os(lsp::INTERNAL_BROKER_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
-        return None;
-    }
-    let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
-    if args.len() != 2 || args[0] != "--broker" {
-        return None;
-    }
-    Some(serve_broker_root(PathBuf::from(&args[1])))
+fn serve_broker(root: &std::ffi::OsStr) -> Result<()> {
+    let r = Path::new(root).canonicalize();
+    let r = r.map_err(|e| Error::from(e).context("resolving project root"))?;
+    ensure!(r.is_dir(), "project root must be a directory");
+    broker::serve(r)
 }
-
-fn serve_broker_root(root: PathBuf) -> Result<()> {
-    let root = root
-        .canonicalize()
-        .map_err(|e| Error::from(e).context("resolving project root"))?;
-    ensure!(root.is_dir(), "project root must be a directory");
-    broker::serve(root)
-}
-
-fn run() -> Result<()> {
-    let mut args = env::args_os().skip(1);
-    let Some(mut arg) = args.next() else {
+fn run(args: &[std::ffi::OsString]) -> Result<()> {
+    let Some((first, rest)) = args.split_first() else {
         return run_mcp();
     };
-    if arg == "shim" {
-        return shim::run_cli(&args.collect::<Vec<_>>());
+    match (first.to_str(), rest) {
+        (Some("shim"), _) => return shim::run_cli(rest),
+        (Some("lsp"), [d, c @ ..]) if d == "--" && !c.is_empty() => return mux::proxy(c.to_vec()),
+        (Some("lsp"), _) => return Err("expected lsp -- SERVER [ARGS...]".into()),
+        (Some("--broker"), [dir]) => return serve_broker(dir),
+        (Some("--broker"), []) => return Err("missing broker directory".into()),
+        (Some("--broker"), _) => return Err("unexpected broker argument".into()),
+        (Some("--version" | "-V"), _) => println!("structured-tools {VERSION}"),
+        (Some("--help" | "-h"), _) => println!("{HELP}"),
+        _ => return Err(format!("unknown argument {first:?}").into()),
     }
-    if arg == "lsp" {
-        arg = args.next().ok_or("expected lsp -- SERVER [ARGS...]")?;
-        if arg == "--" {
-            let command: Vec<_> = args.collect();
-            ensure!(!command.is_empty(), "expected lsp -- SERVER [ARGS...]");
-            return mux::proxy(command);
-        }
-    } else if arg == "--broker" {
-        let root = PathBuf::from(args.next().ok_or("missing broker directory")?);
-        ensure!(args.next().is_none(), "unexpected broker argument");
-        return serve_broker_root(root);
-    }
-    if arg == "--version" || arg == "-V" {
-        println!("structured-tools {VERSION}");
-        return Ok(());
-    } else if arg != "--help" && arg != "-h" {
-        return Err(format!("unknown argument {arg:?}").into());
-    }
-    println!(
-        "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit."
-    );
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RootsState {
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Roots {
+    #[default]
     Unsupported,
-    Pending,
-    Resolved,
+    Pending(Option<Value>),
+    Resolved(Vec<PathBuf>),
     Failed,
 }
-
-struct ProjectEntry {
-    client: broker::Client,
-    last_used: Instant,
-}
-
+#[derive(Default)]
 struct McpSession {
     cwd: PathBuf,
     home: Option<PathBuf>,
-    clients: BTreeMap<PathBuf, ProjectEntry>,
-    client_roots: Vec<PathBuf>,
-    roots_state: RootsState,
-    pending_roots_id: Option<Value>,
+    clients: std::collections::BTreeMap<PathBuf, (broker::Client, Instant)>,
+    roots: Roots,
     next_server_req: u64,
     idle_ttl: Option<Duration>,
     max_projects: usize,
 }
-
 impl McpSession {
     fn open() -> Result<Self> {
-        let cwd = env::current_dir()?.canonicalize()?;
-        let idle_secs = env::var("STRUCTURED_TOOLS_IDLE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(600);
-        let max_projects = env::var("STRUCTURED_TOOLS_MAX_PROJECTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(8)
-            .max(1);
+        let env_u64 = |k| env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+        let idle = env_u64("STRUCTURED_TOOLS_IDLE_SECS").unwrap_or(600);
         Ok(Self {
-            cwd,
+            cwd: env::current_dir()?.canonicalize()?,
             home: registry::user_home(),
-            clients: BTreeMap::new(),
-            client_roots: vec![],
-            roots_state: RootsState::Unsupported,
-            pending_roots_id: None,
-            next_server_req: 0,
-            idle_ttl: (idle_secs > 0).then(|| Duration::from_secs(idle_secs)),
-            max_projects,
+            idle_ttl: (idle > 0).then(|| Duration::from_secs(idle)),
+            max_projects: env_u64("STRUCTURED_TOOLS_MAX_PROJECTS").unwrap_or(8).max(1) as usize,
+            ..Default::default()
         })
     }
-
-    fn evict_idle(&mut self) {
-        let Some(ttl) = self.idle_ttl else {
-            return;
+    fn roots(&self) -> &[PathBuf] {
+        let Roots::Resolved(r) = &self.roots else {
+            return &[];
         };
-        let now = Instant::now();
-        self.clients
-            .retain(|_, entry| now.duration_since(entry.last_used) < ttl);
+        r
     }
-
-    fn ensure_capacity(&mut self, incoming: &Path) {
-        self.evict_idle();
-        if self.clients.contains_key(incoming) || self.clients.len() < self.max_projects {
-            return;
-        }
-        if let Some(oldest) = self
-            .clients
-            .iter()
-            .min_by_key(|(_, e)| e.last_used)
-            .map(|(k, _)| k.clone())
-        {
-            self.clients.remove(&oldest);
+    fn discover(&self, p: &Path) -> Result<PathBuf> {
+        discover_project_root(p, self.roots(), self.home.as_deref())
+    }
+    fn evict_idle(&mut self) {
+        if let Some(ttl) = self.idle_ttl {
+            self.clients.retain(|_, (_, t)| t.elapsed() < ttl);
         }
     }
-
     fn call_broker(&mut self, root: &PathBuf, params: &Value) -> Result<(Value, bool)> {
         if !self.clients.contains_key(root) {
-            self.ensure_capacity(root);
-            let client = broker::Client::open(root.clone())?;
-            self.clients.insert(
-                root.clone(),
-                ProjectEntry {
-                    client,
-                    last_used: Instant::now(),
-                },
-            );
-        }
-        let res = {
-            let entry = self.clients.get_mut(root).unwrap();
-            entry.last_used = Instant::now();
-            entry.client.call_or_reconnect(params)
-        };
-        match res {
-            Ok(out) => {
-                if let Some(entry) = self.clients.get_mut(root) {
-                    entry.last_used = Instant::now();
-                }
-                Ok(out)
+            self.evict_idle();
+            if self.clients.len() >= self.max_projects {
+                let old = self.clients.iter().min_by_key(|e| e.1.1).unwrap().0.clone();
+                self.clients.remove(&old);
             }
-            Err(err) => {
-                self.clients.remove(root);
-                Err(err)
-            }
+            let c = broker::Client::open(root.clone())?;
+            self.clients.insert(root.clone(), (c, Instant::now()));
         }
+        let (client, last) = self.clients.get_mut(root).unwrap();
+        *last = Instant::now();
+        let res = client.call_or_reconnect(params);
+        if res.is_ok() {
+            self.clients.get_mut(root).unwrap().1 = Instant::now();
+        } else {
+            self.clients.remove(root);
+        }
+        res
     }
-
     fn needs_client_roots(&self, msg: &Value) -> bool {
-        if self.roots_state != RootsState::Pending
-            || self.pending_roots_id.is_none()
-            || msg["method"] != "tools/call"
-        {
-            return false;
-        }
         let args = &msg["params"]["arguments"];
-        if args.get("root").is_some() {
-            return false;
-        }
-        if args
-            .get("path")
-            .and_then(Value::as_str)
-            .is_some_and(|raw| normalize_path(raw).is_ok_and(|p| p.is_absolute()))
-        {
-            return false;
-        }
-        true
+        let has_abs = |s: &str| normalize_path(s).is_ok_and(|p| p.is_absolute());
+        matches!(self.roots, Roots::Pending(Some(_)))
+            && msg["method"] == "tools/call"
+            && !args["root"].as_str().is_some_and(|s| !s.is_empty())
+            && !args["path"].as_str().is_some_and(has_abs)
     }
-
     fn handle_response(&mut self, msg: &Value) {
-        let Some(pending) = &self.pending_roots_id else {
-            return;
-        };
-        if msg["id"] != *pending {
+        use Roots::*;
+        if !matches!(&self.roots, Pending(Some(id)) if msg["id"] == *id) {
             return;
         }
-        self.pending_roots_id = None;
-        if msg.get("error").is_some_and(|e| !e.is_null()) {
-            self.client_roots.clear();
-            self.roots_state = RootsState::Failed;
-            return;
-        }
-        let Some(roots) = msg
-            .get("result")
-            .and_then(|r| r.get("roots"))
-            .and_then(Value::as_array)
-        else {
-            self.client_roots.clear();
-            self.roots_state = RootsState::Failed;
+        let ok = msg["error"].is_null();
+        let Some(roots) = ok.then(|| msg["result"]["roots"].as_array()).flatten() else {
+            self.roots = Failed;
             return;
         };
         let mut next = vec![];
-        for r in roots {
-            if let Some(uri) = r["uri"].as_str()
-                && let Some(path) = file_path(uri)
-                && let Ok(canon) = path.canonicalize()
-                && canon.is_dir()
-                && !next.contains(&canon)
-            {
-                next.push(canon);
+        let to_c = |r: &Value| file_path(r["uri"].as_str()?)?.canonicalize().ok();
+        for c in roots.iter().filter_map(to_c) {
+            if c.is_dir() && !next.contains(&c) {
+                next.push(c);
             }
         }
-        self.client_roots = next;
-        self.roots_state = RootsState::Resolved;
+        let bad = !roots.is_empty() && next.is_empty();
+        self.roots = if bad { Failed } else { Resolved(next) };
     }
-
-    fn request_roots(&mut self, out: &mut impl Write, invalidate: bool) -> Result<()> {
-        if invalidate {
-            self.client_roots.clear();
-        }
-        if self.roots_state == RootsState::Unsupported {
-            return Ok(());
-        }
-        self.roots_state = RootsState::Pending;
-        self.next_server_req += 1;
-        let id = json!(format!("st-roots-{}", self.next_server_req));
-        self.pending_roots_id = Some(id.clone());
-        let req = json!({"jsonrpc":"2.0","id":id,"method":"roots/list","params":{}});
-        writeln!(out, "{req}")?;
-        out.flush()?;
-        Ok(())
-    }
-
-    fn ensure_roots_ready(&self) -> Result<()> {
-        match self.roots_state {
-            RootsState::Unsupported | RootsState::Resolved => Ok(()),
-            RootsState::Pending => Err(
-                "client workspace roots are still pending (no roots/list reply yet); pass an explicit 'root' or an absolute 'path', or retry"
-                    .into(),
-            ),
-            RootsState::Failed => Err(
-                "client roots/list request failed or returned an invalid result; pass an explicit 'root' or an absolute 'path'"
-                    .into(),
-            ),
-        }
-    }
-
-    fn resolve_root_arg(&self, raw: &str) -> Result<PathBuf> {
-        let p = normalize_path(raw)?;
-        let abs = if p.is_absolute() {
-            p
-        } else if is_truly_relative(&p) {
-            simplified(&self.cwd).join(p)
-        } else {
-            return Err(format!("invalid root path {raw:?}").into());
-        };
-        let canon = abs.canonicalize().map_err(|e| {
-            Error::from(e).context(format!("resolving root {}", simplified(&abs).display()))
-        })?;
-        ensure!(
-            canon.is_dir(),
-            "root {} is not a directory",
-            simplified(&canon).display()
-        );
-        Ok(canon)
-    }
-
     fn run_tool(&mut self, params: &Value) -> Result<(Value, bool)> {
         self.evict_idle();
         let name = params["name"].as_str().unwrap_or_default();
-        let args_val = &params["arguments"];
-        ensure!(
-            args_val.is_null() || args_val.is_object(),
-            "arguments must be an object"
-        );
-        let mut forwarded_args = args_val.as_object().cloned().unwrap_or_default();
-        let explicit_root = match forwarded_args.remove("root") {
-            Some(v) => {
-                let s = v
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("root must be a nonempty string")?;
-                Some(self.resolve_root_arg(s)?)
-            }
-            None => None,
-        };
-        let raw_path = match forwarded_args.get("path") {
-            Some(v) => {
-                let s = v
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("path must be a nonempty string")?;
-                Some(s)
-            }
-            None => None,
-        };
-
-        if name == "status" && explicit_root.is_none() && raw_path.is_none() {
+        let av = &params["arguments"];
+        let ok = av.is_null() || av.is_object();
+        ensure!(ok, "arguments must be an object");
+        let mut args = av.as_object().cloned().unwrap_or_default();
+        fn nonempty<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("{k} must be a nonempty string").into())
+        }
+        let mut explicit = None;
+        if let Some(v) = args.remove("root") {
+            let raw = nonempty(&v, "root")?;
+            let p = normalize_path(raw)?;
+            let valid = p.is_absolute() || is_truly_relative(&p);
+            ensure!(valid, "invalid root path {raw:?}");
+            let c = canon(&simplified(&self.cwd).join(p), "resolving root")?;
+            ensure!(c.is_dir(), "root {} is not a directory", disp(&c));
+            explicit = Some(c);
+        }
+        let raw_path = args.get("path").map(|v| nonempty(v, "path")).transpose()?;
+        if name == "status" && explicit.is_none() && raw_path.is_none() {
             return Ok((self.global_status(), false));
         }
-
-        let (target_root, rewritten_path) = match raw_path {
-            Some(raw) => self.resolve_project_path(raw, explicit_root)?,
-            None => (self.resolve_project_dir(explicit_root)?, None),
-        };
+        let (target_root, rewritten) = self.resolve(raw_path, explicit)?;
         if name == "status" {
-            forwarded_args.remove("path");
-        } else if let Some(rel) = rewritten_path {
-            forwarded_args.insert("path".into(), json!(rel));
+            args.remove("path");
+        } else if let Some(rel) = rewritten {
+            args.insert("path".into(), json!(rel));
         }
-        let call = json!({"name": name, "arguments": forwarded_args});
-        self.call_broker(&target_root, &call)
+        self.call_broker(&target_root, &json!({"name": name, "arguments": args}))
     }
-
-    fn resolve_project_dir(&self, explicit_root: Option<PathBuf>) -> Result<PathBuf> {
-        if let Some(r) = explicit_root {
-            return Ok(r);
-        }
-        self.ensure_roots_ready()?;
-        if self.client_roots.len() == 1 {
-            return discover_project_root(
-                &self.client_roots[0],
-                &self.client_roots,
-                self.home.as_deref(),
-            );
-        }
-        if self.client_roots.len() > 1 {
-            let list: Vec<_> = self
-                .client_roots
-                .iter()
-                .map(|r| simplified(r).display().to_string())
-                .collect();
-            return Err(format!(
-                "multiple workspace roots active ({}); pass 'root' or 'path'",
-                list.join(", ")
-            )
-            .into());
-        }
-        discover_project_root(&self.cwd, &[], self.home.as_deref())
+    fn resolve_existing(&self, p: &Path, exp: Option<PathBuf>) -> Target {
+        let c = canon(p, "resolving")?;
+        let root = exp.map_or_else(|| self.discover(&c), |r| check_inside(&c, &r).map(|()| r))?;
+        let (dc, dr) = (disp(&c), disp(&root));
+        let rel = simplified(&c).strip_prefix(simplified(&root));
+        let rel = rel.map_err(|_| format!("resolved path {dc} is outside project root {dr}"))?;
+        Ok((root, Some(rel_str(rel)?)))
     }
-
-    fn resolve_existing_path(&self, joined: &Path) -> Result<(PathBuf, String)> {
-        let canon = joined.canonicalize().map_err(|e| {
-            Error::from(e).context(format!("resolving {}", simplified(joined).display()))
-        })?;
-        let broker_root = discover_project_root(&canon, &self.client_roots, self.home.as_deref())?;
-        let rel = canon.strip_prefix(&broker_root).map_err(|_| {
-            format!(
-                "resolved path {} is outside project root {}",
-                simplified(&canon).display(),
-                simplified(&broker_root).display()
-            )
-        })?;
-        Ok((broker_root, rel_to_string(rel)?))
-    }
-
-    fn resolve_relative_under(&self, base: &Path, rel: &Path) -> Result<(PathBuf, Option<String>)> {
-        let joined = simplified(base).join(rel);
-        if joined.exists() {
-            let (root, norm_rel) = self.resolve_existing_path(&joined)?;
-            return Ok((root, Some(norm_rel)));
-        }
-        let broker_root = discover_project_root(base, &self.client_roots, self.home.as_deref())?;
-        let prefixed = match base.strip_prefix(&broker_root) {
-            Ok(prefix) if !prefix.as_os_str().is_empty() => Some(rel_to_string(&prefix.join(rel))?),
-            _ => None,
-        };
-        Ok((broker_root, prefixed))
-    }
-
-    fn resolve_project_path(
-        &self,
-        raw_path: &str,
-        explicit_root: Option<PathBuf>,
-    ) -> Result<(PathBuf, Option<String>)> {
-        let p = normalize_path(raw_path)?;
-        if p.is_absolute() {
-            let canon = p.canonicalize().map_err(|e| {
-                Error::from(e).context(format!("resolving {}", simplified(&p).display()))
-            })?;
-            let broker_root = match explicit_root {
-                Some(r) => {
-                    ensure!(
-                        canon.starts_with(&r),
-                        "path {} is outside root {}",
-                        simplified(&canon).display(),
-                        simplified(&r).display()
-                    );
-                    r
+    fn resolve(&self, raw: Option<&str>, exp: Option<PathBuf>) -> Target {
+        let rel_p = match (raw, exp) {
+            (None, Some(r)) => return Ok((r, None)),
+            (None, None) => None,
+            (Some(raw), exp) => {
+                let p = normalize_path(raw)?;
+                if p.is_absolute() {
+                    return self.resolve_existing(&p, exp);
                 }
-                None => discover_project_root(&canon, &self.client_roots, self.home.as_deref())?,
-            };
-            let rel = canon
-                .strip_prefix(&broker_root)
-                .map_err(|_| "failed to relativize path")?;
-            return Ok((broker_root, Some(rel_to_string(rel)?)));
-        }
-
-        ensure!(
-            is_truly_relative(&p),
-            "invalid path {raw_path:?}; pass an absolute path or a relative path"
-        );
-
-        if let Some(r) = explicit_root {
-            return Ok((r, None));
-        }
-
-        self.ensure_roots_ready()?;
-
-        if self.client_roots.len() == 1 {
-            return self.resolve_relative_under(&self.client_roots[0], &p);
-        }
-
-        if self.client_roots.len() > 1 {
-            let matches: Vec<&PathBuf> = self
-                .client_roots
-                .iter()
-                .filter(|r| simplified(r).join(&p).exists())
-                .collect();
-            if matches.len() == 1 {
-                return self
-                    .resolve_existing_path(&simplified(matches[0]).join(&p))
-                    .map(|(root, rel)| (root, Some(rel)));
+                let msg = format!("invalid path {raw:?}; pass an absolute path or a relative path");
+                ensure!(is_truly_relative(&p), "{msg}");
+                if let Some(r) = exp {
+                    let j = simplified(&r).join(&p);
+                    let chk = j.exists().then(|| canon(&j, "resolving")).transpose()?;
+                    check_inside(&chk.unwrap_or_else(|| normalize_abs(&j)), &r)?;
+                    return Ok((r, None));
+                }
+                Some(p)
             }
-            let roots: Vec<_> = self
-                .client_roots
-                .iter()
-                .map(|r| simplified(r).display().to_string())
-                .collect();
-            return Err(format!(
-                "relative path {raw_path:?} is ambiguous or missing across workspace roots ({}); pass an absolute 'path' or explicit 'root'",
-                roots.join(", ")
-            )
-            .into());
+        };
+        let base = match &self.roots {
+            Roots::Pending(_) => return Err("client workspace roots are still pending (no roots/list reply yet); pass an explicit 'root' or an absolute 'path', or retry".into()),
+            Roots::Failed => return Err("client roots/list request failed or returned an invalid result; pass an explicit 'root' or an absolute 'path'".into()),
+            Roots::Resolved(r) if r.len() == 1 => &r[0],
+            Roots::Resolved(r) if r.len() > 1 => {
+                let rs: Vec<_> = r.iter().map(|x| disp(x).to_string()).collect();
+                let rs = rs.join(", ");
+                let Some(p) = &rel_p else {
+                    return Err(format!("multiple workspace roots active ({rs}); pass 'root' or 'path'").into());
+                };
+                let has = |x: &&PathBuf| simplified(x).join(p).exists();
+                if let [only] = r.iter().filter(has).collect::<Vec<_>>().as_slice() {
+                    return self.resolve_existing(&simplified(only).join(p), None);
+                }
+                let raw = raw.unwrap();
+                return Err(format!("relative path {raw:?} is ambiguous or missing across workspace roots ({rs}); pass an absolute 'path' or explicit 'root'").into());
+            }
+            _ => &self.cwd,
+        };
+        let Some(p) = rel_p else {
+            return Ok((self.discover(base)?, None));
+        };
+        let joined = simplified(base).join(&p);
+        if joined.exists() {
+            return self.resolve_existing(&joined, None);
         }
-
-        self.resolve_relative_under(&self.cwd, &p)
+        let root = self.discover(base)?;
+        let pre = simplified(base).strip_prefix(simplified(&root)).ok();
+        let rel = pre.filter(|pr| !pr.as_os_str().is_empty());
+        Ok((root, rel.map(|pr| rel_str(&pr.join(&p))).transpose()?))
     }
-
     fn global_status(&mut self) -> Value {
         self.evict_idle();
-        let roots: Vec<PathBuf> = self.clients.keys().cloned().collect();
         let mut projects = vec![];
-        for root in roots {
-            let call = json!({"name": "status", "arguments": {"include_available": false}});
-            let probe = self.clients.get_mut(&root).map(|entry| {
-                let res = entry.client.call_existing(&call);
-                let idle_secs = entry.last_used.elapsed().as_secs();
-                (res, idle_secs)
-            });
-            match probe {
-                Some((Ok((mut data, false)), idle_secs)) => {
-                    if let Some(obj) = data.as_object_mut() {
-                        obj.insert("idle_secs".into(), json!(idle_secs));
+        let call = json!({"name": "status", "arguments": {"include_available": false}});
+        self.clients
+            .retain(|_, (c, t)| match c.call_existing(&call) {
+                Ok((mut d, false)) => {
+                    if let Some(o) = d.as_object_mut() {
+                        o.insert("idle_secs".into(), json!(t.elapsed().as_secs()));
                     }
-                    projects.push(data);
+                    projects.push(d);
+                    true
                 }
-                _ => {
-                    self.clients.remove(&root);
-                }
-            }
-        }
-        let client_roots: Vec<_> = self
-            .client_roots
-            .iter()
-            .map(|r| simplified(r).display().to_string())
-            .collect();
-        json!({
-            "mode": "global",
-            "shim_pid": std::process::id(),
-            "client_roots": client_roots,
+                Ok((_, true)) => true,
+                Err(_) => false,
+            });
+        let roots: Vec<_> = self.roots().iter().map(|r| disp(r).to_string()).collect();
+        json!({"mode": "global", "shim_pid": std::process::id(), "client_roots": roots,
             "idle_timeout_secs": self.idle_ttl.map_or(0, |d| d.as_secs()),
-            "max_projects": self.max_projects,
-            "projects": projects,
-        })
+            "max_projects": self.max_projects, "projects": projects})
     }
 }
-
+fn check_inside(p: &Path, r: &Path) -> Result<()> {
+    let (ok, dp, dr) = (path_starts_with(p, r), disp(p), disp(r));
+    ensure!(ok, "path {dp} is outside project root {dr}");
+    Ok(())
+}
 fn normalize_path(raw: &str) -> Result<PathBuf> {
     ensure!(!raw.is_empty(), "path must not be empty");
-    ensure!(
-        !raw.get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("file://")),
-        "pass a filesystem path rather than a file:// URI"
-    );
+    let uri = raw.get(..7).unwrap_or("").eq_ignore_ascii_case("file://");
+    ensure!(!uri, "pass a filesystem path rather than a file:// URI");
     Ok(simplified(Path::new(raw)).to_path_buf())
 }
-
-fn rel_to_string(rel: &Path) -> Result<String> {
+fn rel_str(rel: &Path) -> Result<String> {
     let s = rel.to_str().ok_or("non-UTF-8 path")?;
-    #[cfg(windows)]
-    return Ok(s.replace('\\', "/"));
-    #[cfg(not(windows))]
-    Ok(s.to_owned())
+    Ok(cfg!(windows)
+        .then(|| s.replace('\\', "/"))
+        .unwrap_or_else(|| s.to_owned()))
 }
-
+fn write_json(out: &mut impl Write, val: &Value) -> io::Result<()> {
+    writeln!(out, "{val}")?;
+    out.flush()
+}
 #[derive(Debug, PartialEq, Eq)]
 enum LineFrame {
     Line(String),
@@ -590,203 +320,123 @@ enum LineFrame {
     InvalidUtf8,
     Eof,
 }
-
-fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<LineFrame> {
-    let mut buf = Vec::new();
-    let mut too_large = false;
+fn read_bounded_line(reader: &mut impl BufRead, max: usize) -> io::Result<LineFrame> {
+    let (mut buf, mut big) = (Vec::new(), false);
     loop {
-        let available = match reader.fill_buf() {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         };
-        if available.is_empty() {
-            if too_large {
-                return Ok(LineFrame::TooLarge);
-            }
-            if buf.is_empty() {
-                return Ok(LineFrame::Eof);
-            }
-            return Ok(match String::from_utf8(buf) {
-                Ok(line) => LineFrame::Line(line),
-                Err(_) => LineFrame::InvalidUtf8,
-            });
+        let (eof, nl) = (avail.is_empty(), avail.iter().position(|&b| b == b'\n'));
+        let take = nl.map_or(avail.len(), |pos| pos + 1);
+        if !big && buf.len().saturating_add(take) > max {
+            (big, buf) = (true, Vec::new());
+        } else if !big {
+            buf.extend_from_slice(&avail[..take]);
         }
-
-        let newline_pos = available.iter().position(|&b| b == b'\n');
-        let take_len = newline_pos.map_or(available.len(), |pos| pos + 1);
-
-        if !too_large {
-            if buf.len().saturating_add(take_len) > max_bytes {
-                too_large = true;
-                buf.clear();
-            } else {
-                buf.extend_from_slice(&available[..take_len]);
-            }
-        }
-
-        reader.consume(take_len);
-
-        if newline_pos.is_some() {
-            if too_large {
-                return Ok(LineFrame::TooLarge);
-            }
-            return Ok(match String::from_utf8(buf) {
-                Ok(line) => LineFrame::Line(line),
-                Err(_) => LineFrame::InvalidUtf8,
+        reader.consume(take);
+        if eof || nl.is_some() {
+            return Ok(match (big, eof && buf.is_empty()) {
+                (true, _) => LineFrame::TooLarge,
+                (_, true) => LineFrame::Eof,
+                _ => String::from_utf8(buf).map_or(LineFrame::InvalidUtf8, LineFrame::Line),
             });
         }
     }
 }
-
 fn run_mcp() -> Result<()> {
     let mut session = McpSession::open()?;
-    let (tx, rx) = mpsc::sync_channel::<io::Result<LineFrame>>(64);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<LineFrame>>(64);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
         loop {
-            match read_bounded_line(&mut stdin, MAX_FRAME_BYTES) {
-                Ok(LineFrame::Eof) => return,
-                Ok(frame) => {
-                    if tx.send(Ok(frame)).is_err() {
-                        return;
-                    }
-                }
-                Err(err) => {
-                    let _ = tx.send(Err(err));
-                    return;
-                }
+            let r = read_bounded_line(&mut stdin, MAX_FRAME_BYTES);
+            let done = matches!(r, Ok(LineFrame::Eof) | Err(_));
+            if matches!(r, Ok(LineFrame::Eof)) || tx.send(r).is_err() || done {
+                break;
             }
         }
     });
-
-    let mut out = io::stdout().lock();
-    let mut buffered: VecDeque<LineFrame> = VecDeque::new();
+    let (mut out, mut buffered) = (io::stdout().lock(), std::collections::VecDeque::new());
+    let is_resp = |m: &Value| m.get("method").is_none() && m.get("id").is_some();
     loop {
-        let frame = if let Some(frame) = buffered.pop_front() {
-            frame
-        } else {
-            match rx.recv_timeout(Duration::from_secs(30)) {
-                Ok(Ok(frame)) => frame,
-                Ok(Err(err)) => return Err(err.into()),
-                Err(RecvTimeoutError::Timeout) => {
+        let frame = match buffered.pop_front() {
+            Some(f) => f,
+            None => match rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(f) => f?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     session.evict_idle();
                     continue;
                 }
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
-            }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            },
         };
-
-        let line = match frame {
-            LineFrame::Line(line) => line,
-            LineFrame::TooLarge => {
-                writeln!(
-                    out,
-                    "{}",
-                    error(Value::Null, -32600, "Message exceeds 16 MiB")
-                )?;
-                out.flush()?;
-                continue;
-            }
-            LineFrame::InvalidUtf8 => {
-                writeln!(out, "{}", error(Value::Null, -32700, "Parse error"))?;
-                out.flush()?;
-                continue;
-            }
+        let msg: Value = match match frame {
             LineFrame::Eof => return Ok(()),
-        };
-
-        let msg: Value = match serde_json::from_str(&line) {
-            Ok(msg) => msg,
-            Err(_) => {
-                writeln!(out, "{}", error(Value::Null, -32700, "Parse error"))?;
-                out.flush()?;
+            LineFrame::TooLarge => Err((-32600, "Message exceeds 16 MiB")),
+            LineFrame::InvalidUtf8 => Err((-32700, "Parse error")),
+            LineFrame::Line(l) => serde_json::from_str(&l).map_err(|_| (-32700, "Parse error")),
+        } {
+            Ok(m) => m,
+            Err((c, m)) => {
+                write_json(&mut out, &error(Value::Null, c, m))?;
                 continue;
             }
         };
-
-        if msg.get("method").is_none() && msg.get("id").is_some() {
+        if is_resp(&msg) {
             session.handle_response(&msg);
             continue;
         }
-
         if session.needs_client_roots(&msg) {
-            let deadline = Instant::now() + Duration::from_millis(500);
-            while session.roots_state == RootsState::Pending
-                && session.pending_roots_id.is_some()
-                && buffered.len() < 64
-            {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
+            let dl = Instant::now() + Duration::from_millis(500);
+            while matches!(session.roots, Roots::Pending(Some(_))) && buffered.len() < 64 {
+                let Some(rem) = dl.checked_duration_since(Instant::now()) else {
                     break;
-                }
-                match rx.recv_timeout(rem) {
-                    Ok(Ok(LineFrame::Line(next_line))) => {
-                        if let Ok(next_msg) = serde_json::from_str::<Value>(&next_line)
-                            && next_msg.get("method").is_none()
-                            && next_msg.get("id").is_some()
-                        {
-                            session.handle_response(&next_msg);
-                            continue;
-                        }
-                        buffered.push_back(LineFrame::Line(next_line));
-                    }
-                    Ok(Ok(other_frame)) => {
-                        buffered.push_back(other_frame);
-                    }
-                    Ok(Err(err)) => return Err(err.into()),
-                    Err(_) => break,
+                };
+                let Ok(r) = rx.recv_timeout(rem) else { break };
+                match r? {
+                    LineFrame::Line(s) => match serde_json::from_str::<Value>(&s) {
+                        Ok(m) if is_resp(&m) => session.handle_response(&m),
+                        _ => buffered.push_back(LineFrame::Line(s)),
+                    },
+                    other => buffered.push_back(other),
                 }
             }
         }
-
         if let Some(reply) = handle(&mut session, msg, &mut out)? {
-            writeln!(out, "{reply}")?;
-            out.flush()?;
+            write_json(&mut out, &reply)?;
         }
     }
 }
-
-fn error(id: Value, code: i32, message: &str) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
-}
-
 fn handle(session: &mut McpSession, msg: Value, out: &mut impl Write) -> Result<Option<Value>> {
     if msg["jsonrpc"] != "2.0" || !msg["method"].is_string() {
         return Ok(Some(error(Value::Null, -32600, "Invalid request")));
     }
     let method = msg["method"].as_str().unwrap_or_default();
     let Some(id) = msg.get("id").cloned() else {
-        match method {
-            "notifications/initialized" | "initialized" => {
-                let _ = session.request_roots(out, false);
-            }
-            "notifications/roots/list_changed" => {
-                let _ = session.request_roots(out, true);
-            }
-            _ => (),
+        let m = method.strip_prefix("notifications/").unwrap_or(method);
+        if (m == "initialized" || method == "notifications/roots/list_changed")
+            && session.roots != Roots::Unsupported
+        {
+            session.next_server_req += 1;
+            let id = json!(format!("st-roots-{}", session.next_server_req));
+            session.roots = Roots::Pending(Some(id.clone()));
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"roots/list","params":{}});
+            write_json(out, &req)?;
         }
         return Ok(None);
     };
     let params = &msg["params"];
     let result = match method {
         "initialize" => {
-            session.client_roots.clear();
-            session.pending_roots_id = None;
-            session.roots_state = if params["capabilities"]["roots"].is_object() {
-                RootsState::Pending
-            } else {
-                RootsState::Unsupported
-            };
-            let version = params["protocolVersion"]
-                .as_str()
-                .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26" | "2025-06-18"))
-                .unwrap_or("2025-11-25");
-            json!({
-                "protocolVersion": version,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "structured-tools", "version": VERSION}
-            })
+            use Roots::*;
+            let ok = params["capabilities"]["roots"].is_object();
+            session.roots = if ok { Pending(None) } else { Unsupported };
+            let v = params["protocolVersion"].as_str().unwrap_or_default();
+            let vs = ["2024-11-05", "2025-03-26", "2025-06-18"];
+            let ver = if vs.contains(&v) { v } else { "2025-11-25" };
+            json!({"protocolVersion": ver, "capabilities": {"tools": {}}, "serverInfo": {"name": "structured-tools", "version": VERSION}})
         }
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools::list()}),
@@ -795,14 +445,9 @@ fn handle(session: &mut McpSession, msg: Value, out: &mut impl Write) -> Result<
                 return Ok(Some(error(id, -32602, "Unknown tool")));
             }
             let (text, failed) = match session.run_tool(params) {
-                Ok((data, is_err)) => {
-                    let s = match data {
-                        Value::String(s) if is_err => s,
-                        other => other.to_string(),
-                    };
-                    (s, is_err)
-                }
-                Err(err) => (err.to_string(), true),
+                Ok((Value::String(s), true)) => (s, true),
+                Ok((d, e)) => (d.to_string(), e),
+                Err(e) => (e.to_string(), true),
             };
             json!({"content":[{"type":"text","text":text}],"isError":failed})
         }
@@ -814,317 +459,82 @@ fn handle(session: &mut McpSession, msg: Value, out: &mut impl Write) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::io::{BufReader, Cursor};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new(label: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!(
-                "structured-tools-main-{label}-{}-{n}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path.canonicalize().unwrap())
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn test_session(cwd: PathBuf) -> McpSession {
-        McpSession {
+    fn mk_session(cwd: PathBuf, roots: bool) -> (McpSession, Vec<Value>) {
+        let mut s = McpSession {
             cwd,
-            home: None,
-            clients: BTreeMap::new(),
-            client_roots: vec![],
-            roots_state: RootsState::Unsupported,
-            pending_roots_id: None,
-            next_server_req: 0,
-            idle_ttl: None,
-            max_projects: 8,
-        }
-    }
-
-    fn init_session(session: &mut McpSession, supports_roots: bool) -> Vec<Value> {
-        let mut out = Vec::new();
-        let caps = if supports_roots {
-            json!({"roots": {"listChanged": true}})
-        } else {
-            json!({})
+            ..Default::default()
         };
-        let reply = handle(
-            session,
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":caps}}),
-            &mut out,
-        )
-        .unwrap();
-        assert!(reply.is_some());
-        let notif = handle(
-            session,
-            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            &mut out,
-        )
-        .unwrap();
-        assert!(notif.is_none());
-        String::from_utf8(out)
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    }
-
-    #[test]
-    fn roots_unsupported_falls_back_to_cwd() {
-        let tmp = TestDir::new("roots-unsupported");
-        let cwd = tmp.0.join("cwd-proj");
-        fs::create_dir_all(cwd.join(".git")).unwrap();
-        fs::write(cwd.join("lib.rs"), "fn main() {}").unwrap();
-        let cwd = cwd.canonicalize().unwrap();
-
-        let mut session = test_session(cwd.clone());
-        let sent = init_session(&mut session, false);
-        assert!(sent.is_empty());
-        assert_eq!(session.roots_state, RootsState::Unsupported);
-        assert!(session.pending_roots_id.is_none());
-
-        let (root, rel) = session.resolve_project_path("lib.rs", None).unwrap();
-        assert_eq!(root, cwd);
-        assert_eq!(rel.as_deref(), Some("lib.rs"));
-        assert_eq!(session.resolve_project_dir(None).unwrap(), cwd);
-    }
-
-    #[test]
-    fn roots_pending_expired_refuses_relative_and_allows_explicit_bypass() {
-        let tmp = TestDir::new("roots-pending");
-        let cwd = tmp.0.join("cwd-proj");
-        let repo = tmp.0.join("repo");
-        fs::create_dir_all(cwd.join(".git")).unwrap();
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(cwd.join("lib.rs"), "fn cwd() {}").unwrap();
-        fs::write(repo.join("lib.rs"), "fn repo() {}").unwrap();
-        let cwd = cwd.canonicalize().unwrap();
-        let repo = repo.canonicalize().unwrap();
-
-        let mut session = test_session(cwd);
-        let sent = init_session(&mut session, true);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0]["method"], "roots/list");
-        assert_eq!(session.roots_state, RootsState::Pending);
-        assert_eq!(session.pending_roots_id, Some(sent[0]["id"].clone()));
-
-        let rel_call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hover","arguments":{"path":"lib.rs"}}});
-        let abs_call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hover","arguments":{"path": repo.join("lib.rs")}}});
-        let root_call = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"hover","arguments":{"root": repo, "path":"lib.rs"}}});
-
-        assert!(session.needs_client_roots(&rel_call));
-        assert!(!session.needs_client_roots(&abs_call));
-        assert!(!session.needs_client_roots(&root_call));
-
-        let path_err = session
-            .resolve_project_path("lib.rs", None)
-            .unwrap_err()
-            .to_string();
-        assert!(path_err.contains("root"), "{path_err}");
-        assert!(path_err.contains("path"), "{path_err}");
-        let dir_err = session.resolve_project_dir(None).unwrap_err().to_string();
-        assert!(dir_err.contains("root"), "{dir_err}");
-
-        let (abs_root, abs_rel) = session
-            .resolve_project_path(repo.join("lib.rs").to_str().unwrap(), None)
-            .unwrap();
-        assert_eq!(abs_root, repo);
-        assert_eq!(abs_rel.as_deref(), Some("lib.rs"));
-
-        let (exp_root, exp_rel) = session
-            .resolve_project_path("lib.rs", Some(repo.clone()))
-            .unwrap();
-        assert_eq!(exp_root, repo);
-        assert_eq!(exp_rel, None);
-        assert_eq!(
-            session.resolve_project_dir(Some(repo.clone())).unwrap(),
-            repo
-        );
-    }
-
-    #[test]
-    fn roots_error_and_invalid_reply_transition_to_failed() {
-        let tmp = TestDir::new("roots-failed");
-        let cwd = tmp.0.join("cwd-proj");
-        let repo = tmp.0.join("repo");
-        fs::create_dir_all(cwd.join(".git")).unwrap();
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(cwd.join("lib.rs"), "fn cwd() {}").unwrap();
-        fs::write(repo.join("lib.rs"), "fn repo() {}").unwrap();
-        let cwd = cwd.canonicalize().unwrap();
-        let repo = repo.canonicalize().unwrap();
-
-        for bad_reply in [
-            json!({"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"}}),
-            json!({"jsonrpc":"2.0","result":{"unexpected":true}}),
-        ] {
-            let mut session = test_session(cwd.clone());
-            let sent = init_session(&mut session, true);
-            let mut reply = bad_reply;
-            reply["id"] = sent[0]["id"].clone();
-            session.handle_response(&reply);
-
-            assert_eq!(session.roots_state, RootsState::Failed);
-            assert!(session.pending_roots_id.is_none());
-
-            let rel_call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hover","arguments":{"path":"lib.rs"}}});
-            assert!(!session.needs_client_roots(&rel_call));
-
-            let err = session
-                .resolve_project_path("lib.rs", None)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("root"), "{err}");
-            assert!(err.contains("path"), "{err}");
-            assert!(session.resolve_project_dir(None).is_err());
-
-            let (abs_root, abs_rel) = session
-                .resolve_project_path(repo.join("lib.rs").to_str().unwrap(), None)
-                .unwrap();
-            assert_eq!(abs_root, repo);
-            assert_eq!(abs_rel.as_deref(), Some("lib.rs"));
-            assert_eq!(
-                session.resolve_project_dir(Some(repo.clone())).unwrap(),
-                repo
-            );
-        }
-    }
-
-    #[test]
-    fn roots_delayed_valid_reply_recovers_to_resolved() {
-        let tmp = TestDir::new("roots-delayed");
-        let cwd = tmp.0.join("cwd-proj");
-        let repo = tmp.0.join("repo");
-        fs::create_dir_all(cwd.join(".git")).unwrap();
-        fs::create_dir_all(repo.join(".git")).unwrap();
-        fs::write(cwd.join("lib.rs"), "fn cwd() {}").unwrap();
-        fs::write(repo.join("lib.rs"), "fn repo() {}").unwrap();
-        let cwd = cwd.canonicalize().unwrap();
-        let repo = repo.canonicalize().unwrap();
-
-        let mut session = test_session(cwd.clone());
-        let sent = init_session(&mut session, true);
-        let req_id = sent[0]["id"].clone();
-
-        assert!(session.resolve_project_path("lib.rs", None).is_err());
-
-        session.handle_response(&json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {"roots": [{"uri": crate::lsp::file_uri(&repo).unwrap()}]}
-        }));
-        assert_eq!(session.roots_state, RootsState::Resolved);
-        assert!(session.pending_roots_id.is_none());
-
-        let (resolved_root, rel) = session.resolve_project_path("lib.rs", None).unwrap();
-        assert_eq!(resolved_root, repo);
-        assert_eq!(rel.as_deref(), Some("lib.rs"));
-        assert_eq!(session.resolve_project_dir(None).unwrap(), repo);
-
         let mut out = Vec::new();
-        handle(
-            &mut session,
-            json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"}),
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(session.roots_state, RootsState::Pending);
-        assert!(session.client_roots.is_empty());
-        assert!(session.resolve_project_path("lib.rs", None).is_err());
-
-        let next_req: Value =
-            serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
-        session.handle_response(&json!({
-            "jsonrpc": "2.0",
-            "id": next_req["id"],
-            "result": {"roots": []}
-        }));
-        assert_eq!(session.roots_state, RootsState::Resolved);
-        let (fallback_root, fallback_rel) = session.resolve_project_path("lib.rs", None).unwrap();
-        assert_eq!(fallback_root, cwd);
-        assert_eq!(fallback_rel.as_deref(), Some("lib.rs"));
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities": if roots { json!({"roots":{"listChanged":true}}) } else { json!({}) }}});
+        let notif = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        assert!(handle(&mut s, init, &mut out).unwrap().is_some());
+        assert!(handle(&mut s, notif, &mut out).unwrap().is_none());
+        let txt = String::from_utf8(out).unwrap();
+        let p = |l: &str| serde_json::from_str(l).unwrap();
+        (s, txt.lines().map(p).collect())
     }
-
     #[test]
-    fn read_bounded_line_normal_and_eof_without_newline() {
-        let mut reader = BufReader::with_capacity(4, Cursor::new(b"{\"a\":1}\n{\"b\":2}"));
-        assert_eq!(
-            read_bounded_line(&mut reader, 16).unwrap(),
-            LineFrame::Line("{\"a\":1}\n".into())
-        );
-        assert_eq!(
-            read_bounded_line(&mut reader, 16).unwrap(),
-            LineFrame::Line("{\"b\":2}".into())
-        );
-        assert_eq!(read_bounded_line(&mut reader, 16).unwrap(), LineFrame::Eof);
+    fn roots_lifecycle_and_path_containment() {
+        let base = env::temp_dir().join(format!("st-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (cwd, repo) = (base.join("cwd"), base.join("repo"));
+        for d in [&cwd, &repo] {
+            std::fs::create_dir_all(d.join(".git")).unwrap();
+            std::fs::write(d.join("lib.rs"), "fn f() {}").unwrap();
+        }
+        let (cwd, repo) = (cwd.canonicalize().unwrap(), repo.canonicalize().unwrap());
+        let res = |s: &McpSession, p, r| s.resolve(p, r);
+        let (s0, sent0) = mk_session(cwd.clone(), false);
+        assert!(sent0.is_empty() && s0.roots == Roots::Unsupported);
+        assert_eq!(res(&s0, Some("lib.rs"), None).unwrap().0, cwd);
+        let (mut s, sent) = mk_session(cwd.clone(), true);
+        assert_eq!(s.roots, Roots::Pending(Some(sent[0]["id"].clone())));
+        let call = |a: Value| json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hover","arguments":a}});
+        let cases = json!([[{"path":"lib.rs"}, true], [{"root":null,"path":"lib.rs"}, true], [{"root":"","path":"lib.rs"}, true], [{"path":repo.join("lib.rs")}, false], [{"root":repo,"path":"lib.rs"}, false]]);
+        for row in cases.as_array().unwrap() {
+            assert_eq!(s.needs_client_roots(&call(row[0].clone())), row[1] == true);
+        }
+        assert!(res(&s, Some("lib.rs"), None).is_err() && res(&s, None, None).is_err());
+        let r = || Some(repo.clone());
+        assert_eq!(res(&s, Some("lib.rs"), r()).unwrap(), (repo.clone(), None));
+        assert!(res(&s, Some("../cwd/lib.rs"), r()).is_err());
+        assert!(res(&s, Some("../missing.rs"), r()).is_err());
+        let bads = json!([{"jsonrpc":"2.0","error":{"code":-32601,"message":"no"}}, {"jsonrpc":"2.0","result":{"unexpected":true}}, {"jsonrpc":"2.0","result":{"roots":[{"uri":"https://x/a"}]}}]);
+        for mut b in bads.as_array().unwrap().clone() {
+            let (mut s2, sent2) = mk_session(cwd.clone(), true);
+            b["id"] = sent2[0]["id"].clone();
+            s2.handle_response(&b);
+            assert!(s2.roots == Roots::Failed && res(&s2, Some("lib.rs"), None).is_err());
+        }
+        let resp = |id: &Value, r: Value| json!({"jsonrpc":"2.0","id":id,"result":{"roots":r}});
+        let u = file_uri(&repo).unwrap();
+        s.handle_response(&resp(&sent[0]["id"], json!([{"uri": u}])));
+        assert_eq!(res(&s, Some("lib.rs"), None).unwrap().0, repo);
+        let mut out = Vec::new();
+        let chg = json!({"jsonrpc":"2.0","method":"notifications/roots/list_changed"});
+        handle(&mut s, chg, &mut out).unwrap();
+        let next: Value = serde_json::from_slice(&out).unwrap();
+        s.handle_response(&resp(&next["id"], json!([])));
+        assert_eq!(res(&s, Some("lib.rs"), None).unwrap().0, cwd);
+        let _ = std::fs::remove_dir_all(&base);
     }
-
     #[test]
-    fn read_bounded_line_oversized_drains_and_recovers_next_line() {
-        let input = b"12345678\n123456789\n{\"ok\":1}\n";
-        let mut reader = BufReader::with_capacity(3, Cursor::new(input));
-        assert_eq!(
-            read_bounded_line(&mut reader, 9).unwrap(),
-            LineFrame::Line("12345678\n".into())
-        );
-        assert_eq!(
-            read_bounded_line(&mut reader, 9).unwrap(),
-            LineFrame::TooLarge
-        );
-        assert_eq!(
-            read_bounded_line(&mut reader, 9).unwrap(),
-            LineFrame::Line("{\"ok\":1}\n".into())
-        );
-        assert_eq!(read_bounded_line(&mut reader, 9).unwrap(), LineFrame::Eof);
-    }
-
-    #[test]
-    fn read_bounded_line_oversized_cuts_multibyte_utf8() {
-        let mut input = Vec::new();
-        input.extend_from_slice("aaa🦀bbb\n".as_bytes());
-        input.extend_from_slice(b"ok\n");
-
-        let mut reader = BufReader::with_capacity(2, Cursor::new(input));
-        assert_eq!(
-            read_bounded_line(&mut reader, 5).unwrap(),
-            LineFrame::TooLarge
-        );
-        assert_eq!(
-            read_bounded_line(&mut reader, 5).unwrap(),
-            LineFrame::Line("ok\n".into())
-        );
-        assert_eq!(read_bounded_line(&mut reader, 5).unwrap(), LineFrame::Eof);
-    }
-
-    #[test]
-    fn read_bounded_line_invalid_utf8_recovers_next_line() {
-        let input: &[u8] = b"\xff\xfe\n{\"ok\":1}\n\x80\x81";
-        let mut reader = BufReader::with_capacity(3, Cursor::new(input));
-        assert_eq!(
-            read_bounded_line(&mut reader, 16).unwrap(),
-            LineFrame::InvalidUtf8
-        );
-        assert_eq!(
-            read_bounded_line(&mut reader, 16).unwrap(),
-            LineFrame::Line("{\"ok\":1}\n".into())
-        );
-        assert_eq!(
-            read_bounded_line(&mut reader, 16).unwrap(),
-            LineFrame::InvalidUtf8
-        );
-        assert_eq!(read_bounded_line(&mut reader, 16).unwrap(), LineFrame::Eof);
+    fn read_bounded_line_cases() {
+        use LineFrame::*;
+        let l = |s: &str| Line(s.into());
+        let f = |b: &[u8], cap, max| {
+            let mut r = io::BufReader::with_capacity(cap, io::Cursor::new(b));
+            let mut out = vec![];
+            while let Ok(x @ (Line(_) | TooLarge | InvalidUtf8)) = read_bounded_line(&mut r, max) {
+                out.push(x);
+            }
+            out
+        };
+        let (a, b) = (b"{\"a\":1}\n{\"b\":2}", b"12345678\n123456789\nok\n");
+        let c = b"\xff\xfe\nok\n\x80\x81";
+        assert_eq!(f(a, 4, 16), [l("{\"a\":1}\n"), l("{\"b\":2}")]);
+        assert_eq!(f(b, 3, 9), [l("12345678\n"), TooLarge, l("ok\n")]);
+        assert_eq!(f("aaa🦀bbb\nok\n".as_bytes(), 2, 5), [TooLarge, l("ok\n")]);
+        assert_eq!(f(c, 3, 16), [InvalidUtf8, l("ok\n"), InvalidUtf8]);
     }
 }

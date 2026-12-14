@@ -1,2592 +1,998 @@
 use crate::lsp::{
-    INTERNAL_BROKER_ENV, SHIM_DEPTH_ENV, UPSTREAM_ENV, same_dir_path, sanitize_child_path,
-    simplified,
+    INTERNAL_BROKER_ENV, SHIM_DEPTH_ENV, UPSTREAM_ENV, disp, path_starts_with, same_dir_path,
+    sanitize_child_path,
 };
 use crate::registry::{
-    DiscoveryOutcome, Env, Registry, ServerSpec, exe_stem, is_forbidden_shim_target,
+    DiscoveryOutcome::*, Env, Registry, ServerSpec, exe_stem, is_forbidden_shim_target,
     mise_shims_dirs, normalize_abs, resolve_in_dir, user_home,
 };
 use crate::{Error, Result, VERSION, mux};
-use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
-use std::env;
+use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-#[cfg(windows)]
-use std::io::Read;
-use std::io::{IsTerminal, Write};
-use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::io::ErrorKind::{PermissionDenied, WouldBlock};
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
+use std::{collections::BTreeMap, env, thread};
 
-const MANIFEST_VERSION: u64 = 1;
-const MANIFEST_FILE: &str = ".structured-tools-shims.json";
-const LOCK_FILE: &str = ".structured-tools-shims.lock";
-const MAX_SHIM_DEPTH: u32 = 2;
+const MANIFEST: &str = ".structured-tools-shims.json";
 
-const GENERIC_INTERPRETERS: &[&str] = &[
-    "bash",
-    "bun",
-    "cargo",
-    "cmd",
-    "deno",
-    "dotnet",
-    "go",
-    "java",
-    "mise",
-    "node",
-    "npx",
-    "perl",
-    "php",
-    "powershell",
-    "pwsh",
-    "python",
-    "python3",
-    "ruby",
-    "sh",
-    "structured-tools",
-    "uv",
-    "uvx",
-];
-
-const RESERVED_WINDOWS_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-];
-
-const DEDICATED_SUBCOMMAND_SERVERS: &[&str] = &[
-    "bash-language-server",
-    "graphql-lsp",
-    "marksman",
-    "postgres-language-server",
-    "sql-language-server",
-    "terraform-ls",
-];
-
-const SYNC_EXCLUDED_EXECUTABLES: &[&str] = &["solc"];
+fn env_dir(var: &str) -> Option<PathBuf> {
+    env::var_os(var).filter(|s| !s.is_empty()).map(Into::into)
+}
 
 pub fn shim_dir() -> Result<Option<PathBuf>> {
-    shim_dir_from_env(
-        env::var_os("STRUCTURED_TOOLS_SHIM_DIR").as_deref(),
-        env::var_os("LOCALAPPDATA").as_deref(),
-        env::var_os("XDG_DATA_HOME").as_deref(),
-        user_home().as_deref(),
-    )
-}
-
-pub fn shim_dir_from_env(
-    override_dir: Option<&OsStr>,
-    local_appdata: Option<&OsStr>,
-    xdg_data_home: Option<&OsStr>,
-    home: Option<&Path>,
-) -> Result<Option<PathBuf>> {
-    if let Some(raw) = override_dir
-        && !raw.is_empty()
-    {
-        let p = PathBuf::from(raw);
-        ensure!(
-            p.is_absolute(),
-            "STRUCTURED_TOOLS_SHIM_DIR must be an absolute directory path"
-        );
-        return Ok(Some(normalize_abs(&p)?));
+    let var = "STRUCTURED_TOOLS_SHIM_DIR";
+    if let Some(dir) = env_dir(var) {
+        ensure!(dir.is_absolute(), "{var} must be absolute");
+        return normalize_abs(&dir).map(Some);
     }
     #[cfg(windows)]
-    {
-        let _ = xdg_data_home;
-        if let Some(local) = local_appdata.filter(|v| !v.is_empty()) {
-            let p = PathBuf::from(local);
-            if p.is_absolute() {
-                return Ok(Some(normalize_abs(
-                    &p.join("structured-tools").join("shims"),
-                )?));
-            }
-        }
-        if let Some(home) = home {
-            return Ok(Some(normalize_abs(
-                &home
-                    .join(".local")
-                    .join("share")
-                    .join("structured-tools")
-                    .join("shims"),
-            )?));
-        }
-        Ok(None)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = local_appdata;
-        if let Some(xdg) = xdg_data_home.filter(|v| !v.is_empty()) {
-            let p = PathBuf::from(xdg);
-            if p.is_absolute() {
-                return Ok(Some(normalize_abs(
-                    &p.join("structured-tools").join("shims"),
-                )?));
-            }
-        }
-        if let Some(home) = home {
-            return Ok(Some(normalize_abs(
-                &home
-                    .join(".local")
-                    .join("share")
-                    .join("structured-tools")
-                    .join("shims"),
-            )?));
-        }
-        Ok(None)
-    }
+    let data = "LOCALAPPDATA";
+    #[cfg(unix)]
+    let data = "XDG_DATA_HOME";
+    env_dir(data)
+        .filter(|d| d.is_absolute())
+        .or_else(|| Some(user_home()?.join(".local/share")))
+        .map(|base| normalize_abs(&base.join("structured-tools/shims")))
+        .transpose()
 }
 
-fn require_shim_dir() -> Result<PathBuf> {
-    shim_dir()?.ok_or_else(|| {
-        Error::from("cannot determine shim directory; set STRUCTURED_TOOLS_SHIM_DIR")
-    })
-}
-
-fn shim_filename(name: &str) -> String {
-    #[cfg(windows)]
-    {
-        format!("{name}.exe")
-    }
-    #[cfg(not(windows))]
-    {
-        name.to_owned()
-    }
-}
-
-pub fn validate_shim_name(raw: &str) -> Result<String> {
-    let trimmed = raw;
-    ensure!(!trimmed.is_empty(), "shim name must not be empty");
-    ensure!(trimmed.len() <= 128, "shim name {raw:?} is too long");
-    ensure!(
-        !trimmed.chars().any(|c| c == '\0' || c.is_control()),
-        "shim name {raw:?} contains control characters"
-    );
-    ensure!(
-        !trimmed.contains('/') && !trimmed.contains('\\') && !trimmed.contains(':'),
-        "shim name {raw:?} must be a single filename without path separators or colons"
-    );
-    ensure!(
-        trimmed != "." && trimmed != "..",
-        "shim name {raw:?} is invalid"
-    );
-    ensure!(
-        !trimmed.starts_with(' ') && !trimmed.ends_with([' ', '.']),
-        "shim name {raw:?} must not have leading/trailing spaces or trailing dots"
-    );
-    let normalized = {
-        #[cfg(windows)]
-        {
-            if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
-                &trimmed[..trimmed.len() - 4]
-            } else {
-                trimmed
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            trimmed
-        }
+fn shim_name(raw: &str) -> Result<&str> {
+    let len = raw.len();
+    ensure!((1..=128).contains(&len), "shim name must be 1..=128 bytes");
+    let lower = raw.to_ascii_lowercase();
+    let name = match lower.strip_suffix(".exe") {
+        Some(s) if cfg!(windows) && !s.is_empty() => &raw[..s.len()],
+        _ => raw,
     };
-    ensure!(!normalized.is_empty(), "shim name {raw:?} is invalid");
-    ensure!(
-        normalized != "." && normalized != ".." && !normalized.ends_with([' ', '.']),
-        "shim name {raw:?} is invalid"
-    );
-    let base_before_dot = normalized
-        .split('.')
-        .next()
-        .unwrap_or(normalized)
-        .to_ascii_lowercase();
-    ensure!(
-        !RESERVED_WINDOWS_NAMES.contains(&base_before_dot.as_str()),
-        "shim name {raw:?} uses a reserved Windows device name"
-    );
-    let lower = normalized.to_ascii_lowercase();
-    ensure!(
-        !GENERIC_INTERPRETERS.contains(&lower.as_str()),
-        "refusing to create a shim for generic runtime/tool {normalized:?}"
-    );
-    Ok(normalized.to_owned())
+    let base = lower.split('.').next().unwrap();
+    let devices = "con prn aux nul com1 com2 com3 com4 com5 com6 com7 com8 com9 lpt1 lpt2 lpt3 lpt4 lpt5 lpt6 lpt7 lpt8 lpt9";
+    let generic = "bash bun cargo cmd deno dotnet go java mise node npx perl php powershell pwsh python python3 ruby sh structured-tools uv uvx";
+    let stem = &lower[..name.len()];
+    let reason = match name {
+        _ if raw.chars().any(char::is_control) => "contains control characters",
+        _ if raw.contains(['/', '\\', ':']) => "must be a single filename",
+        _ if name.starts_with(' ') || name.ends_with([' ', '.']) => "is invalid",
+        _ if devices.split_whitespace().any(|d| d == base) => "uses a reserved Windows device name",
+        _ if generic.split_whitespace().any(|s| s == stem) => {
+            "is a generic runtime/tool; refusing to create a shim"
+        }
+        _ => return Ok(name),
+    };
+    Err(format!("shim name {raw:?} {reason}").into())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShimOrigin {
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Origin {
     Sync,
     Manual,
 }
-
-impl ShimOrigin {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Sync => "sync",
-            Self::Manual => "manual",
-        }
-    }
-
-    fn parse(s: &str) -> Result<Self> {
-        match s {
-            "sync" => Ok(Self::Sync),
-            "manual" => Ok(Self::Manual),
-            _ => Err(format!("invalid shim origin {s:?}").into()),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShimKind {
+use Origin::{Manual, Sync};
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
     Symlink,
     Hardlink,
     Copy,
 }
-
-impl ShimKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Symlink => "symlink",
-            Self::Hardlink => "hardlink",
-            Self::Copy => "copy",
-        }
-    }
-
-    fn parse(s: &str) -> Result<Self> {
-        match s {
-            "symlink" => Ok(Self::Symlink),
-            "hardlink" => Ok(Self::Hardlink),
-            "copy" => Ok(Self::Copy),
-            _ => Err(format!("invalid shim kind {s:?}").into()),
-        }
-    }
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    server: String,
+    origin: Origin,
+    kind: Kind,
+    source_exe: String,
+    source_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    version: u64,
+    shims: BTreeMap<String, Entry>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShimEntry {
-    pub server: String,
-    pub origin: ShimOrigin,
-    pub kind: ShimKind,
-    pub source_exe: String,
-    pub source_version: String,
-    pub sha256: Option<String>,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Manifest {
-    pub shims: BTreeMap<String, ShimEntry>,
+fn key(name: &str) -> String {
+    #[cfg(windows)]
+    return name.to_ascii_lowercase();
+    #[cfg(unix)]
+    name.to_owned()
 }
 
 impl Manifest {
-    fn parse(text: &str, path: &Path) -> Result<Self> {
-        let val: Value = serde_json::from_str(text)
-            .map_err(|e| Error::from(e).context(format!("parsing {}", path.display())))?;
-        let obj = val
-            .as_object()
-            .ok_or_else(|| format!("{}: expected JSON object", path.display()))?;
-        let version = obj
-            .get("version")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("{}: missing numeric manifest version", path.display()))?;
+    fn lookup(&self, name: &str) -> Option<(&String, &Entry)> {
+        let same = |k: &str| k == name || cfg!(windows) && k.eq_ignore_ascii_case(name);
+        self.shims.iter().find(|(k, _)| same(k))
+    }
+
+    fn read(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join(MANIFEST);
+        let file = path.display();
+        let Some(text) = optional(retry(None, || fs::read_to_string(&path)))
+            .map_err(|e| format!("reading {file}: {e}"))?
+        else {
+            return Ok(None);
+        };
+        #[derive(Deserialize)]
+        struct Header {
+            version: u64,
+        }
+        let parse = |e| format!("parsing {file}: {e}");
+        let Header { version } = serde_json::from_str(&text).map_err(parse)?;
         ensure!(
-            version == MANIFEST_VERSION,
-            "{}: unsupported manifest version {version} (expected {MANIFEST_VERSION}); upgrade structured-tools or recreate shims",
-            path.display()
+            version == 1,
+            "{file}: unsupported manifest version {version} (expected 1); upgrade structured-tools or recreate shims"
         );
-        let shims_obj = obj
-            .get("shims")
-            .and_then(Value::as_object)
-            .ok_or_else(|| format!("{}: missing shims object", path.display()))?;
-        let mut shims = BTreeMap::new();
-        let mut lower_seen: BTreeMap<String, String> = BTreeMap::new();
-        for (raw_name, raw_entry) in shims_obj {
-            let name = validate_shim_name(raw_name).map_err(|e| {
-                e.context(format!(
-                    "{}: invalid shim entry {raw_name:?}",
-                    path.display()
-                ))
-            })?;
-            ensure!(
-                name == *raw_name,
-                "{}: shim entry {raw_name:?} is not canonical (expected {name:?})",
-                path.display()
-            );
-            #[cfg(windows)]
-            {
-                let low = name.to_ascii_lowercase();
-                if let Some(prev) = lower_seen.insert(low, name.clone()) {
-                    return Err(format!(
-                        "{}: case-colliding shim entries {prev:?} and {name:?}",
-                        path.display()
-                    )
-                    .into());
-                }
+        let mut data: Self = serde_json::from_str(&text).map_err(parse)?;
+        let mut seen = BTreeMap::new();
+        for (name, entry) in &mut data.shims {
+            let invalid = |msg: &str| format!("{file}: invalid shim entry {name:?}: {msg}");
+            let norm = shim_name(name).map_err(|e| invalid(&e.to_string()))?;
+            ensure!(name == norm, "{}", invalid("name is not canonical"));
+            if let Some(prev) = seen.insert(key(name), name) {
+                return Err(invalid(&format!("case-colliding shim entries with {prev:?}")).into());
             }
-            #[cfg(not(windows))]
-            let _ = &mut lower_seen;
-
-            let eobj = raw_entry
-                .as_object()
-                .ok_or_else(|| format!("{}: shim {name:?} must be an object", path.display()))?;
-            let str_field = |field: &str| -> Result<String> {
-                eobj.get(field)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .ok_or_else(|| {
-                        format!(
-                            "{}: shim {name:?} missing string field {field:?}",
-                            path.display()
-                        )
-                        .into()
-                    })
-            };
-            let server = str_field("server")?;
-            let origin = ShimOrigin::parse(&str_field("origin")?)?;
-            let kind = ShimKind::parse(&str_field("kind")?)?;
-            let source_exe = str_field("source_exe")?;
-            let source_version = str_field("source_version")?;
-            let sha256 = match eobj.get("sha256") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s))
-                    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) =>
-                {
-                    Some(s.to_ascii_lowercase())
-                }
-                Some(_) => {
-                    return Err(format!(
-                        "{}: shim {name:?} has invalid sha256 digest",
-                        path.display()
-                    )
-                    .into());
-                }
-            };
-            shims.insert(
-                name,
-                ShimEntry {
-                    server,
-                    origin,
-                    kind,
-                    source_exe,
-                    source_version,
-                    sha256,
-                },
-            );
-        }
-        Ok(Self { shims })
-    }
-
-    fn to_json_pretty(&self) -> Result<String> {
-        let mut shims_map = Map::new();
-        for (name, entry) in &self.shims {
-            let mut obj = Map::new();
-            obj.insert("server".into(), json!(entry.server));
-            obj.insert("origin".into(), json!(entry.origin.as_str()));
-            obj.insert("kind".into(), json!(entry.kind.as_str()));
-            obj.insert("source_exe".into(), json!(entry.source_exe));
-            obj.insert("source_version".into(), json!(entry.source_version));
-            if let Some(ref digest) = entry.sha256 {
-                obj.insert("sha256".into(), json!(digest));
-            }
-            shims_map.insert(name.clone(), Value::Object(obj));
-        }
-        let root = json!({
-            "version": MANIFEST_VERSION,
-            "shims": Value::Object(shims_map),
-        });
-        Ok(serde_json::to_string_pretty(&root)? + "\n")
-    }
-
-    fn lookup(&self, name: &str) -> Option<(&str, &ShimEntry)> {
-        if let Some((k, v)) = self.shims.get_key_value(name) {
-            return Some((k.as_str(), v));
-        }
-        #[cfg(windows)]
-        {
-            for (k, v) in &self.shims {
-                if k.eq_ignore_ascii_case(name) {
-                    return Some((k.as_str(), v));
-                }
+            let fields = [&entry.server, &entry.source_exe, &entry.source_version];
+            let complete = fields.iter().all(|v| !v.is_empty());
+            ensure!(complete, "{}", invalid("missing string field"));
+            if let Some(hex) = &mut entry.sha256 {
+                let valid = hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+                ensure!(valid, "{}", invalid("invalid sha256 digest"));
+                hex.make_ascii_lowercase();
             }
         }
-        None
-    }
-}
-
-fn manifest_path(dir: &Path) -> PathBuf {
-    dir.join(MANIFEST_FILE)
-}
-
-fn read_manifest_if_present(dir: &Path) -> Result<Option<Manifest>> {
-    let path = manifest_path(dir);
-    let mut last_err = None;
-    for attempt in 0..5 {
-        match fs::read_to_string(&path) {
-            Ok(text) => return Manifest::parse(&text, &path).map(Some),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) if is_transient_share_error(&e) && attempt < 4 => {
-                last_err = Some(e);
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
-                return Err(Error::from(e).context(format!("reading {}", path.display())));
-            }
-        }
-    }
-    Err(Error::from(last_err.unwrap()).context(format!("reading {}", path.display())))
-}
-
-fn is_transient_share_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.kind(),
-        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
-    ) || matches!(err.raw_os_error(), Some(32 | 33))
-}
-
-fn write_manifest_atomic(dir: &Path, manifest: &Manifest) -> Result<()> {
-    let dest = manifest_path(dir);
-    let data = manifest.to_json_pretty()?;
-    let nonce = unique_nonce();
-    let tmp = dir.join(format!(".structured-tools-manifest-{nonce}.tmp"));
-    let write_res = (|| -> Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(data.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, &dest)?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_res
-}
-
-fn acquire_dir_lock(dir: &Path) -> Result<File> {
-    fs::create_dir_all(dir)
-        .map_err(|e| Error::from(e).context(format!("creating {}", dir.display())))?;
-    let lock_path = dir.join(LOCK_FILE);
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.share_mode(4);
-    }
-    let file = opts
-        .open(&lock_path)
-        .map_err(|e| Error::from(e).context(format!("opening {}", lock_path.display())))?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(_) if std::time::Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                return Err(format!(
-                    "shim directory {} is locked by another structured-tools process; retry shortly",
-                    dir.display()
-                )
-                .into());
-            }
-        }
-    }
-}
-
-fn unique_nonce() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{:x}-{:x}", std::process::id(), nanos)
-}
-
-#[cfg(test)]
-pub fn sha256_bytes(data: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finish_hex()
-}
-
-#[cfg(windows)]
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)
-        .map_err(|e| Error::from(e).context(format!("reading {}", path.display())))?;
-    let mut h = Sha256::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finish_hex())
-}
-
-#[cfg(any(windows, test))]
-struct Sha256 {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_len: u64,
-}
-
-#[cfg(any(windows, test))]
-impl Sha256 {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0; 64],
-            buf_len: 0,
-            total_len: 0,
-        }
+        Ok(Some(data))
     }
 
-    fn update(&mut self, mut input: &[u8]) {
-        self.total_len = self.total_len.wrapping_add(input.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(input.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
-            self.buf_len += take;
-            input = &input[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.compress(&block);
-                self.buf_len = 0;
-            }
-        }
-        while input.len() >= 64 {
-            let block: [u8; 64] = input[..64].try_into().unwrap();
-            self.compress(&block);
-            input = &input[64..];
-        }
-        if !input.is_empty() {
-            self.buf[..input.len()].copy_from_slice(input);
-            self.buf_len = input.len();
-        }
-    }
-
-    fn finish_hex(mut self) -> String {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.update(&[0x80]);
-        if self.buf_len > 56 {
-            let pad = 64 - self.buf_len;
-            self.update(&vec![0u8; pad]);
-        }
-        let zeros = 56 - self.buf_len;
-        if zeros > 0 {
-            self.update(&vec![0u8; zeros]);
-        }
-        self.update(&bit_len.to_be_bytes());
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{word:08x}");
-        }
-        out
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[4 * i],
-                block[4 * i + 1],
-                block[4 * i + 2],
-                block[4 * i + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        for (k, word) in Self::K.iter().zip(w.iter()) {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(*k)
-                .wrapping_add(*word);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, delta) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
-            *slot = slot.wrapping_add(delta);
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TransportSelector {
-    Flag(String),
-    FlagValue(String, String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InvocationClass {
-    Dedicated,
-    ExplicitTransport {
-        selector: String,
-    },
-    Subcommand {
-        prefix: Vec<String>,
-        selectors: Vec<TransportSelector>,
-    },
-    ExactFallback(Vec<String>),
-}
-
-const RECOGNIZED_TRANSPORT_FLAGS: &[&str] = &["--stdio", "--languageserver", "--lsp", "--server"];
-const VALUE_TRANSPORT_FLAGS: &[&str] = &["--method", "-m", "--protocol"];
-
-pub fn classify_spec(spec: &ServerSpec) -> InvocationClass {
-    let args = if spec.command.len() > 1 {
-        &spec.command[1..]
-    } else {
-        &[]
-    };
-    if args.is_empty() {
-        return InvocationClass::Dedicated;
-    }
-
-    let sub_len = args.iter().take_while(|a| !a.starts_with('-')).count();
-
-    if sub_len > 0 {
-        let prefix: Vec<String> = args[..sub_len].to_vec();
-        let rest = &args[sub_len..];
-        let mut selectors = Vec::new();
-        let mut i = 0;
-        let mut unknown = false;
-        while i < rest.len() {
-            let tok = rest[i].as_str();
-            if RECOGNIZED_TRANSPORT_FLAGS.contains(&tok) {
-                selectors.push(TransportSelector::Flag(tok.to_owned()));
-                i += 1;
-            } else if let Some((flag, val)) = tok.split_once('=')
-                && VALUE_TRANSPORT_FLAGS.contains(&flag)
-                && !val.is_empty()
-            {
-                selectors.push(TransportSelector::FlagValue(
-                    flag.to_owned(),
-                    val.to_owned(),
-                ));
-                i += 1;
-            } else if VALUE_TRANSPORT_FLAGS.contains(&tok) && i + 1 < rest.len() {
-                selectors.push(TransportSelector::FlagValue(
-                    tok.to_owned(),
-                    rest[i + 1].clone(),
-                ));
-                i += 2;
-            } else {
-                unknown = true;
-                break;
-            }
-        }
-        if !unknown {
-            return InvocationClass::Subcommand { prefix, selectors };
-        }
-        return InvocationClass::ExactFallback(args.to_vec());
-    }
-
-    let mut found_selector: Option<String> = None;
-    for tok in args {
-        if RECOGNIZED_TRANSPORT_FLAGS.contains(&tok.as_str()) {
-            if found_selector.is_some() {
-                return InvocationClass::ExactFallback(args.to_vec());
-            }
-            found_selector = Some(tok.clone());
-        }
-    }
-    if let Some(selector) = found_selector {
-        return InvocationClass::ExplicitTransport { selector };
-    }
-    InvocationClass::ExactFallback(args.to_vec())
-}
-
-fn is_global_passthrough_flag(arg: &str) -> bool {
-    matches!(
-        arg,
-        "-h" | "--help"
-            | "-V"
-            | "--version"
-            | "--show-eula"
-            | "--reset-eula"
-            | "--print-config-schema"
-            | "--check"
-            | "--socket"
-            | "--unix-socket"
-            | "--port"
-            | "--client"
-            | "-listen"
-            | "--listen"
-            | "-remote"
-            | "--remote"
-            | "--node-ipc"
-            | "--ipc"
-            | "--pipe"
-            | "--stdio=false"
-    ) || arg.starts_with("--check=")
-        || arg.starts_with("--socket=")
-        || arg.starts_with("--unix-socket=")
-        || arg.starts_with("--port=")
-        || arg.starts_with("-listen=")
-        || arg.starts_with("--listen=")
-        || arg.starts_with("-remote=")
-        || arg.starts_with("--remote=")
-        || arg.starts_with("--pipe=")
-}
-
-fn passthrough_env_enabled(val: Option<&OsStr>) -> bool {
-    let Some(v) = val.and_then(OsStr::to_str) else {
-        return val.is_some_and(|s| !s.is_empty());
-    };
-    let trimmed = v.trim();
-    !trimmed.is_empty()
-        && trimmed != "0"
-        && !trimmed.eq_ignore_ascii_case("false")
-        && !trimmed.eq_ignore_ascii_case("no")
-}
-
-pub fn should_multiplex(
-    server_name: &str,
-    class: &InvocationClass,
-    args: &[OsString],
-    stdin_is_terminal: bool,
-    passthrough_env: Option<&OsStr>,
-) -> bool {
-    if passthrough_env_enabled(passthrough_env) || stdin_is_terminal {
-        return false;
-    }
-
-    if args.first().is_some_and(|a| a == "--") {
-        return false;
-    }
-
-    let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
-    let effective = &args[..end];
-
-    for arg in effective {
-        if let Some(s) = arg.to_str()
-            && is_global_passthrough_flag(s)
-        {
-            return false;
-        }
-    }
-
-    match class {
-        InvocationClass::Dedicated => {
-            if effective.is_empty() {
-                return true;
-            }
-            let Some(first) = effective[0].to_str() else {
-                return false;
-            };
-            if server_name.eq_ignore_ascii_case("gopls") && first == "serve" {
-                return true;
-            }
-            first.starts_with('-') && first != "--"
-        }
-        InvocationClass::ExplicitTransport { selector } => {
-            let Some(first) = effective.first().and_then(|a| a.to_str()) else {
-                return false;
-            };
-            if !first.starts_with('-') || first == "--" {
-                return false;
-            }
-            if has_conflicting_transport(effective, &[]) {
-                return false;
-            }
-            effective
-                .iter()
-                .any(|a| a.to_str().is_some_and(|s| s == selector))
-        }
-        InvocationClass::Subcommand { prefix, selectors } => {
-            if effective.len() < prefix.len() {
-                return false;
-            }
-            for (expected, actual) in prefix.iter().zip(effective.iter()) {
-                if actual.to_str() != Some(expected.as_str()) {
-                    return false;
-                }
-            }
-            let rest = &effective[prefix.len()..];
-            if has_conflicting_transport(rest, selectors) {
-                return false;
-            }
-            for sel in selectors {
-                if !selector_present(rest, sel) {
-                    return false;
-                }
-            }
-            true
-        }
-        InvocationClass::ExactFallback(expected) => {
-            if effective.len() != expected.len() {
-                return false;
-            }
-            effective
-                .iter()
-                .zip(expected.iter())
-                .all(|(a, e)| a.to_str() == Some(e.as_str()))
-        }
-    }
-}
-
-fn selector_present(args: &[OsString], sel: &TransportSelector) -> bool {
-    match sel {
-        TransportSelector::Flag(flag) => args.iter().any(|a| a.to_str() == Some(flag.as_str())),
-        TransportSelector::FlagValue(flag, expected_val) => {
-            let eq_form = format!("{flag}={expected_val}");
-            let mut i = 0;
-            while i < args.len() {
-                if let Some(s) = args[i].to_str() {
-                    if s == eq_form {
-                        return true;
-                    }
-                    if s == flag
-                        && args
-                            .get(i + 1)
-                            .and_then(|v| v.to_str())
-                            .is_some_and(|v| v == expected_val)
-                    {
-                        return true;
-                    }
-                }
-                i += 1;
-            }
-            false
-        }
-    }
-}
-
-fn has_conflicting_transport(args: &[OsString], allowed: &[TransportSelector]) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        let Some(s) = args[i].to_str() else {
-            i += 1;
-            continue;
-        };
-        if let Some((flag, val)) = s.split_once('=')
-            && VALUE_TRANSPORT_FLAGS.contains(&flag)
-        {
-            let ok = allowed.iter().any(
-                |sel| matches!(sel, TransportSelector::FlagValue(f, v) if f == flag && v == val),
-            );
-            if !ok {
-                return true;
-            }
-            i += 1;
-            continue;
-        }
-        if VALUE_TRANSPORT_FLAGS.contains(&s) {
-            let Some(val) = args.get(i + 1).and_then(|v| v.to_str()) else {
-                return true;
-            };
-            let ok = allowed
-                .iter()
-                .any(|sel| matches!(sel, TransportSelector::FlagValue(f, v) if f == s && v == val));
-            if !ok {
-                return true;
-            }
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-pub fn is_sync_eligible(spec: &ServerSpec) -> bool {
-    if !spec.enabled || spec.command.is_empty() {
-        return false;
-    }
-    let prog = &spec.command[0];
-    if Path::new(prog).components().count() > 1 {
-        return false;
-    }
-    let Ok(clean_name) = validate_shim_name(prog) else {
-        return false;
-    };
-    let lower = clean_name.to_ascii_lowercase();
-    if SYNC_EXCLUDED_EXECUTABLES.contains(&lower.as_str()) {
-        return false;
-    }
-    if spec.command.len() == 1 {
-        return true;
-    }
-    if spec.command.len() == 2 {
-        match spec.command[1].as_str() {
-            "--stdio" | "--languageserver" => return true,
-            "--lsp" => {
-                return matches!(
-                    lower.as_str(),
-                    "haskell-language-server-wrapper" | "mesonlsp"
-                );
-            }
-            _ => {}
-        }
-    }
-    DEDICATED_SUBCOMMAND_SERVERS.contains(&spec.name.as_str())
-}
-
-pub fn maybe_dispatch() -> Result<Option<ExitCode>> {
-    let Some(arg0) = env::args_os().next() else {
-        return Ok(None);
-    };
-    let arg0_path = Path::new(&arg0);
-    let Some(raw_stem) = exe_stem(arg0_path) else {
-        return Ok(None);
-    };
-    if raw_stem.eq_ignore_ascii_case("structured-tools") {
-        return Ok(None);
-    }
-
-    let shim_dir = match shim_dir() {
-        Ok(Some(d)) => d,
-        Ok(None) => return Ok(None),
-        Err(_) => return Ok(None),
-    };
-
-    if !invoked_from_shim_dir(&arg0, &shim_dir) {
-        return Ok(None);
-    }
-
-    if env::var_os(UPSTREAM_ENV).is_some_and(|v| v == "1") {
-        return Err(format!(
-            "refusing recursive structured-tools shim dispatch for {raw_stem:?}: an upstream language server or wrapper re-invoked the shim inside {}",
-            shim_dir.display()
-        )
-        .into());
-    }
-    let depth = env::var(SHIM_DEPTH_ENV)
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(0);
-    if depth >= MAX_SHIM_DEPTH {
-        return Err(format!(
-            "refusing recursive structured-tools shim passthrough for {raw_stem:?}: shim depth limit ({MAX_SHIM_DEPTH}) exceeded"
-        )
-        .into());
-    }
-
-    let manifest = read_manifest_if_present(&shim_dir)?.ok_or_else(|| {
-        format!(
-            "shim {raw_stem:?} was invoked from {}, but manifest {} is missing; run `structured-tools shim sync` to rebuild shims",
-            shim_dir.display(),
-            manifest_path(&shim_dir).display()
-        )
-    })?;
-    let Some((launcher, entry)) = manifest.lookup(raw_stem) else {
-        return Err(format!(
-            "executable {raw_stem:?} in {} is not registered in {}; run `structured-tools shim status` or `structured-tools shim add {raw_stem}`",
-            shim_dir.display(),
-            manifest_path(&shim_dir).display()
-        )
-        .into());
-    };
-
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
-    let user_reg = Registry::load_user_only(Env::system())?;
-    let spec = user_reg.server_spec(&entry.server);
-
-    let use_mux = match spec {
-        Some(spec) if spec.enabled => {
-            let class = classify_spec(spec);
-            should_multiplex(
-                &spec.name,
-                &class,
-                &args,
-                std::io::stdin().is_terminal(),
-                env::var_os("STRUCTURED_TOOLS_PASSTHROUGH").as_deref(),
-            )
-        }
-        _ => false,
-    };
-
-    if use_mux {
-        mux::proxy_shim(entry.server.clone(), launcher.to_owned(), args)?;
-        return Ok(Some(ExitCode::SUCCESS));
-    }
-
-    let target = user_reg
-        .resolve_passthrough_executable(Some(&entry.server), launcher)
-        .map_err(|e| e.context(format!("cannot find real executable for shim {launcher:?}")))?;
-    let code = run_passthrough(&target, &args, &shim_dir, depth + 1)?;
-    Ok(Some(code))
-}
-
-fn invoked_from_shim_dir(arg0: &OsStr, shim_dir: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        if let Ok(exe) = env::current_exe()
-            && let Some(parent) = exe.parent()
-            && same_dir_path(parent, shim_dir)
-        {
-            return true;
-        }
-        let p = Path::new(arg0);
-        if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            let cwd = env::current_dir().unwrap_or_default();
-            let resolved = if parent.is_absolute() {
-                parent.to_path_buf()
-            } else {
-                cwd.join(parent)
-            };
-            if same_dir_path(&resolved, shim_dir) {
-                return true;
-            }
-        }
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let has_slash = arg0.as_bytes().contains(&b'/');
-        if has_slash {
-            let p = Path::new(arg0);
-            if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                let cwd = env::current_dir().unwrap_or_default();
-                let resolved = if parent.is_absolute() {
-                    parent.to_path_buf()
-                } else {
-                    cwd.join(parent)
-                };
-                return same_dir_path(&resolved, shim_dir);
-            }
-            return false;
-        }
-        let Some(path_var) = env::var_os("PATH") else {
-            return false;
-        };
-        let cwd = env::current_dir().unwrap_or_default();
-        let name = match arg0.to_str() {
-            Some(s) => s,
-            None => return false,
-        };
-        for entry in env::split_paths(&path_var) {
-            let dir = if entry.as_os_str().is_empty() {
-                cwd.clone()
-            } else if entry.is_absolute() {
-                entry
-            } else {
-                cwd.join(entry)
-            };
-            if let Some(found) = resolve_in_dir(&dir, name) {
-                return found
-                    .parent()
-                    .is_some_and(|parent| same_dir_path(parent, shim_dir));
-            }
-        }
-        false
-    }
-}
-
-fn run_passthrough(
-    target: &Path,
-    args: &[OsString],
-    shim_dir: &Path,
-    next_depth: u32,
-) -> Result<ExitCode> {
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut cmd = Command::new(target);
-    cmd.args(args)
-        .env_remove(INTERNAL_BROKER_ENV)
-        .env(SHIM_DEPTH_ENV, next_depth.to_string())
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-    let orig_path = env::var_os("PATH");
-    if orig_path.is_some() {
-        match sanitize_child_path(orig_path.as_deref(), Some(shim_dir), &cwd) {
-            Some(clean) => {
-                cmd.env("PATH", clean);
-            }
-            None => {
-                cmd.env_remove("PATH");
-            }
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        Err(Error::from(err).context(format!("executing {}", target.display())))
-    }
-    #[cfg(windows)]
-    {
-        let status = cmd
-            .status()
-            .map_err(|e| Error::from(e).context(format!("executing {}", target.display())))?;
-        if let Some(code) = status.code() {
-            std::process::exit(code);
-        }
-        Ok(ExitCode::FAILURE)
-    }
-}
-
-#[derive(Debug)]
-enum OwnershipState {
-    Missing,
-    Owned { stale: bool },
-    Conflict(String),
-}
-
-struct ExeFingerprint {
-    exe: PathBuf,
-    exe_str: String,
-    sha256: Option<String>,
-}
-
-impl ExeFingerprint {
-    fn current() -> Result<Self> {
-        let exe = normalize_abs(&env::current_exe()?)?;
-        let exe_str = simplified(&exe).to_string_lossy().into_owned();
-        #[cfg(windows)]
-        let sha256 = Some(sha256_file(&exe)?);
-        #[cfg(not(windows))]
-        let sha256 = None;
-        Ok(Self {
-            exe,
-            exe_str,
-            sha256,
+    fn save(&self, dir: &Path) -> Result<()> {
+        let bytes = serde_json::to_string_pretty(self)? + "\n";
+        atomic(&dir.join(MANIFEST), |tmp| {
+            write_new(tmp, |f| {
+                f.write_all(bytes.as_bytes())?;
+                f.sync_all()
+            })
         })
     }
 }
 
-fn verify_ownership(
-    dir: &Path,
-    name: &str,
-    entry: &ShimEntry,
-    fp: &ExeFingerprint,
-) -> Result<OwnershipState> {
-    let dest = dir.join(shim_filename(name));
-    let meta = match fs::symlink_metadata(&dest) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OwnershipState::Missing),
-        Err(e) => return Err(Error::from(e).context(format!("inspecting {}", dest.display()))),
-    };
-    #[cfg(unix)]
-    {
-        if !meta.file_type().is_symlink() {
-            return Ok(OwnershipState::Conflict(format!(
-                "{} is not a symlink (expected managed shim)",
-                dest.display()
-            )));
-        }
-        let link_target = fs::read_link(&dest)
-            .map_err(|e| Error::from(e).context(format!("reading symlink {}", dest.display())))?;
-        let resolved_link = if link_target.is_absolute() {
-            link_target.clone()
-        } else {
-            dir.join(&link_target)
-        };
-        let matches_recorded = same_file_target(&resolved_link, Path::new(&entry.source_exe));
-        let matches_current = same_file_target(&resolved_link, &fp.exe);
-        if !matches_recorded && !matches_current {
-            return Ok(OwnershipState::Conflict(format!(
-                "{} points to {}, not structured-tools",
-                dest.display(),
-                link_target.display()
-            )));
-        }
-        let stale =
-            !matches_current || entry.source_exe != fp.exe_str || entry.source_version != VERSION;
-        Ok(OwnershipState::Owned { stale })
-    }
-    #[cfg(windows)]
-    {
-        if !meta.file_type().is_file() {
-            return Ok(OwnershipState::Conflict(format!(
-                "{} is not a regular file (directory, symlink, or reparse point)",
-                dest.display()
-            )));
-        }
-        let dest_sha = sha256_file(&dest)?;
-        let cur_sha = fp.sha256.as_deref().unwrap_or("");
-        let matches_recorded = entry.sha256.as_deref() == Some(dest_sha.as_str());
-        let matches_current = dest_sha == cur_sha;
-        if !matches_recorded && !matches_current {
-            return Ok(OwnershipState::Conflict(format!(
-                "{} digest does not match recorded shim or current structured-tools binary",
-                dest.display()
-            )));
-        }
-        let stale = !matches_current
-            || entry.source_exe != fp.exe_str
-            || entry.source_version != VERSION
-            || entry.sha256.as_deref() != Some(cur_sha);
-        Ok(OwnershipState::Owned { stale })
-    }
-}
-
-#[cfg(unix)]
-fn same_file_target(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    if let (Ok(na), Ok(nb)) = (normalize_abs(a), normalize_abs(b))
-        && na == nb
-    {
-        return true;
-    }
-    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
-        return ca == cb;
-    }
-    false
-}
-
-fn install_new_shim_noclobber(dir: &Path, name: &str, fp: &ExeFingerprint) -> Result<ShimKind> {
-    let dest = dir.join(shim_filename(name));
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&fp.exe, &dest).map_err(|e| {
-            Error::from(e).context(format!("creating shim symlink {}", dest.display()))
-        })?;
-        Ok(ShimKind::Symlink)
-    }
-    #[cfg(windows)]
-    {
-        match fs::hard_link(&fp.exe, &dest) {
-            Ok(()) => return Ok(ShimKind::Hardlink),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(format!(
-                    "refusing to overwrite existing unmanaged file {}",
-                    dest.display()
-                )
-                .into());
-            }
-            Err(_) => {}
-        }
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-            .map_err(|e| {
-                Error::from(e).context(format!("creating shim file {}", dest.display()))
-            })?;
-        let copy_res = (|| -> Result<()> {
-            let mut src = File::open(&fp.exe)?;
-            std::io::copy(&mut src, &mut out)?;
-            out.sync_all()?;
-            Ok(())
-        })();
-        drop(out);
-        if let Err(err) = copy_res {
-            let _ = fs::remove_file(&dest);
-            return Err(err.context(format!("copying shim to {}", dest.display())));
-        }
-        Ok(ShimKind::Copy)
-    }
-}
-
-fn replace_owned_shim(dir: &Path, name: &str, fp: &ExeFingerprint) -> Result<ShimKind> {
-    let dest = dir.join(shim_filename(name));
-    let staged = dir.join(format!(
-        ".structured-tools-stage-{}-{name}.tmp",
-        unique_nonce()
-    ));
-    let kind = {
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&fp.exe, &staged).map_err(|e| {
-                Error::from(e).context(format!("staging symlink {}", staged.display()))
-            })?;
-            ShimKind::Symlink
-        }
-        #[cfg(windows)]
-        {
-            if fs::hard_link(&fp.exe, &staged).is_ok() {
-                ShimKind::Hardlink
-            } else {
-                let copy_res = fs::copy(&fp.exe, &staged);
-                if let Err(e) = copy_res {
-                    let _ = fs::remove_file(&staged);
-                    return Err(Error::from(e).context(format!("staging {}", staged.display())));
-                }
-                ShimKind::Copy
-            }
-        }
-    };
-    if let Err(e) = fs::rename(&staged, &dest) {
-        let _ = fs::remove_file(&staged);
-        let hint = if cfg!(windows) {
-            " (close editors or running shims holding this executable and retry)"
-        } else {
-            ""
-        };
-        return Err(Error::from(e).context(format!("replacing {}{hint}", dest.display())));
-    }
-    Ok(kind)
-}
-
-fn make_entry(server: &str, origin: ShimOrigin, kind: ShimKind, fp: &ExeFingerprint) -> ShimEntry {
-    ShimEntry {
-        server: server.to_owned(),
-        origin,
-        kind,
-        source_exe: fp.exe_str.clone(),
-        source_version: VERSION.to_owned(),
-        sha256: fp.sha256.clone(),
-    }
-}
-
-pub fn run_cli(args: &[OsString]) -> Result<()> {
-    let sub = args.first().and_then(|s| s.to_str());
-    match sub {
-        None | Some("--help") | Some("-h") => {
-            print_help();
-            Ok(())
-        }
-        Some("dir") => {
-            ensure!(args.len() == 1, "unexpected arguments to `shim dir`");
-            let dir = require_shim_dir()?;
-            println!("{}", simplified(&dir).display());
-            Ok(())
-        }
-        Some("status") => {
-            ensure!(args.len() == 1, "unexpected arguments to `shim status`");
-            cmd_status()
-        }
-        Some("add") => cmd_add(&args[1..]),
-        Some("remove") => cmd_remove(&args[1..]),
-        Some("sync") => cmd_sync(&args[1..]),
-        Some(other) => Err(format!(
-            "unknown shim subcommand {other:?}; run `structured-tools shim --help`"
-        )
-        .into()),
-    }
-}
-
-fn print_help() {
-    println!(
-        "structured-tools shim <COMMAND>\n\
-Manage PATH shims for transparent LSP multiplexing.\n\n\
-Commands:\n  \
-dir                         Print the shim directory path\n  \
-status                      Show PATH order, mise hints, and managed shim health\n  \
-add <SERVER>...             Install or promote manual shims for configured servers\n  \
-remove <SERVER>... | --all  Remove managed shims\n  \
-sync [--prune] [--dry-run]  Create/refresh shims for discovered eligible LSPs"
-    );
-}
-
-fn resolve_server_for_add<'a>(reg: &'a Registry, raw: &str) -> Result<(&'a ServerSpec, String)> {
-    let key = reg.canonical_name(raw).or_else(|| {
-        let low = raw.to_ascii_lowercase();
-        reg.server_specs()
-            .values()
-            .find(|s| {
-                s.command.first().is_some_and(|c| {
-                    exe_stem(Path::new(c))
-                        .unwrap_or(c)
-                        .eq_ignore_ascii_case(&low)
-                })
-            })
-            .map(|s| s.name.as_str())
-    });
-    let Some(server_key) = key else {
-        return Err(format!(
-            "unknown language server {raw:?}; define it under \"servers\" in user config.json first so structured-tools knows its LSP invocation"
-        )
-        .into());
-    };
-    let spec = reg.server_spec(server_key).unwrap();
-    ensure!(
-        spec.enabled,
-        "language server {server_key:?} is disabled in user config"
-    );
-    let prog = spec
-        .command
-        .first()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("server {server_key:?} has an empty command"))?;
-    ensure!(
-        Path::new(prog).components().count() == 1,
-        "server {server_key:?} uses explicit path {prog:?}; configure your editor with `structured-tools lsp -- {prog}` instead of a PATH shim"
-    );
-    let shim_name = validate_shim_name(prog)?;
-    Ok((spec, shim_name))
-}
-
-fn cmd_add(args: &[OsString]) -> Result<()> {
-    ensure!(
-        !args.is_empty(),
-        "usage: structured-tools shim add <SERVER>..."
-    );
-    let dir = require_shim_dir()?;
-    let reg = Registry::load_user_only(Env::system())?;
-    let fp = ExeFingerprint::current()?;
-    let _lock = acquire_dir_lock(&dir)?;
-    let mut manifest = read_manifest_if_present(&dir)?.unwrap_or_default();
-
-    for raw_arg in args {
-        let raw = raw_arg.to_str().ok_or("invalid UTF-8 server name")?;
-        let (spec, shim_name) = resolve_server_for_add(&reg, raw)?;
-
-        let target = match reg.discover_server_for_sync(spec) {
-            DiscoveryOutcome::Found(path, _) => path,
-            DiscoveryOutcome::NotFound(msg) => {
-                return Err(format!(
-                    "cannot add shim {shim_name:?}: {msg} (install the server first so the shim does not shadow editor fallback)"
-                )
-                .into());
-            }
-            DiscoveryOutcome::Indeterminate(err) => return Err(err),
-        };
-
-        let existing = manifest
-            .lookup(&shim_name)
-            .map(|(k, v)| (k.to_owned(), v.clone()));
-        match existing {
-            Some((existing_key, existing_entry)) => {
-                ensure!(
-                    existing_entry.server == spec.name,
-                    "shim {existing_key:?} is already mapped to server {:?} (conflicts with {:?})",
-                    existing_entry.server,
-                    spec.name
-                );
-                match verify_ownership(&dir, &existing_key, &existing_entry, &fp)? {
-                    OwnershipState::Conflict(reason) => {
-                        return Err(format!("conflict for {existing_key:?}: {reason}").into());
-                    }
-                    OwnershipState::Missing => {
-                        let kind = install_new_shim_noclobber(&dir, &existing_key, &fp)?;
-                        manifest.shims.insert(
-                            existing_key.clone(),
-                            make_entry(&spec.name, ShimOrigin::Manual, kind, &fp),
-                        );
-                        write_manifest_atomic(&dir, &manifest)?;
-                        println!(
-                            "repaired {existing_key} (manual) -> {}",
-                            simplified(&target).display()
-                        );
-                    }
-                    OwnershipState::Owned { stale } => {
-                        let kind = if stale {
-                            replace_owned_shim(&dir, &existing_key, &fp)?
-                        } else {
-                            existing_entry.kind
-                        };
-                        let promoted = existing_entry.origin != ShimOrigin::Manual;
-                        manifest.shims.insert(
-                            existing_key.clone(),
-                            make_entry(&spec.name, ShimOrigin::Manual, kind, &fp),
-                        );
-                        write_manifest_atomic(&dir, &manifest)?;
-                        let verb = if stale {
-                            "updated"
-                        } else if promoted {
-                            "promoted"
-                        } else {
-                            "unchanged"
-                        };
-                        println!(
-                            "{verb} {existing_key} (manual) -> {}",
-                            simplified(&target).display()
-                        );
-                    }
-                }
-            }
-            None => {
-                let dest = dir.join(shim_filename(&shim_name));
-                ensure!(
-                    fs::symlink_metadata(&dest).is_err(),
-                    "refusing to overwrite unmanaged file {}",
-                    dest.display()
-                );
-                let tentative_kind = if cfg!(unix) {
-                    ShimKind::Symlink
-                } else {
-                    ShimKind::Hardlink
-                };
-                manifest.shims.insert(
-                    shim_name.clone(),
-                    make_entry(&spec.name, ShimOrigin::Manual, tentative_kind, &fp),
-                );
-                write_manifest_atomic(&dir, &manifest)?;
-                match install_new_shim_noclobber(&dir, &shim_name, &fp) {
-                    Ok(actual_kind) => {
-                        if actual_kind != tentative_kind {
-                            manifest.shims.insert(
-                                shim_name.clone(),
-                                make_entry(&spec.name, ShimOrigin::Manual, actual_kind, &fp),
-                            );
-                            write_manifest_atomic(&dir, &manifest)?;
-                        }
-                        println!(
-                            "added {shim_name} (manual) -> {}",
-                            simplified(&target).display()
-                        );
-                    }
-                    Err(err) => {
-                        manifest.shims.remove(&shim_name);
-                        let _ = write_manifest_atomic(&dir, &manifest);
-                        return Err(err);
-                    }
-                }
-            }
-        }
+fn write_new(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<()> {
+    let mut file = File::create_new(path).map_err(|e| format!("creating {}: {e}", disp(path)))?;
+    if let Err(e) = write(&mut file) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(format!("writing {}: {e}", disp(path)).into());
     }
     Ok(())
 }
 
-fn cmd_remove(args: &[OsString]) -> Result<()> {
-    ensure!(
-        !args.is_empty(),
-        "usage: structured-tools shim remove <SERVER>... | --all"
-    );
-    let remove_all = args.len() == 1 && args[0] == "--all";
-    if !remove_all {
-        ensure!(
-            !args.iter().any(|a| a == "--all"),
-            "`--all` cannot be combined with individual shim names"
-        );
+fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        other => other.map(Some),
     }
+}
 
-    let dir = require_shim_dir()?;
-    let fp = ExeFingerprint::current()?;
-    let _lock = acquire_dir_lock(&dir)?;
-    let mut manifest = read_manifest_if_present(&dir)?.unwrap_or_default();
-    let reg = Registry::load_user_only(Env::system()).ok();
+// Lock open and acquisition share one deadline. Readers and renames get five short attempts.
+fn retry<T>(deadline: Option<Instant>, mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let delay = Duration::from_millis(deadline.map_or(15, |_| 25));
+    let mut retries = 0;
+    loop {
+        let result = op();
+        let Err(e) = &result else { return result };
+        let retry = matches!(e.kind(), PermissionDenied | WouldBlock)
+            || matches!(e.raw_os_error(), Some(32 | 33));
+        if !retry || deadline.map_or(retries >= 4, |end| Instant::now() >= end) {
+            return result;
+        }
+        retries += 1;
+        thread::sleep(delay);
+    }
+}
 
-    let keys: Vec<String> = if remove_all {
-        manifest.shims.keys().cloned().collect()
+fn lock(dir: &Path) -> Result<File> {
+    fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", disp(dir)))?;
+    let path = dir.join(".structured-tools-shims.lock");
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(false);
+    #[cfg(windows)]
+    opts.share_mode(7);
+    let dir = disp(dir);
+    let deadline = Some(Instant::now() + Duration::from_secs(5));
+    let file = retry(deadline, || opts.open(&path))
+        .map_err(|e| format!("opening {}: {e}", disp(&path)))?;
+    retry(deadline, || file.try_lock().map_err(Into::into)).map_err(|_| {
+        format!("shim directory {dir} is locked by another structured-tools process; retry shortly")
+    })?;
+    Ok(file)
+}
+
+fn atomic<T>(dest: &Path, stage: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let id = getrandom::u64().map_err(|e| e.to_string())?;
+    let tmp = dest.with_file_name(format!(".structured-tools-stage-{id:x}.tmp"));
+    let staged = stage(&tmp)?;
+    if let Err(e) = retry(None, || fs::rename(&tmp, dest)) {
+        let _ = fs::remove_file(tmp);
+        let path = disp(dest);
+        let hint = "close editors or running shims holding this executable and retry";
+        return Err(format!("replacing {path}: {e} ({hint})").into());
+    }
+    Ok(staged)
+}
+
+#[cfg(windows)]
+fn sha256(mut reader: impl io::Read) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let (mut hash, mut buf) = (Sha256::new(), [0; 65536]);
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn global(arg: &str) -> bool {
+    let flags = "-h --help -V --version --show-eula --reset-eula --print-config-schema --client --node-ipc --ipc --stdio=false";
+    let options = "--check --socket --unix-socket --port -listen --listen -remote --remote --pipe";
+    let key = arg.split('=').next().unwrap();
+    flags.split_whitespace().any(|f| f == arg) || options.split_whitespace().any(|f| f == key)
+}
+
+fn transport(s: &str) -> bool {
+    matches!(s, "--stdio" | "--languageserver" | "--lsp" | "--server")
+}
+
+// Configured subcommands accept only known selectors. User arguments may also contain
+// unrelated flags, but any explicit method or protocol must agree with the configuration.
+fn selectors<'a>(
+    mut args: impl Iterator<Item = Option<&'a str>>,
+    strict: bool,
+) -> Option<Vec<(&'a str, Option<&'a str>)>> {
+    let mut result = Vec::new();
+    while let Some(arg) = args.next() {
+        let Some(s) = arg else { continue };
+        let (flag, value) = s.split_once('=').map_or((s, None), |(f, v)| (f, Some(v)));
+        if matches!(flag, "-m" | "--method" | "--protocol") {
+            if strict && value == Some("") {
+                return None;
+            }
+            let value = value.or_else(|| args.next().flatten())?;
+            result.push((flag, Some(value)));
+        } else if transport(s) {
+            result.push((s, None));
+        } else if strict {
+            return None;
+        }
+    }
+    Some(result)
+}
+
+fn multiplex(name: &str, cmd: &[String], args: &[OsString], tty: bool, pass: &OsStr) -> bool {
+    let expected = cmd.get(1..).unwrap_or_default();
+    let pass = pass.to_string_lossy();
+    let value = pass.trim().to_ascii_lowercase();
+    let forced = !matches!(value.as_str(), "" | "0" | "false" | "no");
+    if tty || forced || args.first().is_some_and(|a| a == "--") {
+        return false;
+    }
+    let args = args.split(|a| a == "--").next().unwrap();
+    if args.iter().any(|a| a.to_str().is_some_and(global)) {
+        return false;
+    }
+    let first = args.first().and_then(|a| a.to_str());
+    let flag = first.is_some_and(|s| s.starts_with('-'));
+    if expected.is_empty() {
+        let serve = name.eq_ignore_ascii_case("gopls") && first == Some("serve");
+        return args.is_empty() || flag || serve;
+    }
+    let matches = |n: usize| args.iter().take(n).eq(expected[..n].iter().map(OsStr::new));
+    let exact = || args.len() == expected.len() && matches(args.len());
+    let n = expected.iter().take_while(|s| !s.starts_with('-')).count();
+    let required = if n == 0 {
+        let mut flags = expected.iter().filter(|s| transport(s));
+        let (Some(f), None) = (flags.next(), flags.next()) else {
+            return exact();
+        };
+        if !flag {
+            return false;
+        }
+        vec![(f.as_str(), None)]
     } else {
-        let mut out = Vec::new();
-        for raw_arg in args {
-            let raw = raw_arg.to_str().ok_or("invalid UTF-8 shim name")?;
-            let found = manifest
-                .lookup(raw)
-                .map(|(k, _)| k.to_owned())
-                .or_else(|| {
-                    manifest
-                        .shims
-                        .iter()
-                        .find(|(_, e)| e.server.eq_ignore_ascii_case(raw))
-                        .map(|(k, _)| k.clone())
-                })
-                .or_else(|| {
-                    let reg = reg.as_ref()?;
-                    let canon = reg.canonical_name(raw)?;
-                    manifest
-                        .shims
-                        .iter()
-                        .find(|(_, e)| e.server == canon)
-                        .map(|(k, _)| k.clone())
-                });
-            let Some(k) = found else {
-                return Err(format!("managed shim {raw:?} is not installed").into());
-            };
-            if !out.contains(&k) {
-                out.push(k);
-            }
+        if !matches(n) {
+            return false;
         }
-        out
+        let Some(list) = selectors(expected[n..].iter().map(|s| Some(s.as_str())), true) else {
+            return exact();
+        };
+        list
     };
+    selectors(args[n..].iter().map(|a| a.to_str()), false).is_some_and(|actual| {
+        required.iter().all(|s| actual.contains(s))
+            && actual.iter().all(|s| s.1.is_none() || required.contains(s))
+    })
+}
 
-    if keys.is_empty() {
-        println!("no managed shims installed");
-        return Ok(());
+fn eligible<'a>(server: &str, command: &'a [String]) -> Option<&'a str> {
+    let name = shim_name(command.first()?).ok()?;
+    let lower = name.to_ascii_lowercase();
+    let dedicated = "bash-language-server graphql-lsp marksman postgres-language-server sql-language-server terraform-ls";
+    let lsp = matches!(
+        lower.as_str(),
+        "haskell-language-server-wrapper" | "mesonlsp"
+    );
+    let ok = match &command[1..] {
+        [] => true,
+        [arg] if arg == "--stdio" || arg == "--languageserver" => true,
+        [arg] if arg == "--lsp" => lsp,
+        _ => dedicated.split_whitespace().any(|s| s == server),
+    };
+    (ok && lower != "solc").then_some(name)
+}
+
+fn paths() -> Vec<PathBuf> {
+    let path = env::var_os("PATH");
+    let cwd = env::current_dir().unwrap_or_default();
+    let entries = path.iter().flat_map(env::split_paths);
+    entries.map(|p| cwd.join(p)).collect()
+}
+
+fn invoked(arg: &Path, dir: &Path) -> bool {
+    let inside = |p: &Path| p.parent().is_some_and(|d| same_dir_path(d, dir));
+    #[cfg(windows)]
+    if env::current_exe().is_ok_and(|exe| inside(&exe)) {
+        return true;
+    }
+    if arg.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+        return inside(arg);
+    }
+    #[cfg(windows)]
+    return false;
+    #[cfg(unix)]
+    paths()
+        .iter()
+        .find_map(|p| resolve_in_dir(p, arg.to_str()?))
+        .is_some_and(|p| inside(&p))
+}
+
+pub fn maybe_dispatch() -> Result<Option<ExitCode>> {
+    let mut argv = env::args_os();
+    let arg = PathBuf::from(argv.next().unwrap_or_default());
+    let Some(name) = exe_stem(&arg).filter(|s| !s.eq_ignore_ascii_case("structured-tools")) else {
+        return Ok(None);
+    };
+    let Some(dir) = shim_dir()?.filter(|d| invoked(&arg, d)) else {
+        return Ok(None);
+    };
+    ensure!(
+        env::var_os(UPSTREAM_ENV).as_deref() != Some(OsStr::new("1")),
+        "refusing recursive structured-tools shim dispatch for {name:?}: an upstream language server or wrapper re-invoked the shim inside {}",
+        disp(&dir)
+    );
+    let raw = env::var(SHIM_DEPTH_ENV).unwrap_or_default();
+    let depth = raw.parse::<u32>().unwrap_or_default();
+    ensure!(
+        depth < 2,
+        "refusing recursive structured-tools shim passthrough for {name:?}: shim depth limit (2) exceeded"
+    );
+    let path = dir.join(MANIFEST);
+    let data = Manifest::read(&dir)?.ok_or_else(|| format!("shim {name:?} was invoked from {}, but manifest {} is missing; run `structured-tools shim sync` to rebuild shims", disp(&dir), disp(&path)))?;
+    let (launcher, entry) = data.lookup(name).ok_or_else(|| format!("executable {name:?} in {} is not registered in {}; run `structured-tools shim status` or `structured-tools shim add {name}`", disp(&dir), disp(&path)))?;
+    let args: Vec<_> = argv.collect();
+    let reg = Registry::load_user_only(Env::system())?;
+    let pass = env::var_os("STRUCTURED_TOOLS_PASSTHROUGH").unwrap_or_default();
+    let tty = io::stdin().is_terminal();
+    if let Some(s) = reg.server_spec(&entry.server).filter(|s| s.enabled)
+        && multiplex(&s.name, &s.command, &args, tty, &pass)
+    {
+        mux::proxy_shim(entry.server.clone(), launcher.clone(), args)?;
+        return Ok(Some(ExitCode::SUCCESS));
+    }
+    let target = reg
+        .resolve_passthrough_executable(Some(&entry.server), launcher)
+        .map_err(|e| e.context(format!("cannot find real executable for shim {launcher:?}")))?;
+    let mut cmd = Command::new(&target);
+    cmd.args(args)
+        .env_remove(INTERNAL_BROKER_ENV)
+        .env(SHIM_DEPTH_ENV, (depth + 1).to_string());
+    let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
+    cmd.env_remove("PATH");
+    if let Some(clean) = sanitize_child_path(env::var_os("PATH").as_deref(), Some(&dir), &cwd) {
+        cmd.env("PATH", clean);
+    }
+    let failure = |e| Error::from(e).context(format!("executing {}", disp(&target)));
+    #[cfg(unix)]
+    return Err(failure(std::os::unix::process::CommandExt::exec(&mut cmd)));
+    #[cfg(windows)]
+    std::process::exit(cmd.status().map_err(failure)?.code().unwrap_or(1))
+}
+
+enum State {
+    Missing,
+    Current,
+    Stale,
+    Conflict(String),
+}
+use State::*;
+
+struct Store {
+    dir: PathBuf,
+    exe: PathBuf,
+    hash: Option<String>,
+}
+
+impl Store {
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))
     }
 
-    for key in keys {
-        let entry = manifest.shims.get(&key).unwrap().clone();
-        match verify_ownership(&dir, &key, &entry, &fp)? {
-            OwnershipState::Conflict(reason) => {
-                return Err(format!(
-                    "refusing to remove {key:?}: {reason} (remove or inspect manually)"
-                )
-                .into());
+    fn state(&self, name: &str, old: Option<&Entry>) -> Result<State> {
+        let path = self.path(name);
+        let file = disp(&path);
+        let conflict = |reason: &str| Ok(Conflict(format!("{file} {reason}")));
+        let Some(meta) =
+            optional(fs::symlink_metadata(&path)).map_err(|e| format!("inspecting {file}: {e}"))?
+        else {
+            return Ok(Missing);
+        };
+        let Some(e) = old else {
+            return Ok(Conflict(format!("unmanaged file already exists at {file}")));
+        };
+        #[cfg(unix)]
+        let current = {
+            if !meta.is_symlink() {
+                return conflict("is not a symlink (expected managed shim)");
             }
-            OwnershipState::Owned { .. } => {
-                let dest = dir.join(shim_filename(&key));
-                fs::remove_file(&dest)
-                    .map_err(|e| Error::from(e).context(format!("removing {}", dest.display())))?;
+            let link = fs::read_link(&path)?;
+            let target = self.dir.join(&link);
+            let current = same_dir_path(&target, &self.exe);
+            if !current && !same_dir_path(&target, Path::new(&e.source_exe)) {
+                return conflict(&format!("points to {}, not structured-tools", disp(&link)));
             }
-            OwnershipState::Missing => {}
+            current
+        };
+        #[cfg(windows)]
+        let current = {
+            if !meta.is_file() {
+                return conflict("is not a regular file (directory, symlink, or reparse point)");
+            }
+            let digest = Some(sha256(File::open(&path)?)?);
+            if digest != self.hash && digest != e.sha256 {
+                return conflict(
+                    "digest does not match recorded shim or current structured-tools binary",
+                );
+            }
+            digest == self.hash && e.sha256 == self.hash
+        };
+        let fresh =
+            current && e.source_version == VERSION && e.source_exe == disp(&self.exe).to_string();
+        Ok(if fresh { Current } else { Stale })
+    }
+    #[cfg(unix)]
+    fn create(&self, dest: &Path) -> Result<Kind> {
+        std::os::unix::fs::symlink(&self.exe, dest)
+            .map_err(|e| format!("creating shim symlink {}: {e}", disp(dest)))?;
+        Ok(Kind::Symlink)
+    }
+    #[cfg(windows)]
+    fn create(&self, dest: &Path) -> Result<Kind> {
+        if fs::hard_link(&self.exe, dest).is_ok() {
+            return Ok(Kind::Hardlink);
         }
-        manifest.shims.remove(&key);
-        write_manifest_atomic(&dir, &manifest)?;
-        println!("removed {key}");
+        write_new(dest, |out| {
+            io::copy(&mut File::open(&self.exe)?, out).map(|_| ())
+        })?;
+        Ok(Kind::Copy)
     }
-    Ok(())
 }
 
-#[derive(Debug)]
-enum SyncOp {
-    Add {
-        shim_name: String,
-        server: String,
-        target: PathBuf,
-    },
-    Repair {
-        shim_name: String,
-        server: String,
-        origin: ShimOrigin,
-        target: PathBuf,
-    },
-    Update {
-        shim_name: String,
-        server: String,
-        origin: ShimOrigin,
-        target: Option<PathBuf>,
-    },
-    Prune {
-        shim_name: String,
-    },
-    Conflict {
-        shim_name: String,
-        reason: String,
-    },
-    SkipIndeterminate {
-        shim_name: String,
-        reason: String,
-    },
-    Unchanged,
+enum Request {
+    Install(String, Origin, Option<PathBuf>),
+    Remove,
+    Skip(String),
 }
+use Request::*;
+type Plan = Vec<(String, Request)>;
 
-fn plan_sync(
-    dir: &Path,
-    manifest: &Manifest,
-    reg: &Registry,
-    fp: &ExeFingerprint,
-    prune: bool,
-) -> Result<Vec<SyncOp>> {
-    let mut ops = Vec::new();
-    let mut eligible_found: BTreeMap<String, (&ServerSpec, PathBuf)> = BTreeMap::new();
-    let mut indeterminate: BTreeMap<String, String> = BTreeMap::new();
-
-    for spec in reg.server_specs().values() {
-        if !is_sync_eligible(spec) {
+fn add(reg: &Registry, data: &Manifest, args: &[OsString]) -> Result<Plan> {
+    let mut seen = BTreeMap::new();
+    let mut plan = vec![];
+    for arg in args {
+        let raw = arg.to_str().ok_or("invalid UTF-8 server name")?;
+        let matches = |c: &String| {
+            let stem = exe_stem(c.as_ref()).unwrap_or(c);
+            stem.eq_ignore_ascii_case(raw)
+        };
+        let by_exe = |s: &&ServerSpec| s.command.first().is_some_and(matches);
+        let s = reg.canonical_name(raw).and_then(|n| reg.server_spec(n)).or_else(|| reg.server_specs().values().find(by_exe))
+            .ok_or_else(|| format!("unknown language server {raw:?}; define it under \"servers\" in user config.json first so structured-tools knows its LSP invocation"))?;
+        let server = &s.name;
+        ensure!(s.enabled, "server {server:?} is disabled in user config");
+        let prog = s.command.first().map_or("", String::as_str);
+        ensure!(!prog.is_empty(), "server {server:?} has an empty command");
+        ensure!(
+            Path::new(prog).components().count() == 1,
+            "server {server:?} uses explicit path {prog:?}; configure your editor with `structured-tools lsp -- {prog}` instead of a PATH shim"
+        );
+        let mut name = shim_name(prog)?;
+        if let Some(prev) = seen.insert(key(name), server) {
+            ensure!(prev == server, "shim {name:?} conflicts with {prev:?}");
             continue;
         }
-        let Ok(shim_name) = validate_shim_name(&spec.command[0]) else {
+        let path = match reg.discover_server_for_sync(s) {
+            Found(p, _) => p,
+            NotFound(msg) => return Err(format!("cannot add shim {name:?}: {msg} (install the server first so the shim does not shadow editor fallback)").into()),
+            Indeterminate(e) => return Err(e),
+        };
+        if let Some((stored, e)) = data.lookup(name) {
+            let prev = &e.server;
+            ensure!(prev == server, "shim {stored:?} already mapped to {prev:?}");
+            name = stored;
+        }
+        plan.push((name.into(), Install(server.clone(), Manual, Some(path))));
+    }
+    Ok(plan)
+}
+
+fn remove(reg: Option<&Registry>, data: &Manifest, args: &[OsString]) -> Result<Plan> {
+    if args[0] == "--all" {
+        return Ok(data.shims.keys().map(|n| (n.clone(), Remove)).collect());
+    }
+    let mut plan = vec![];
+    let entries = data.shims.iter();
+    for arg in args {
+        let raw = arg.to_str().ok_or("invalid UTF-8 shim name")?;
+        let alias = reg.and_then(|r| r.canonical_name(raw));
+        let direct = |e: &Entry| e.server.eq_ignore_ascii_case(raw);
+        let canonical = |e: &Entry| Some(e.server.as_str()) == alias;
+        let (name, _) = data
+            .lookup(raw)
+            .or_else(|| entries.clone().find(|(_, e)| direct(e)))
+            .or_else(|| entries.clone().find(|(_, e)| canonical(e)))
+            .ok_or_else(|| format!("managed shim {raw:?} is not installed"))?;
+        if !plan.iter().any(|(n, _)| n == name) {
+            plan.push((name.clone(), Remove));
+        }
+    }
+    Ok(plan)
+}
+
+fn sync(reg: &Registry, data: &Manifest, prune: bool) -> Plan {
+    let mut found: BTreeMap<_, (&ServerSpec, PathBuf)> = BTreeMap::new();
+    let mut errors = BTreeMap::new();
+    for spec in reg.server_specs().values().filter(|s| s.enabled) {
+        let Some(name) = eligible(&spec.name, &spec.command) else {
             continue;
         };
         match reg.discover_server_for_sync(spec) {
-            DiscoveryOutcome::Found(path, _) => {
-                if let Some((prev_spec, _)) = eligible_found.get(&shim_name) {
-                    if spec.priority > prev_spec.priority {
-                        eligible_found.insert(shim_name, (spec, path));
-                    }
-                } else {
-                    eligible_found.insert(shim_name, (spec, path));
+            Found(p, _) => {
+                let priority = found.get(name).map(|(s, _)| s.priority);
+                if priority.is_none_or(|v| spec.priority > v) {
+                    found.insert(name, (spec, p));
                 }
             }
-            DiscoveryOutcome::NotFound(_) => {}
-            DiscoveryOutcome::Indeterminate(err) => {
-                indeterminate.insert(shim_name, err.to_string());
+            Indeterminate(e) => {
+                errors.insert(name, e.to_string());
             }
+            _ => {}
         }
     }
-
-    for (name, entry) in &manifest.shims {
-        if let Some(reason) = indeterminate.get(name) {
-            ops.push(SyncOp::SkipIndeterminate {
-                shim_name: name.clone(),
-                reason: reason.clone(),
-            });
-            continue;
+    let existing = |name: &str, e: &Entry| {
+        if let Some(err) = errors.get(name) {
+            return Skip(err.clone());
         }
-
-        let target = if let Some((_, p)) = eligible_found.get(name) {
+        let target = if let Some((_, p)) = found.get(name) {
             Some(p.clone())
-        } else if let Some(spec) = reg.server_spec(&entry.server) {
-            match reg.discover_server_for_sync(spec) {
-                DiscoveryOutcome::Found(p, _) => Some(p),
-                DiscoveryOutcome::NotFound(_) => None,
-                DiscoveryOutcome::Indeterminate(err) => {
-                    ops.push(SyncOp::SkipIndeterminate {
-                        shim_name: name.clone(),
-                        reason: err.to_string(),
-                    });
-                    continue;
-                }
-            }
         } else {
-            None
+            let spec = reg.server_spec(&e.server);
+            let discovery = spec.map(|s| reg.discover_server_for_sync(s));
+            match discovery {
+                Some(Indeterminate(err)) => return Skip(err.to_string()),
+                _ if prune && e.origin == Sync => return Remove,
+                Some(Found(p, _)) => Some(p),
+                _ => None,
+            }
         };
-
-        let should_prune =
-            prune && entry.origin == ShimOrigin::Sync && (!eligible_found.contains_key(name));
-
-        if should_prune {
-            match verify_ownership(dir, name, entry, fp)? {
-                OwnershipState::Conflict(reason) => ops.push(SyncOp::Conflict {
-                    shim_name: name.clone(),
-                    reason,
-                }),
-                OwnershipState::Owned { .. } | OwnershipState::Missing => {
-                    ops.push(SyncOp::Prune {
-                        shim_name: name.clone(),
-                    });
-                }
-            }
-            continue;
-        }
-
-        match verify_ownership(dir, name, entry, fp)? {
-            OwnershipState::Conflict(reason) => ops.push(SyncOp::Conflict {
-                shim_name: name.clone(),
-                reason,
-            }),
-            OwnershipState::Missing => {
-                if let Some(target) = target {
-                    ops.push(SyncOp::Repair {
-                        shim_name: name.clone(),
-                        server: entry.server.clone(),
-                        origin: entry.origin,
-                        target,
-                    });
-                } else {
-                    ops.push(SyncOp::Unchanged);
-                }
-            }
-            OwnershipState::Owned { stale: true } => ops.push(SyncOp::Update {
-                shim_name: name.clone(),
-                server: entry.server.clone(),
-                origin: entry.origin,
-                target,
-            }),
-            OwnershipState::Owned { stale: false } => ops.push(SyncOp::Unchanged),
+        Install(e.server.clone(), e.origin, target)
+    };
+    let mut plan = vec![];
+    for (n, e) in &data.shims {
+        plan.push((n.clone(), existing(n, e)));
+    }
+    for (name, (s, path)) in found {
+        if data.lookup(name).is_none() {
+            plan.push((name.into(), Install(s.name.clone(), Sync, Some(path))));
         }
     }
-
-    for (shim_name, (spec, target)) in &eligible_found {
-        if manifest.lookup(shim_name).is_some() {
-            continue;
-        }
-        let dest = dir.join(shim_filename(shim_name));
-        if fs::symlink_metadata(&dest).is_ok() {
-            ops.push(SyncOp::Conflict {
-                shim_name: shim_name.clone(),
-                reason: format!("unmanaged file already exists at {}", dest.display()),
-            });
-            continue;
-        }
-        ops.push(SyncOp::Add {
-            shim_name: shim_name.clone(),
-            server: spec.name.clone(),
-            target: target.clone(),
-        });
-    }
-
-    Ok(ops)
+    plan
 }
 
-fn cmd_sync(args: &[OsString]) -> Result<()> {
-    let mut prune = false;
-    let mut dry_run = false;
-    for arg in args {
-        match arg.to_str() {
-            Some("--prune") => prune = true,
-            Some("--dry-run") => dry_run = true,
-            _ => {
-                return Err(format!(
-                    "unknown argument {arg:?} to `shim sync` (supported: --prune, --dry-run)"
-                )
-                .into());
-            }
+fn execute(store: &Store, data: &mut Manifest, plan: Plan, sync: bool, dry: bool) -> Result<()> {
+    let dir = disp(&store.dir);
+    let mut checked = Vec::new();
+    for (name, request) in plan {
+        let old = data.shims.get(&name);
+        let state = match request {
+            Skip(_) => Current,
+            _ => store.state(&name, old)?,
+        };
+        if let (false, Conflict(r)) = (sync, &state) {
+            let path = store.path(&name);
+            let dest = disp(&path);
+            let reason = match request {
+                Remove => format!("refusing to remove {name:?}: {r} (remove or inspect manually)"),
+                _ if old.is_none() => format!("refusing to overwrite unmanaged file {dest}"),
+                _ => format!("conflict for {name:?}: {r}"),
+            };
+            return Err(reason.into());
         }
+        checked.push((name, request, state));
     }
-
-    let dir = require_shim_dir()?;
-    let reg = Registry::load_user_only(Env::system())?;
-    let fp = ExeFingerprint::current()?;
-
-    if dry_run {
-        let manifest = read_manifest_if_present(&dir)?.unwrap_or_default();
-        let ops = plan_sync(&dir, &manifest, &reg, &fp, prune)?;
-        print_sync_dry_run(&dir, &ops);
-        return Ok(());
+    let (mut added, mut updated, mut pruned, mut unchanged, mut conflicts) = (0, 0, 0, 0, 0);
+    if dry {
+        println!("dry-run snapshot for {dir} (no files modified):");
     }
-
-    let _lock = acquire_dir_lock(&dir)?;
-    let mut manifest = read_manifest_if_present(&dir)?.unwrap_or_default();
-    let ops = plan_sync(&dir, &manifest, &reg, &fp, prune)?;
-
-    let (mut added, mut updated, mut pruned, mut unchanged, mut conflicts) = (0usize, 0, 0, 0, 0);
-    for op in ops {
-        match op {
-            SyncOp::Add {
-                shim_name,
-                server,
-                target,
-            } => {
-                let tentative_kind = if cfg!(unix) {
-                    ShimKind::Symlink
-                } else {
-                    ShimKind::Hardlink
-                };
-                manifest.shims.insert(
-                    shim_name.clone(),
-                    make_entry(&server, ShimOrigin::Sync, tentative_kind, &fp),
-                );
-                write_manifest_atomic(&dir, &manifest)?;
-                match install_new_shim_noclobber(&dir, &shim_name, &fp) {
-                    Ok(actual_kind) => {
-                        if actual_kind != tentative_kind {
-                            manifest.shims.insert(
-                                shim_name.clone(),
-                                make_entry(&server, ShimOrigin::Sync, actual_kind, &fp),
-                            );
-                            write_manifest_atomic(&dir, &manifest)?;
-                        }
-                        println!("+ {shim_name} -> {}", simplified(&target).display());
-                        added += 1;
-                    }
-                    Err(err) => {
-                        manifest.shims.remove(&shim_name);
-                        let _ = write_manifest_atomic(&dir, &manifest);
-                        eprintln!("! {shim_name}: {err}");
-                        conflicts += 1;
+    let mut apply = |name: &str, request, state| -> Result<()> {
+        if let Skip(r) = request {
+            match dry {
+                true => println!("  ? {name} (indeterminate: {r})"),
+                false => eprintln!("? {name}: skipped ({r})"),
+            }
+            return Ok(());
+        }
+        if let Conflict(r) = state {
+            return Err(format!("conflict ({r})").into());
+        }
+        let old = data.shims.get(name);
+        let path = store.path(name);
+        let Install(server, origin, target) = request else {
+            if !dry {
+                match store.state(name, old)? {
+                    Conflict(r) => return Err(format!("conflict ({r})").into()),
+                    Missing => (),
+                    _ => {
+                        let what = if sync { "failed to prune" } else { "removing" };
+                        optional(fs::remove_file(path))
+                            .map_err(|e| format!("{what} {name}: {e}"))?;
                     }
                 }
+                data.shims.remove(name);
             }
-            SyncOp::Repair {
-                shim_name,
+            match (dry, sync) {
+                (true, _) => println!("  - {name} (prune)"),
+                (_, true) => println!("- {name} (pruned)"),
+                _ => println!("removed {name}"),
+            }
+            pruned += 1;
+            return Ok(());
+        };
+        let missing_target = target.is_none();
+        let suffix = target.map_or_else(String::new, |p| format!(" -> {}", disp(&p)));
+        let new = old.is_none();
+        let promote = old.is_some_and(|e| e.origin != origin);
+        if matches!(state, Current) && !promote || matches!(state, Missing) && missing_target {
+            unchanged += 1;
+            if !sync {
+                println!("unchanged {name} (manual){suffix}");
+            }
+            return Ok(());
+        }
+        if dry {
+            match state {
+                _ if new => println!("  + {name}{suffix}"),
+                Missing => println!("  ~ {name} (repair){suffix}"),
+                _ => println!("  ~ {name} (update)"),
+            }
+        } else {
+            // Create exclusively for missing paths. Recheck before replacing or promoting.
+            let state = match state {
+                Missing => Missing,
+                _ => store.state(name, old)?,
+            };
+            let (kind, verb) = match state {
+                Conflict(r) => return Err(format!("conflict ({r})").into()),
+                Missing => (store.create(&path)?, if new { "added" } else { "repaired" }),
+                Current if promote => (old.unwrap().kind, "promoted"),
+                _ => (atomic(&path, |tmp| store.create(tmp))?, "updated"),
+            };
+            let source_exe = disp(&store.exe).to_string();
+            let entry = Entry {
                 server,
                 origin,
-                target,
-            } => match install_new_shim_noclobber(&dir, &shim_name, &fp) {
-                Ok(kind) => {
-                    manifest
-                        .shims
-                        .insert(shim_name.clone(), make_entry(&server, origin, kind, &fp));
-                    write_manifest_atomic(&dir, &manifest)?;
-                    println!(
-                        "~ {shim_name} (repaired) -> {}",
-                        simplified(&target).display()
-                    );
-                    updated += 1;
-                }
-                Err(err) => {
-                    eprintln!("! {shim_name}: {err}");
-                    conflicts += 1;
-                }
-            },
-            SyncOp::Update {
-                shim_name,
-                server,
-                origin,
-                target,
-            } => match replace_owned_shim(&dir, &shim_name, &fp) {
-                Ok(kind) => {
-                    manifest
-                        .shims
-                        .insert(shim_name.clone(), make_entry(&server, origin, kind, &fp));
-                    write_manifest_atomic(&dir, &manifest)?;
-                    let suffix = target
-                        .as_deref()
-                        .map(|t| format!(" -> {}", simplified(t).display()))
-                        .unwrap_or_default();
-                    println!("~ {shim_name} (updated){suffix}");
-                    updated += 1;
-                }
-                Err(err) => {
-                    eprintln!("! {shim_name}: {err}");
-                    conflicts += 1;
-                }
-            },
-            SyncOp::Prune { shim_name } => {
-                let dest = dir.join(shim_filename(&shim_name));
-                match fs::remove_file(&dest) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        eprintln!("! {shim_name}: failed to prune: {e}");
-                        conflicts += 1;
-                        continue;
-                    }
-                }
-                manifest.shims.remove(&shim_name);
-                write_manifest_atomic(&dir, &manifest)?;
-                println!("- {shim_name} (pruned)");
-                pruned += 1;
+                kind,
+                source_exe,
+                source_version: VERSION.into(),
+                sha256: store.hash.clone(),
+            };
+            data.shims.insert(name.into(), entry);
+            match (sync, new) {
+                (false, _) => println!("{verb} {name} (manual){suffix}"),
+                (_, true) => println!("+ {name}{suffix}"),
+                _ => println!("~ {name} ({verb}){suffix}"),
             }
-            SyncOp::Conflict { shim_name, reason } => {
-                eprintln!("! {shim_name}: conflict ({reason})");
-                conflicts += 1;
-            }
-            SyncOp::SkipIndeterminate { shim_name, reason } => {
-                eprintln!("? {shim_name}: skipped ({reason})");
-            }
-            SyncOp::Unchanged => unchanged += 1,
         }
+        let count = if new { &mut added } else { &mut updated };
+        *count += 1;
+        Ok(())
+    };
+    let result = checked.into_iter().try_for_each(|(name, req, state)| {
+        match apply(&name, req, state) {
+            Ok(()) => return Ok(()),
+            Err(e) if !sync => return Err(e),
+            Err(e) if dry => println!("  ! {name} ({e})"),
+            Err(e) => eprintln!("! {name}: {e}"),
+        }
+        conflicts += 1;
+        Ok(())
+    });
+    let changes = added + updated + pruned;
+    if dry && changes + conflicts == 0 {
+        println!("  (no changes)");
     }
-
-    println!(
-        "shim sync complete: {added} added, {updated} updated, {pruned} pruned, {unchanged} unchanged, {conflicts} conflicts"
-    );
-    if path_position(&dir, env::var_os("PATH").as_deref()).is_none() {
+    let save = (!dry && changes > 0).then(|| data.save(&store.dir));
+    result?;
+    save.transpose()?;
+    if sync && !dry {
         println!(
-            "hint: prepend {} to PATH so editors discover shims automatically",
-            simplified(&dir).display()
+            "shim sync complete: {added} added, {updated} updated, {pruned} pruned, {unchanged} unchanged, {conflicts} conflicts"
         );
+        if !paths().iter().any(|d| same_dir_path(d, &store.dir)) {
+            println!("hint: prepend {dir} to PATH so editors discover shims automatically");
+        }
+        let ok = conflicts == 0;
+        ensure!(ok, "shim sync finished with {conflicts} conflict(s)");
     }
-    ensure!(
-        conflicts == 0,
-        "shim sync finished with {conflicts} conflict(s)"
-    );
     Ok(())
 }
 
-fn print_sync_dry_run(dir: &Path, ops: &[SyncOp]) {
-    println!(
-        "dry-run snapshot for {} (no files modified):",
-        simplified(dir).display()
-    );
-    let mut changes = 0usize;
-    for op in ops {
-        match op {
-            SyncOp::Add {
-                shim_name, target, ..
-            } => {
-                println!("  + {shim_name} -> {}", simplified(target).display());
-                changes += 1;
-            }
-            SyncOp::Repair {
-                shim_name, target, ..
-            } => {
-                println!(
-                    "  ~ {shim_name} (repair) -> {}",
-                    simplified(target).display()
-                );
-                changes += 1;
-            }
-            SyncOp::Update { shim_name, .. } => {
-                println!("  ~ {shim_name} (update)");
-                changes += 1;
-            }
-            SyncOp::Prune { shim_name } => {
-                println!("  - {shim_name} (prune)");
-                changes += 1;
-            }
-            SyncOp::Conflict { shim_name, reason } => {
-                println!("  ! {shim_name} (conflict: {reason})");
-                changes += 1;
-            }
-            SyncOp::SkipIndeterminate { shim_name, reason } => {
-                println!("  ? {shim_name} (indeterminate: {reason})");
-            }
-            SyncOp::Unchanged => {}
-        }
-    }
-    if changes == 0 {
-        println!("  (no changes)");
-    }
+fn mise_install(path: &Path) -> bool {
+    let roots = [
+        env_dir("MISE_INSTALLS_DIR"),
+        env_dir("MISE_INSTALL_STORE_DIR"),
+        env_dir("MISE_DATA_DIR").map(|p| p.join("installs")),
+    ];
+    roots.iter().flatten().any(|r| path_starts_with(path, r))
+        || path.ancestors().any(|p| {
+            let name = |d: &Path| d.file_name().unwrap_or_default().to_ascii_lowercase();
+            name(p) == "installs" && p.parent().is_some_and(|d| name(d) == "mise")
+        })
 }
 
-fn cmd_status() -> Result<()> {
-    let dir = require_shim_dir()?;
-    let reg = Registry::load_user_only(Env::system())?;
-    let fp = ExeFingerprint::current()?;
-    let path_var = env::var_os("PATH");
-    let shim_pos = path_position(&dir, path_var.as_deref());
-
-    println!("Shim directory: {}", simplified(&dir).display());
-    match shim_pos {
-        Some(pos) => println!("PATH status:    present (entry #{})", pos + 1),
+fn status(store: &Store, reg: &Registry) -> Result<()> {
+    let dir = &store.dir;
+    let paths = paths();
+    let position = |d: &Path| paths.iter().position(|p| same_dir_path(d, p));
+    let pos = position(dir);
+    let display = disp(dir);
+    println!("Shim directory: {display}");
+    match pos {
+        Some(i) => println!("PATH status:    present (entry #{})", i + 1),
         None => println!(
-            "PATH status:    NOT on PATH (prepend {} before your tool manager / LSP bin dirs)",
-            simplified(&dir).display()
+            "PATH status:    NOT on PATH (prepend {display} before your tool manager / LSP bin dirs)"
         ),
     }
-
-    let home = user_home();
-    let mise_shims = mise_shims_dirs(home.as_deref());
-    let existing_mise_shims: Vec<&PathBuf> = mise_shims.iter().filter(|d| d.is_dir()).collect();
-    if let Some(ms) = existing_mise_shims.first() {
-        let ms_pos = path_position(ms, path_var.as_deref());
-        let order_note = match (shim_pos, ms_pos) {
+    let mise = mise_shims_dirs(user_home().as_deref());
+    if let Some(ms) = mise.into_iter().find(|d| d.is_dir()) {
+        let warning = "WARNING (mise shims appear before structured-tools shims on PATH)";
+        let note = match (pos, position(&ms)) {
             (Some(s), Some(m)) if s < m => "ok (structured-tools shims precede mise shims)",
-            (Some(_), Some(_)) => {
-                "WARNING (mise shims appear before structured-tools shims on PATH)"
-            }
+            (Some(_), Some(_)) => warning,
             (Some(_), None) => "ok (mise shims not on PATH)",
             (None, _) => "add structured-tools shim dir before mise shims on PATH",
         };
-        println!(
-            "mise shims:     {} — {order_note}",
-            simplified(ms).display()
-        );
-        let pinned = reg.extra_paths().iter().any(|p| same_dir_path(p, ms));
-        if has_mise_installs_on_path(path_var.as_deref(), home.as_deref()) && !pinned {
+        println!("mise shims:     {} — {note}", disp(&ms));
+        let raw = env::var_os("PATH");
+        let activated = raw
+            .iter()
+            .flat_map(env::split_paths)
+            .any(|p| mise_install(&p));
+        if activated && !reg.extra_paths().iter().any(|p| same_dir_path(p, &ms)) {
             println!(
                 "mise hint:      activated mise installs detected on PATH; pin \"extra_paths\": [\"{}\"] in user config.json so GUI editors and activated shells share one LSP session",
-                simplified(ms).display()
+                disp(&ms)
             );
         }
     }
-
-    let manifest = match read_manifest_if_present(&dir) {
-        Ok(Some(m)) => m,
-        Ok(None) => {
-            println!(
-                "Managed shims:  none (run `structured-tools shim sync` or `shim add <SERVER>`)"
-            );
-            return Ok(());
-        }
-        Err(err) => {
-            println!("Manifest error: {err}");
-            return Err(err);
-        }
+    let Some(data) = Manifest::read(dir).inspect_err(|e| println!("Manifest error: {e}"))? else {
+        println!("Managed shims:  none (run `structured-tools shim sync` or `shim add <SERVER>`)");
+        return Ok(());
     };
-
-    if manifest.shims.is_empty() {
+    if data.shims.is_empty() {
         println!("Managed shims:  none");
         return Ok(());
     }
-
-    println!("\nManaged shims ({}):", manifest.shims.len());
-    for (name, entry) in &manifest.shims {
-        let mut states = Vec::new();
-        match verify_ownership(&dir, name, entry, &fp)? {
-            OwnershipState::Missing => states.push("missing-shim"),
-            OwnershipState::Conflict(ref reason) => {
+    println!("\nManaged shims ({}):", data.shims.len());
+    for (name, e) in data.shims {
+        let mut states = vec![];
+        match store.state(&name, Some(&e))? {
+            Missing => states.push("missing-shim"),
+            Stale => states.push("stale"),
+            Conflict(r) => {
                 states.push("conflict");
-                eprintln!("  conflict detail ({name}): {reason}");
+                eprintln!("  conflict detail ({name}): {r}");
             }
-            OwnershipState::Owned { stale: true } => states.push("stale"),
-            OwnershipState::Owned { stale: false } => {}
+            Current => {}
         }
-
-        let target_display = match reg.server_spec(&entry.server) {
-            None => {
-                states.push("unconfigured-server");
-                "(server not in config)".to_owned()
-            }
-            Some(spec) if !spec.enabled => {
-                states.push("disabled");
-                "(disabled)".to_owned()
-            }
-            Some(spec) => match reg.discover_server_for_sync(spec) {
-                DiscoveryOutcome::Found(p, _) => simplified(&p).display().to_string(),
-                DiscoveryOutcome::NotFound(_) => {
-                    states.push("missing-target");
-                    "(missing target)".to_owned()
-                }
-                DiscoveryOutcome::Indeterminate(e) => {
-                    states.push("indeterminate");
-                    format!("(error: {e})")
-                }
+        let (state, target) = match reg.server_spec(&e.server) {
+            None => ("unconfigured-server", "(server not in config)".into()),
+            Some(s) if !s.enabled => ("disabled", "(disabled)".into()),
+            Some(s) => match reg.discover_server_for_sync(s) {
+                Found(p, _) => ("", disp(&p).to_string()),
+                NotFound(_) => ("missing-target", "(missing target)".into()),
+                Indeterminate(e) => ("indeterminate", format!("(error: {e})")),
             },
         };
-
-        if let Some(shadow) = find_shadowing_path_entry(name, &dir, path_var.as_deref()) {
-            states.push("shadowed");
-            println!(
-                "  {name:<26} {:<6} [{}] -> {} (shadowed by {})",
-                entry.origin.as_str(),
-                states.join(", "),
-                target_display,
-                simplified(&shadow).display()
-            );
-            continue;
+        if !state.is_empty() {
+            states.push(state);
         }
-
-        let state_str = if states.is_empty() {
-            "ok".to_owned()
-        } else {
-            states.join(", ")
-        };
-        println!(
-            "  {name:<26} {:<6} [{state_str}] -> {target_display}",
-            entry.origin.as_str()
-        );
+        let mut shadow = String::new();
+        if let Some(p) = paths[..pos.unwrap_or(paths.len())]
+            .iter()
+            .filter_map(|d| resolve_in_dir(d, &name))
+            .find(|p| !is_forbidden_shim_target(p, Some(dir)))
+        {
+            states.push("shadowed");
+            shadow = format!(" (shadowed by {})", disp(&p));
+        }
+        if states.is_empty() {
+            states.push("ok");
+        }
+        let state = states.join(", ");
+        let origin = if e.origin == Sync { "sync" } else { "manual" };
+        println!("  {name:<26} {origin:<6} [{state}] -> {target}{shadow}");
     }
     Ok(())
 }
 
-fn path_position(target_dir: &Path, path_var: Option<&OsStr>) -> Option<usize> {
-    let path_var = path_var?;
-    let cwd = env::current_dir().unwrap_or_default();
-    for (idx, entry) in env::split_paths(path_var).enumerate() {
-        let resolved = if entry.as_os_str().is_empty() {
-            cwd.clone()
-        } else if entry.is_absolute() {
-            entry
-        } else {
-            cwd.join(entry)
-        };
-        if same_dir_path(&resolved, target_dir) {
-            return Some(idx);
+pub fn run_cli(args: &[OsString]) -> Result<()> {
+    let cmd = args.first().and_then(|s| s.to_str()).unwrap_or("-h");
+    let args = args.get(1..).unwrap_or_default();
+    let has = |s: &str| args.iter().any(|a| a == s);
+    match cmd {
+        "-h" | "--help" => {
+            println!(
+                "structured-tools shim <COMMAND>\nManage PATH shims for transparent LSP multiplexing.\n\nCommands:\n  \
+                dir                         Print the shim directory path\n  \
+                status                      Show PATH order, mise hints, and managed shim health\n  \
+                add <SERVER>...             Install or promote manual shims for configured servers\n  \
+                remove <SERVER>... | --all  Remove managed shims\n  \
+                sync [--prune] [--dry-run]  Create/refresh shims for discovered eligible LSPs"
+            );
+            return Ok(());
         }
-    }
-    None
-}
-
-fn find_shadowing_path_entry(
-    name: &str,
-    shim_dir: &Path,
-    path_var: Option<&OsStr>,
-) -> Option<PathBuf> {
-    let path_var = path_var?;
-    let cwd = env::current_dir().unwrap_or_default();
-    for entry in env::split_paths(path_var) {
-        let resolved = if entry.as_os_str().is_empty() {
-            cwd.clone()
-        } else if entry.is_absolute() {
-            entry
-        } else {
-            cwd.join(entry)
-        };
-        if same_dir_path(&resolved, shim_dir) {
-            return None;
+        "dir" | "status" => ensure!(args.is_empty(), "unexpected arguments to `shim {cmd}`"),
+        "add" | "remove" if args.is_empty() => {
+            let all = if cmd == "remove" { " | --all" } else { "" };
+            return Err(format!("usage: structured-tools shim {cmd} <SERVER>...{all}").into());
         }
-        if let Some(found) = resolve_in_dir(&resolved, name)
-            && !is_forbidden_shim_target(&found, Some(shim_dir))
-        {
-            return Some(found);
+        "remove" if args.len() > 1 && has("--all") => {
+            return Err("`--all` cannot be combined with individual shim names".into());
         }
-    }
-    None
-}
-
-fn has_mise_installs_on_path(path_var: Option<&OsStr>, home: Option<&Path>) -> bool {
-    let Some(path_var) = path_var else {
-        return false;
-    };
-    let mut roots = Vec::new();
-    for var in ["MISE_INSTALLS_DIR", "MISE_INSTALL_STORE_DIR"] {
-        if let Some(v) = env::var_os(var).filter(|v| !v.is_empty()) {
-            roots.push(PathBuf::from(v));
-        }
-    }
-    if let Some(data) = env::var_os("MISE_DATA_DIR").filter(|v| !v.is_empty()) {
-        roots.push(PathBuf::from(data).join("installs"));
-    }
-    if let Some(home) = home {
-        #[cfg(windows)]
-        roots.push(
-            home.join("AppData")
-                .join("Local")
-                .join("mise")
-                .join("installs"),
-        );
-        #[cfg(not(windows))]
-        roots.push(
-            home.join(".local")
-                .join("share")
-                .join("mise")
-                .join("installs"),
-        );
-    }
-    #[cfg(windows)]
-    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-        roots.push(PathBuf::from(local).join("mise").join("installs"));
-    }
-    #[cfg(not(windows))]
-    if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-        roots.push(PathBuf::from(xdg).join("mise").join("installs"));
-    }
-
-    for entry in env::split_paths(path_var) {
-        let entry_low = simplified(&entry).to_string_lossy().to_ascii_lowercase();
-        for root in &roots {
-            let root_low = simplified(root).to_string_lossy().to_ascii_lowercase();
-            if !root_low.is_empty() && entry_low.starts_with(&root_low) {
-                return true;
+        "sync" => {
+            if let Some(arg) = args.iter().find(|a| *a != "--dry-run" && *a != "--prune") {
+                let msg = format!("unknown argument {arg:?} to `shim sync` (--prune, --dry-run)");
+                return Err(msg.into());
             }
         }
-        if entry.components().any(|c| {
-            matches!(c, Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case("mise"))
-        }) && entry.components().any(|c| {
-            matches!(c, Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case("installs"))
-        }) {
-            return true;
+        "add" | "remove" => (),
+        _ => {
+            let msg =
+                format!("unknown shim subcommand {cmd:?}; run `structured-tools shim --help`");
+            return Err(msg.into());
         }
     }
-    false
+    let dir =
+        shim_dir()?.ok_or("cannot determine shim directory; set STRUCTURED_TOOLS_SHIM_DIR")?;
+    if cmd == "dir" {
+        println!("{}", disp(&dir));
+        return Ok(());
+    }
+    let reg = Registry::load_user_only(Env::system());
+    let exe = normalize_abs(&env::current_exe()?)?;
+    #[cfg(windows)]
+    let hash = Some(sha256(File::open(&exe)?)?);
+    #[cfg(unix)]
+    let hash = None;
+    let store = Store { dir, exe, hash };
+    if cmd == "status" {
+        return status(&store, &reg?);
+    }
+    let dry = cmd == "sync" && has("--dry-run");
+    let _lock = (!dry).then(|| lock(&store.dir)).transpose()?;
+    let mut data = Manifest::read(&store.dir)?.unwrap_or(Manifest {
+        version: 1,
+        shims: BTreeMap::new(),
+    });
+    let plan = match cmd {
+        "add" => add(&reg?, &data, args)?,
+        "remove" => remove(reg.ok().as_ref(), &data, args)?,
+        _ => sync(&reg?, &data, has("--prune")),
+    };
+    if cmd == "remove" && plan.is_empty() {
+        println!("no managed shims installed");
+    }
+    execute(&store, &mut data, plan, cmd == "sync", dry)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::Role;
-
-    fn spec(name: &str, command: &[&str]) -> ServerSpec {
-        ServerSpec {
-            name: name.to_owned(),
-            command: command.iter().map(|s| (*s).to_owned()).collect(),
-            languages: BTreeMap::new(),
-            root_markers: vec![],
-            require_marker: false,
-            role: Role::Primary,
-            priority: 100,
-            initialization_options: None,
-            enabled: true,
-            fallback: None,
-            filenames: None,
-            aliases: &[],
+    #[cfg(windows)]
+    #[test]
+    fn nist() {
+        let check = |s: &str, hex: &str| assert_eq!(sha256(s.as_bytes()).unwrap(), hex);
+        let hex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        check("", hex);
+        let hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        check("abc", hex);
+        let long = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let hex = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+        check(long, hex);
+    }
+    #[test]
+    fn names() {
+        for s in ["a🦀b", "foo.bar", "rust-analyzer"] {
+            assert_eq!(shim_name(s).unwrap(), s);
         }
-    }
-
-    fn os_args(items: &[&str]) -> Vec<OsString> {
-        items.iter().map(OsString::from).collect()
-    }
-
-    #[test]
-    fn sha256_matches_nist_vectors() {
-        assert_eq!(
-            sha256_bytes(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_bytes(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-    }
-
-    #[test]
-    fn validates_shim_names_strictly() {
-        assert_eq!(
-            validate_shim_name("rust-analyzer").unwrap(),
-            "rust-analyzer"
-        );
-        assert_eq!(validate_shim_name("foo.bar").unwrap(), "foo.bar");
         #[cfg(windows)]
-        assert_eq!(validate_shim_name("kotlin-lsp.EXE").unwrap(), "kotlin-lsp");
-        for bad in [
-            "",
-            ".",
-            "..",
-            "../evil",
-            "dir/bin",
-            r"dir\bin",
-            "foo:bar",
-            "CON",
-            "nul.exe",
-            "LPT1",
-            "trailing.",
-            "trailing ",
-            " leading",
-            "node",
-            "python3",
-            "mise",
-            "structured-tools",
+        assert_eq!(shim_name("kotlin-lsp.EXE").unwrap(), "kotlin-lsp");
+        let bad =
+            r"|.|..|../evil|a\b|a:b|CON|nul.exe|LPT1|a.|a | b|node|python3|mise|structured-tools";
+        for s in bad.split('|') {
+            assert!(shim_name(s).is_err(), "{s:?}");
+        }
+    }
+    fn words(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn classifier() {
+        for (cmd, yes, no) in [
+            ("ra", "", "--version|--print-config-schema"),
+            ("ra", "--log-file x", "analysis-stats .|--"),
+            ("clangd", "--background-index", "--check=main.cpp"),
+            ("gopls", "serve", "serve -listen=:37374"),
+            ("gopls", "", "version|serve -remote=auto"),
+            ("ts --stdio", "--stdio", "|--stdio=false|--stdio --version"),
+            ("ts --stdio", "--stdio -- --help", "--stdio --socket=9999"),
+            ("ruff server", "server", "check -"),
+            ("taplo lsp stdio", "lsp stdio", "lsp tcp"),
+            ("sql up -m stdio", "up -m stdio", "up -m ipc"),
+            ("sql up --method stdio", "up --method=stdio", "up"),
+            ("sql up -m stdio", "up -m=stdio", "up -m stdio -m socket"),
+            ("fortls --custom", "--custom", "--other"),
         ] {
-            assert!(validate_shim_name(bad).is_err(), "{bad:?} should fail");
+            let cmd = words(cmd);
+            for (list, ok) in [(yes, true), (no, false)] {
+                for arg in list.split('|') {
+                    let args: Vec<_> = arg.split_whitespace().map(OsString::from).collect();
+                    let got = multiplex(&cmd[0], &cmd, &args, false, OsStr::new(""));
+                    assert_eq!(got, ok, "{cmd:?} {arg}");
+                }
+            }
         }
+        assert!(!multiplex("ra", &[], &[], true, OsStr::new("")));
+        assert!(!multiplex("ra", &[], &[], false, OsStr::new("1")));
     }
-
     #[test]
-    fn classifier_handles_dedicated_transport_subcommand_and_fallback() {
-        let ra = spec("rust-analyzer", &["rust-analyzer"]);
-        let ra_cls = classify_spec(&ra);
-        assert_eq!(ra_cls, InvocationClass::Dedicated);
-        assert!(should_multiplex(
-            "rust-analyzer",
-            &ra_cls,
-            &os_args(&[]),
-            false,
-            None
-        ));
-        assert!(should_multiplex(
-            "rust-analyzer",
-            &ra_cls,
-            &os_args(&["--log-file", "x"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "rust-analyzer",
-            &ra_cls,
-            &os_args(&["--version"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "rust-analyzer",
-            &ra_cls,
-            &os_args(&["--print-config-schema"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "rust-analyzer",
-            &ra_cls,
-            &os_args(&["analysis-stats", "."]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "rust-analyzer",
-            &ra_cls,
-            &os_args(&["--"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "rust-analyzer",
-            &ra_cls,
-            &os_args(&[]),
-            true,
-            None
-        ));
-        assert!(!should_multiplex(
-            "rust-analyzer",
-            &ra_cls,
-            &os_args(&[]),
-            false,
-            Some(OsStr::new("1"))
-        ));
-
-        let clangd = spec("clangd", &["clangd"]);
-        let clangd_cls = classify_spec(&clangd);
-        assert!(should_multiplex(
-            "clangd",
-            &clangd_cls,
-            &os_args(&["--background-index"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "clangd",
-            &clangd_cls,
-            &os_args(&["--check=main.cpp"]),
-            false,
-            None
-        ));
-
-        let gopls = spec("gopls", &["gopls"]);
-        let gopls_cls = classify_spec(&gopls);
-        assert!(should_multiplex(
-            "gopls",
-            &gopls_cls,
-            &os_args(&[]),
-            false,
-            None
-        ));
-        assert!(should_multiplex(
-            "gopls",
-            &gopls_cls,
-            &os_args(&["serve"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "gopls",
-            &gopls_cls,
-            &os_args(&["serve", "-listen=:37374"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "gopls",
-            &gopls_cls,
-            &os_args(&["serve", "-remote=auto"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "gopls",
-            &gopls_cls,
-            &os_args(&["version"]),
-            false,
-            None
-        ));
-
-        let ts = spec(
-            "typescript-language-server",
-            &["typescript-language-server", "--stdio"],
-        );
-        let ts_cls = classify_spec(&ts);
-        assert!(should_multiplex(
-            "typescript-language-server",
-            &ts_cls,
-            &os_args(&["--stdio"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "typescript-language-server",
-            &ts_cls,
-            &os_args(&[]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "typescript-language-server",
-            &ts_cls,
-            &os_args(&["--stdio=false"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "typescript-language-server",
-            &ts_cls,
-            &os_args(&["--stdio", "--version"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "typescript-language-server",
-            &ts_cls,
-            &os_args(&["--stdio", "--socket=9999"]),
-            false,
-            None
-        ));
-
-        let ruff = spec("ruff", &["ruff", "server"]);
-        let ruff_cls = classify_spec(&ruff);
-        assert!(should_multiplex(
-            "ruff",
-            &ruff_cls,
-            &os_args(&["server"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "ruff",
-            &ruff_cls,
-            &os_args(&["check", "-"]),
-            false,
-            None
-        ));
-
-        let taplo = spec("taplo", &["taplo", "lsp", "stdio"]);
-        let taplo_cls = classify_spec(&taplo);
-        assert!(should_multiplex(
-            "taplo",
-            &taplo_cls,
-            &os_args(&["lsp", "stdio"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "taplo",
-            &taplo_cls,
-            &os_args(&["lsp", "tcp"]),
-            false,
-            None
-        ));
-
-        let sql = spec(
-            "sql-language-server",
-            &["sql-language-server", "up", "--method", "stdio"],
-        );
-        let sql_cls = classify_spec(&sql);
-        assert!(should_multiplex(
-            "sql-language-server",
-            &sql_cls,
-            &os_args(&["up", "--method", "stdio"]),
-            false,
-            None
-        ));
-        assert!(should_multiplex(
-            "sql-language-server",
-            &sql_cls,
-            &os_args(&["up", "--method=stdio"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "sql-language-server",
-            &sql_cls,
-            &os_args(&["up", "--method", "node-ipc"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "sql-language-server",
-            &sql_cls,
-            &os_args(&["up", "--method", "stdio", "--method", "socket"]),
-            false,
-            None
-        ));
-
-        let fortls = spec("fortls", &["fortls", "--lowercase_intrinsics"]);
-        let fortls_cls = classify_spec(&fortls);
-        assert_eq!(
-            fortls_cls,
-            InvocationClass::ExactFallback(vec!["--lowercase_intrinsics".into()])
-        );
-        assert!(should_multiplex(
-            "fortls",
-            &fortls_cls,
-            &os_args(&["--lowercase_intrinsics"]),
-            false,
-            None
-        ));
-        assert!(!should_multiplex(
-            "fortls",
-            &fortls_cls,
-            &os_args(&["--other"]),
-            false,
-            None
-        ));
-    }
-
-    #[test]
-    fn sync_eligibility_is_conservative() {
-        assert!(is_sync_eligible(&spec("rust-analyzer", &["rust-analyzer"])));
-        assert!(is_sync_eligible(&spec(
-            "kotlin-lsp",
-            &["kotlin-lsp", "--stdio"]
-        )));
-        assert!(is_sync_eligible(&spec("marksman", &["marksman", "server"])));
-        assert!(is_sync_eligible(&spec(
-            "terraform-ls",
-            &["terraform-ls", "serve"]
-        )));
-        assert!(!is_sync_eligible(&spec("ruff", &["ruff", "server"])));
-        assert!(!is_sync_eligible(&spec("biome", &["biome", "lsp-proxy"])));
-        assert!(!is_sync_eligible(&spec(
-            "dart",
-            &["dart", "language-server", "--protocol=lsp"]
-        )));
-        for name in ["solc", "nu", "oxlint", "bass", "rubocop", "zizmor"] {
-            assert!(!is_sync_eligible(&spec(name, &[name, "--lsp"])), "{name}");
+    fn sync_and_mise() {
+        let yes = "rust-analyzer|kotlin-lsp --stdio|marksman server|terraform-ls serve|haskell-language-server-wrapper --lsp|mesonlsp --lsp";
+        let no = "ruff server|biome lsp-proxy|dart language-server --protocol=lsp|solc --lsp|nu --lsp|fortls --lowercase_intrinsics|node server.js --stdio";
+        for (list, ok) in [(yes, true), (no, false)] {
+            for s in list.split('|') {
+                let cmd = words(s);
+                assert_eq!(eligible(&cmd[0], &cmd).is_some(), ok, "{s}");
+            }
         }
-        for name in ["haskell-language-server-wrapper", "mesonlsp"] {
-            assert!(is_sync_eligible(&spec(name, &[name, "--lsp"])), "{name}");
-        }
-        assert!(!is_sync_eligible(&spec(
-            "fortls",
-            &["fortls", "--lowercase_intrinsics"]
-        )));
-        assert!(!is_sync_eligible(&spec(
-            "custom",
-            &["node", "server.js", "--stdio"]
-        )));
-    }
-
-    #[test]
-    fn shim_dir_rejects_relative_override() {
-        assert!(shim_dir_from_env(Some(OsStr::new("relative/shims")), None, None, None).is_err());
+        assert!(mise_install(Path::new("/opt/mise/installs/rust/1.0/bin")));
+        assert!(!mise_install(Path::new("/opt/installs/mise/bin")));
+        assert!(!mise_install(Path::new("/opt/mise/foo/installs/bin")));
     }
 }

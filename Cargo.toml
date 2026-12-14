@@ -1,16 +1,26 @@
 [package]
 name = "structured-tools"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
+autotests = false
 license = "MIT"
 
 [dependencies]
+getrandom = "0.4"
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop", "process-group", "propagate-thread-death"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+rustix = { version = "1", default-features = false, features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+sha2 = { version = "0.11", default-features = false }
+
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"
@@ -18,13 +28,5 @@ strip = true
 
 # The integration test executable doubles as a scripted language server.
 [[test]]
-name = "multiplex"
-harness = false
-
-[[test]]
-name = "features"
-harness = false
-
-[[test]]
-name = "shims"
+name = "integration"
 harness = false

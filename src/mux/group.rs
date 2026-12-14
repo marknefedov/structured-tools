@@ -1,149 +1,138 @@
-mod agent;
-use super::{Id, Out, StderrOut};
-use crate::{
-    error,
-    lsp::{PositionEncoding, file_path, uri_key},
-};
-use agent::Agent;
-pub(super) use agent::is_single_file_read;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-use tokio::sync::mpsc::error::TrySendError;
+use super::*;
+use crate::lsp::{PositionEncoding, file_path, uri_key};
+use crate::registry::{Role, exe_stem};
+use crate::tools::{Query, Source};
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+use tokio::sync::{OwnedMutexGuard, oneshot};
 
-pub(super) struct OpenDoc {
-    pub msg: Value,
-    pub synced: bool,
+type Reply<T> = oneshot::Sender<Result<T>>;
+pub(super) type Wait<T> = oneshot::Receiver<Result<T>>;
+type Rev = Arc<Mutex<Revisions>>;
+type Stderr = mpsc::Sender<Arc<Vec<u8>>>;
+type Guard = Option<OwnedMutexGuard<()>>;
+pub(super) const CHANGED: &str = "editor state changed during lookup, retry";
+const UNKNOWN: &str =
+    "editor disconnected or timed out, edit outcome unknown. Check before retrying";
+const CALLBACK_LIMIT: Duration = Duration::from_secs(30);
+const DOC_OPS: &str =
+    "documentSymbol,hover,signatureHelp,documentHighlight,diagnostic,definition,typeDefinition";
+const NULL_CB: &str = "window/workDoneProgress/create,window/showMessageRequest,client/registerCapability,client/unregisterCapability";
+
+fn limit(key: &str, fallback: u64, max: u64) -> Duration {
+    let v = std::env::var(key).ok().and_then(|v| v.parse().ok());
+    Duration::from_secs(v.filter(|v| (1..=max).contains(v)).unwrap_or(fallback))
+}
+fn request_limit() -> Duration {
+    limit("STRUCTURED_TOOLS_TIMEOUT_SECS", 40, 90)
+}
+pub(super) fn array(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+impl Out {
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(notification(method, params))
+    }
+    fn err(&mut self, id: Value, code: i64, msg: impl AsRef<str>) {
+        self.send(error(id, code, msg))
+    }
+}
+fn notification(method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","method":method,"params":params})
+}
+fn response(id: Value, result: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+pub(super) fn local(uri: &Value) -> Option<PathBuf> {
+    file_path(uri.as_str()?)?.canonicalize().ok()
+}
+pub(super) fn extension(path: &Path) -> Option<String> {
+    let ext = path.extension().or_else(|| path.file_name())?;
+    Some(ext.to_str()?.to_ascii_lowercase())
 }
 
-pub(super) enum OpenDocument<'a> {
-    Synced(&'a Value),
-    Unsynced,
+#[derive(Default)]
+pub(super) struct Revisions {
+    pub seq: u64,
+    global: u64,
+    changed: HashMap<String, u64>,
 }
-
+impl Revisions {
+    pub fn bump(&mut self, uri: Option<&str>) {
+        self.seq += 1;
+        match uri {
+            Some(k) => _ = self.changed.insert(k.into(), self.seq),
+            None => (self.global, self.changed) = (self.seq, HashMap::new()),
+        }
+    }
+    pub fn valid(&self, since: u64, uri: Option<&str>) -> bool {
+        match uri {
+            Some(k) => self.global <= since && self.changed.get(k).is_none_or(|&r| r <= since),
+            None => self.seq == since,
+        }
+    }
+}
 pub(super) struct Peer {
     out: Out,
-    stderr: StderrOut,
-    overflow: VecDeque<Value>,
-    pub init_id: Value,
-    pub init_params: Value,
+    stderr: Stderr,
+    init_id: Value,
+    pub params: Value,
     ready: bool,
     shutdown: bool,
-    open: BTreeMap<String, OpenDoc>,
-    raw_to_key: HashMap<String, String>,
-    desynced: HashSet<String>,
+    pub open: BTreeMap<String, Value>,
+    pub desynced: HashSet<String>,
     queued: Vec<Value>,
-    queued_limit: usize,
-    pending_warnings: Vec<String>,
-    sent_warnings: HashSet<String>,
-    stalled: bool,
+    queued_bytes: usize,
+    warnings: HashSet<String>,
 }
-
 impl Peer {
-    pub fn new(out: Out, stderr: StderrOut, init_id: Value, init_params: Value) -> Self {
+    pub fn new(out: Out, stderr: Stderr, init_id: Value, params: Value) -> Self {
         Self {
             out,
             stderr,
-            overflow: VecDeque::new(),
             init_id,
-            init_params,
+            params,
             ready: false,
             shutdown: false,
             open: BTreeMap::new(),
-            raw_to_key: HashMap::new(),
             desynced: HashSet::new(),
             queued: vec![],
-            queued_limit: DEFAULT_PRE_INIT_QUEUE_LIMIT,
-            pending_warnings: vec![],
-            sent_warnings: HashSet::new(),
-            stalled: false,
+            queued_bytes: 0,
+            warnings: HashSet::new(),
         }
     }
-    fn key_for(&self, raw_uri: &str) -> String {
-        self.raw_to_key
-            .get(raw_uri)
-            .cloned()
-            .unwrap_or_else(|| uri_key(raw_uri))
+    pub fn fail(&mut self, err: crate::Error) {
+        self.out.err(self.init_id.take(), -32603, err.to_string());
     }
-    pub fn drain_overflow(&mut self) {
-        while let Some(msg) = self.overflow.pop_front() {
-            match self.out.try_send(msg) {
-                Ok(()) => {}
-                Err(TrySendError::Full(msg)) => {
-                    self.overflow.push_front(msg);
-                    break;
-                }
-                Err(TrySendError::Closed(_)) => {
-                    self.stalled = true;
-                    break;
-                }
+    fn key(&self, uri: &str) -> String {
+        let hit = self.open.iter().find(|(_, d)| d["uri"] == uri);
+        hit.map_or_else(|| uri_key(uri), |(k, _)| k.clone())
+    }
+    pub fn owns(&self, key: &str) -> bool {
+        self.open.contains_key(key) || self.desynced.contains(key)
+    }
+    pub fn can_edit(&self) -> bool {
+        let cap = &self.params["capabilities"]["workspace"]["applyEdit"];
+        self.ready && !self.shutdown && *cap == true
+    }
+    fn diagnostic(&mut self, key: &str, mut msg: Value) {
+        if let Some(doc) = self.open.get(key) {
+            msg["params"]["uri"] = doc["uri"].clone();
+            if !msg["params"]["version"].is_null() {
+                msg["params"]["version"] = doc["version"].clone();
             }
         }
-    }
-    pub fn send(&mut self, msg: Value) {
-        if self.stalled {
-            return;
-        }
-        self.drain_overflow();
-        if self.overflow.is_empty() {
-            match self.out.try_send(msg) {
-                Ok(()) => {}
-                Err(TrySendError::Full(msg)) => self.overflow.push_back(msg),
-                Err(TrySendError::Closed(_)) => self.stalled = true,
-            }
-        } else {
-            self.overflow.push_back(msg);
-        }
-    }
-    pub fn send_stderr(&self, chunk: &Arc<Vec<u8>>) {
-        if !self.shutdown && !self.stalled {
-            let _ = self.stderr.try_send(Arc::clone(chunk));
-        }
-    }
-    pub fn has_unsynced(&self) -> bool {
-        !self.desynced.is_empty() || self.open.values().any(|doc| !doc.synced)
-    }
-    fn replay(&mut self, config: Option<Value>, msg: Value) {
-        self.raw_to_key.clear();
-        self.queued.extend(config);
-        self.queued
-            .extend(std::mem::take(&mut self.open).into_values().map(|d| d.msg));
-        self.queued.push(msg);
-        self.queued_limit = self
-            .queued_limit
-            .max(self.queued.len() + DEFAULT_PRE_INIT_QUEUE_LIMIT);
+        self.out.send(msg);
     }
 }
 
-struct Pending {
-    client: Id,
-    original: Value,
-    method: String,
-    tokens: Vec<(Value, Value)>,
-    cancelled_at: Option<Instant>,
+struct Pending(Id, Value, String, u64, Option<Instant>);
+enum Callback {
+    Server(Value, String, Value),
+    Edit(Reply<Value>, Vec<String>, Guard),
 }
-
-struct Callback {
-    client: Id,
-    original: Value,
-    method: String,
-    deadline: Option<Instant>,
-}
-
-fn is_interactive_callback(method: &str) -> bool {
-    matches!(method, "window/showMessageRequest" | "window/showDocument")
-}
-
-const SOLE_PEER_OVERFLOW_LIMIT: usize = 8192;
-const SHARED_PEER_OVERFLOW_LIMIT: usize = 1024;
-const UPSTREAM_OVERFLOW_LIMIT: usize = 8192;
-const DEFAULT_PRE_INIT_QUEUE_LIMIT: usize = 256;
-const MAX_PENDING_PER_PEER: usize = 1024;
-const CANCELLED_PENDING_TTL: Duration = Duration::from_secs(300);
+struct Read(Reply<(Value, i64)>, u64, String, i64, Instant, bool, bool);
+struct Waiter(Source, Reply<Source>, bool, Instant);
 
 pub(super) struct Group {
     pub gid: Id,
@@ -151,1052 +140,923 @@ pub(super) struct Group {
     pub pid: u32,
     pub workspace_root: PathBuf,
     pub private: bool,
-    pub seen_languages: BTreeMap<String, String>,
-    pub agent: Agent,
-    pub upstream_params: Value,
+    pub seen: HashMap<String, String>,
+    pub name: Option<String>,
+    pub role: Option<Role>,
+    pub keep_warm: bool,
+    pub last_used: Instant,
+    pub params: Value,
+    pub peers: BTreeMap<Id, Peer>,
+    pub result: Option<Value>,
+    pub temporary: HashMap<String, Arc<String>>,
+    pub versions: HashMap<String, Value>,
+    revisions: Rev,
     out: Out,
-    out_overflow: VecDeque<Value>,
-    out_waiting: Arc<AtomicBool>,
-    peers: BTreeMap<Id, Peer>,
     initialized: bool,
-    init_progress: Option<(Id, Value, Value)>,
-    result: Option<Value>,
-    configuration: Option<Value>,
+    config: Option<Value>,
     next: Id,
     requests: BTreeMap<Id, Pending>,
-    callbacks: HashMap<String, Callback>,
+    tokens: HashMap<String, (Id, Id, Value, Option<Instant>)>,
+    callbacks: HashMap<String, (Id, Option<Instant>, Callback)>,
     registrations: BTreeMap<String, Value>,
-    versions: HashMap<String, Value>,
     diagnostics: HashMap<String, Value>,
-    failed: bool,
+    waiting: Vec<Waiter>,
+    reads: HashMap<Id, Read>,
     started: Instant,
+    warmup: Option<(Instant, bool)>,
 }
-
-fn notification(method: &str, params: Value) -> Value {
-    json!({"jsonrpc":"2.0","method":method,"params":params})
-}
-fn response(id: Value, result: Value) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"result":result})
-}
-
-pub(super) struct GroupSpec {
-    pub command: Vec<OsString>,
-    pub pid: u32,
-    pub params: Value,
-    pub private: bool,
-    pub workspace_root: PathBuf,
-    pub init_token: Option<(Id, Value)>,
-}
-
 impl Group {
-    pub fn new(gid: Id, out: Out, spec: GroupSpec) -> Self {
-        let mut wire_params = spec.params.clone();
-        let init_progress = spec.init_token.map(|(peer_id, original)| {
-            let upstream = json!(format!("mux/{gid}/0/workDoneToken"));
-            if let Some(obj) = wire_params.as_object_mut() {
-                obj.insert("workDoneToken".into(), upstream.clone());
-            }
-            (peer_id, upstream, original)
-        });
-        let mut group = Self {
+    pub fn new(gid: Id, out: Out, cmd: Vec<OsString>, pid: u32, root: PathBuf, rev: Rev) -> Self {
+        let started = Instant::now();
+        Self {
             gid,
-            command: spec.command,
-            pid: spec.pid,
-            workspace_root: spec.workspace_root,
-            seen_languages: BTreeMap::new(),
-            agent: Agent::default(),
-            upstream_params: spec.params,
             out,
-            out_overflow: VecDeque::new(),
-            out_waiting: Arc::new(AtomicBool::new(false)),
-            private: spec.private,
+            command: cmd,
+            pid,
+            workspace_root: root,
+            revisions: rev,
+            started,
+            last_used: started,
+            private: false,
             initialized: false,
-            init_progress,
-            peers: BTreeMap::new(),
-            result: None,
-            configuration: None,
+            keep_warm: false,
             next: 0,
+            params: Value::Null,
+            result: None,
+            config: None,
+            name: None,
+            role: None,
+            warmup: None,
+            peers: BTreeMap::new(),
             requests: BTreeMap::new(),
-            callbacks: HashMap::new(),
             registrations: BTreeMap::new(),
+            tokens: HashMap::new(),
+            callbacks: HashMap::new(),
+            seen: HashMap::new(),
+            reads: HashMap::new(),
             versions: HashMap::new(),
             diagnostics: HashMap::new(),
-            failed: false,
-            started: Instant::now(),
+            temporary: HashMap::new(),
+            waiting: vec![],
+        }
+    }
+    pub fn begin(&mut self, mut params: Value, token: Option<(Id, Value)>) {
+        self.params = params.clone();
+        if let Some((id, orig)) = token {
+            params["workDoneToken"] = self.token(id, "workDoneToken", orig);
+        }
+        let m = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":params});
+        self.out.send(m);
+    }
+    fn out(&mut self, id: Id) -> &mut Out {
+        &mut self.peers.get_mut(&id).unwrap().out
+    }
+    fn rev(&self) -> u64 {
+        self.revisions.lock().unwrap().seq
+    }
+    fn valid(&self, since: u64, uri: Option<&str>) -> bool {
+        self.revisions.lock().unwrap().valid(since, uri)
+    }
+    fn token(&mut self, client: Id, field: &str, orig: Value) -> Value {
+        let k = format!("mux/{}/{}/{field}", self.gid, self.next);
+        self.tokens
+            .insert(k.clone(), (self.next, client, orig, None));
+        json!(k)
+    }
+    fn bump(&self, uri: Option<&str>) {
+        self.revisions.lock().unwrap().bump(uri);
+    }
+    pub fn headless(&self) -> bool {
+        self.peers.is_empty()
+    }
+    pub fn idle(&self) -> bool {
+        let busy = !self.waiting.is_empty() || !self.reads.is_empty() || !self.callbacks.is_empty();
+        self.headless() && self.keep_warm && !self.private && !busy
+    }
+    pub fn transitioning(&self) -> bool {
+        self.peers.values().any(|p| !p.queued.is_empty())
+    }
+    pub fn server_name(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .or_else(|| self.result.as_ref()?["serverInfo"]["name"].as_str())
+            .or_else(|| exe_stem(Path::new(&self.command[0])))
+    }
+    fn encoding(&self) -> PositionEncoding {
+        PositionEncoding::from_capabilities(self.result.as_ref())
+    }
+    pub fn status(&self) -> Value {
+        json!({"pid":self.pid,"server":self.server_name(),"executable":simplified(Path::new(&self.command[0])),
+            "root":simplified(&self.workspace_root),"editors":self.peers.len(),"encoding":self.encoding().as_str(),
+            "private":self.private,"open_documents":self.versions.len()})
+    }
+    pub fn covers(&self, path: &Path) -> bool {
+        let has = |u| local(u).is_some_and(|p| path.starts_with(p));
+        match self.params["workspaceFolders"].as_array() {
+            Some(fs) => fs.iter().any(|f| has(&f["uri"])),
+            None => local(&self.params["rootUri"]).is_none_or(|p| path.starts_with(p)),
+        }
+    }
+    pub fn compatible(&self, cmd: &[OsString], params: &Value) -> bool {
+        if self.private || self.out.3 || !same_command(&self.command, cmd) {
+            return false;
+        }
+        if self.params == *params || self.peers.values().any(|p| p.params == *params) {
+            return true;
+        }
+        let uri = match params["workspaceFolders"].as_array().map(Vec::as_slice) {
+            Some([f]) => &f["uri"],
+            None => &params["rootUri"],
+            _ => return false,
         };
-        group.upstream(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":wire_params}));
-        group
-    }
-
-    pub fn out_waiting(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.out_waiting)
-    }
-
-    pub fn is_initialized(&self) -> bool {
-        self.initialized
-    }
-
-    pub fn peer_params(&self, id: Id) -> Value {
-        self.peers
-            .get(&id)
-            .map(|p| p.init_params.clone())
-            .unwrap_or_else(|| self.upstream_params.clone())
-    }
-
-    pub fn drain_upstream(&mut self) {
-        while let Some(msg) = self.out_overflow.pop_front() {
-            match self.out.try_send(msg) {
-                Ok(()) => {}
-                Err(TrySendError::Full(msg)) => {
-                    self.out_overflow.push_front(msg);
-                    self.out_waiting.store(true, Ordering::Release);
-                    return;
-                }
-                Err(TrySendError::Closed(_)) => {
-                    self.failed = true;
-                    return;
-                }
-            }
-        }
-        self.out_waiting.store(false, Ordering::Release);
-    }
-
-    fn upstream(&mut self, msg: Value) {
-        if self.failed {
-            return;
-        }
-        self.drain_upstream();
-        if self.out_overflow.is_empty() {
-            match self.out.try_send(msg) {
-                Ok(()) => {}
-                Err(TrySendError::Full(msg)) => {
-                    self.out_overflow.push_back(msg);
-                    self.out_waiting.store(true, Ordering::Release);
-                }
-                Err(TrySendError::Closed(_)) => self.failed = true,
-            }
-        } else if self.out_overflow.len() < UPSTREAM_OVERFLOW_LIMIT {
-            self.out_overflow.push_back(msg);
-            self.out_waiting.store(true, Ordering::Release);
-        } else {
-            self.failed = true;
-        }
-    }
-
-    pub fn alive(&mut self) -> bool {
-        self.drain_upstream();
-        let limit = if self.peers.len() <= 1 {
-            SOLE_PEER_OVERFLOW_LIMIT
-        } else {
-            SHARED_PEER_OVERFLOW_LIMIT
+        let ok = self.headless()
+            && self.params["capabilities"]["experimental"]["serverStatusNotification"] == true
+            && self.params["initializationOptions"] == params["initializationOptions"]
+            && local(uri).is_some_and(|p| p == self.workspace_root);
+        let caps = params["capabilities"].as_object();
+        let ok_w = |v: &Value| {
+            v.as_object()
+                .is_some_and(|w| w.keys().all(|k| k == "applyEdit" || k == "workspaceEdit"))
         };
-        let mut stale = vec![];
-        for (&id, peer) in &mut self.peers {
-            peer.drain_overflow();
-            if peer.overflow.len() > limit {
-                peer.stalled = true;
-            }
-            if peer.stalled {
-                stale.push(id);
-            }
-        }
-        for id in stale {
-            self.detach(id);
-        }
-        !self.failed && (!self.peers.is_empty() || (self.agent.keep_warm && !self.private))
+        ok && caps.is_some_and(|c| c.iter().all(|(k, v)| k == "workspace" && ok_w(v)))
     }
-
-    pub fn has(&self, id: Id) -> bool {
-        self.peers.contains_key(&id)
-    }
-
-    pub fn has_unsynced(&self, id: Id) -> bool {
-        self.peers.get(&id).is_some_and(Peer::has_unsynced)
-    }
-
     pub fn stderr(&self, chunk: Arc<Vec<u8>>) {
-        for peer in self.peers.values() {
-            peer.send_stderr(&chunk);
+        for p in self.peers.values().filter(|p| !p.shutdown) {
+            _ = p.stderr.try_send(chunk.clone());
         }
     }
-
-    pub fn has_result(&self) -> bool {
-        self.result.is_some()
-    }
-
-    pub fn warn(&mut self, msg: String) {
-        for peer in self.peers.values_mut() {
-            if peer.shutdown || !peer.sent_warnings.insert(msg.clone()) {
-                continue;
-            }
-            if peer.ready {
-                peer.send(notification(
-                    "window/showMessage",
-                    json!({"type": 2, "message": msg}),
-                ));
-            } else {
-                peer.pending_warnings.push(msg.clone());
+    pub fn warn(&mut self, msg: &str) {
+        let m = json!({"type":2,"message":msg});
+        for p in self.peers.values_mut() {
+            if !p.shutdown && p.warnings.insert(msg.into()) && p.ready {
+                p.out.notify("window/showMessage", m.clone());
             }
         }
     }
-
-    pub fn attach(&mut self, id: Id, mut peer: Peer) {
-        self.bump_global_revision();
-        self.touch();
-        if let Some(result) = &self.result {
-            peer.send(response(peer.init_id.clone(), result.clone()));
+    pub fn attach(&mut self, id: Id, mut peer: Peer, private: bool) -> bool {
+        self.bump(None);
+        self.last_used = Instant::now();
+        self.private |= private;
+        if let Some(res) = &self.result {
+            peer.out.send(response(peer.init_id.clone(), res.clone()));
         }
         self.peers.insert(id, peer);
+        if self.peers.len() > 1 {
+            self.peers.values_mut().for_each(|p| p.out.2 = 2048);
+        }
+        self.result.is_some()
     }
-
-    fn other_open(&self, id: Id, uri: &str) -> Option<&OpenDoc> {
-        self.peers
-            .iter()
-            .filter(|(other, _)| **other != id)
-            .find_map(|(_, p)| p.open.get(uri))
-    }
-
-    fn other_desynced(&self, id: Id, uri: &str) -> bool {
-        self.peers
-            .iter()
-            .filter(|(other, _)| **other != id)
-            .any(|(_, p)| p.desynced.contains(uri))
-    }
-
     pub fn must_split(&mut self, id: Id, msg: &Value) -> bool {
-        if self.private || !self.peers[&id].ready {
+        let (p, m) = (&self.peers[&id], msg["method"].as_str().unwrap_or_default());
+        if self.private || !p.ready || p.shutdown {
             return false;
         }
-        let doc = &msg["params"]["textDocument"];
-        let diverged = match msg["method"].as_str().unwrap_or_default() {
-            "textDocument/didOpen" => doc["uri"].as_str().is_some_and(|uri| {
-                let key = uri_key(uri);
-                self.other_desynced(id, &key)
-                    || self.other_open(id, &key).is_some_and(|other| {
-                        !other.synced || {
-                            let old = &other.msg["params"]["textDocument"];
-                            old["uri"] != doc["uri"]
-                                || old["text"] != doc["text"]
-                                || old["languageId"] != doc["languageId"]
-                        }
-                    })
-            }),
-            "textDocument/didChange" => doc["uri"].as_str().is_some_and(|uri| {
-                let key = self.peers[&id].key_for(uri);
-                self.other_desynced(id, &key) || self.other_open(id, &key).is_some()
-            }),
-            "workspace/didChangeWorkspaceFolders" => true,
-            "workspace/didChangeConfiguration" => {
-                self.configuration.as_ref().is_some_and(|c| c != msg)
-            }
-            _ => false,
+        let cfg = m == "workspace/didChangeConfiguration"
+            && self.config.as_ref().is_some_and(|c| c != msg);
+        if m == "workspace/didChangeWorkspaceFolders" || cfg {
+            self.private = self.peers.len() == 1;
+            return !self.private;
+        }
+        let (doc, open) = (&msg["params"]["textDocument"], m == "textDocument/didOpen");
+        if (!open && m != "textDocument/didChange") || doc["uri"].as_str().is_none() {
+            return false;
+        }
+        let (k, fs) = (
+            p.key(doc["uri"].as_str().unwrap()),
+            ["uri", "text", "languageId"],
+        );
+        let diff = |q: &Peer| fs.iter().any(|&f| q.open[&k][f] != doc[f]);
+        let hit = |(&i, q): (&Id, &Peer)| {
+            i != id && q.owns(&k) && (q.desynced.contains(&k) || !open || diff(q))
         };
-        if diverged && self.peers.len() == 1 {
-            self.private = true;
-            return false;
-        }
-        diverged
+        self.peers.iter().any(hit)
     }
-
     fn close(&mut self, key: &str, uri: &Value) {
         self.versions.remove(key);
         self.diagnostics.remove(key);
-        self.upstream(notification(
-            "textDocument/didClose",
-            json!({"textDocument":{"uri":uri}}),
-        ));
+        let p = json!({"textDocument":{"uri":uri}});
+        self.out.notify("textDocument/didClose", p);
     }
-
     pub fn migrate(&mut self, id: Id, msg: Value) -> Peer {
         if !self.registrations.is_empty() {
-            let removed: Vec<_> = self
-                .registrations
-                .values()
-                .map(|r| json!({"id":r["id"],"method":r["method"]}))
-                .collect();
-            self.notify_request(
-                id,
-                notification(
-                    "client/unregisterCapability",
-                    json!({"unregisterations":removed}),
-                ),
-            );
+            let f = |r: &Value| json!({"id":r["id"],"method":r["method"]});
+            let p =
+                json!({"unregisterations":self.registrations.values().map(f).collect::<Vec<_>>()});
+            self.notice(id, "client/unregisterCapability", p);
         }
-        let mut peer = self.detach(id);
-        peer.replay(self.configuration.clone(), msg);
-        peer
+        let mut p = self.detach(id);
+        // Keep ownership visible until the replacement server can replay these snapshots.
+        p.queued.extend(self.config.clone());
+        p.queued.push(msg);
+        p.queued_bytes = p.queued.iter().map(|m| m.to_string().len()).sum();
+        p
     }
-
     pub fn detach(&mut self, id: Id) -> Peer {
-        self.bump_global_revision();
-        self.touch();
-        if self
-            .init_progress
-            .as_ref()
-            .is_some_and(|(peer_id, _, _)| *peer_id == id)
-        {
-            self.init_progress = None;
-        }
-        for (_, edit) in self.agent.edits.extract_if(|_, e| e.client == id) {
-            let _ = edit.reply.send(Err(
-                "editor disconnected, edit outcome unknown. Check before retrying".into(),
-            ));
-        }
+        self.bump(None);
+        self.last_used = Instant::now();
+        self.tokens.retain(|_, (_, client, ..)| *client != id);
+        self.fail_callbacks(|client, _| client == id);
         let mut peer = self.peers.remove(&id).unwrap();
-        for (uri, open) in &peer.open {
-            if self.other_open(id, uri).is_none() {
-                self.close(uri, &open.msg["params"]["textDocument"]["uri"]);
+        if self.peers.len() == 1 {
+            self.peers.values_mut().next().unwrap().out.2 = 9216;
+        }
+        for key in peer.open.keys().chain(&peer.desynced) {
+            if self.versions.contains_key(key) && !self.peers.values().any(|p| p.owns(key)) {
+                let d = peer.open.get(key);
+                let u = d.map_or_else(|| json!(key), |d| d["uri"].clone());
+                self.close(key, &u);
             }
         }
-        let cancel: Vec<_> = self
-            .requests
-            .extract_if(.., |_, r| r.client == id)
-            .collect();
-        for (n, pending) in cancel {
-            self.upstream(notification("$/cancelRequest", json!({"id":n})));
-            peer.send(error(pending.original, -32801, "editor session changed"));
+        for (n, r) in self.requests.extract_if(.., |_, r| r.0 == id) {
+            self.out.notify("$/cancelRequest", json!({"id":n}));
+            peer.out.err(r.1, -32801, "editor session changed");
         }
-        self.fail_callbacks(|c| c.client == id);
-        if self.peers.is_empty()
-            && self.result.is_some()
-            && !self.initialized
-            && self.agent.keep_warm
-        {
-            self.agent_initialized();
+        if self.headless() && self.result.is_some() && !self.initialized && self.keep_warm {
+            self.initialize();
             self.flush();
         }
         peer
     }
-
-    pub fn expire(&mut self) {
-        if !self.initialized && self.started.elapsed() > Duration::from_secs(90) {
-            self.failed = true;
-        }
-        let now = Instant::now();
-        self.fail_callbacks(|c| c.deadline.is_some_and(|deadline| now >= deadline));
-        let stale_cancelled: Vec<_> = self
-            .requests
-            .extract_if(.., |_, r| {
-                r.cancelled_at
-                    .is_some_and(|at| now.saturating_duration_since(at) >= CANCELLED_PENDING_TTL)
-            })
-            .collect();
-        for (_, pending) in stale_cancelled {
-            if let Some(peer) = self.peers.get_mut(&pending.client) {
-                peer.send(error(
-                    pending.original,
-                    -32800,
-                    "request cancelled and server did not respond",
-                ));
-            }
-        }
-        self.tick();
-    }
-
-    fn fail_callbacks(&mut self, predicate: impl Fn(&Callback) -> bool) {
-        let expired: Vec<_> = self.callbacks.extract_if(|_, c| predicate(c)).collect();
-        for (key, c) in expired {
-            if let Some(p) = self.peers.get_mut(&c.client) {
-                p.send(notification("$/cancelRequest", json!({"id":key})));
-            }
-            self.unavailable(c.original, &c.method);
-        }
-    }
-
-    fn unavailable(&mut self, id: Value, method: &str) {
-        let reply = match method {
-            "workspace/applyEdit" => response(
-                id,
-                json!({"applied":false,"failureReason":"No unambiguous responsive editor"}),
-            ),
-            "window/showMessageRequest" => response(id, Value::Null),
-            "window/showDocument" => response(id, json!({"success":false})),
-            _ => error(id, -32800, "no editor available or callback timed out"),
-        };
-        self.upstream(reply);
-    }
-
     fn initialize(&mut self) {
         self.initialized = true;
-        self.upstream(notification("initialized", json!({})));
+        self.out.notify("initialized", json!({}));
+        let ra = self.result.as_ref().unwrap()["serverInfo"]["name"] == "rust-analyzer";
+        if self.headless() && ra {
+            self.warmup = Some((Instant::now() + Duration::from_secs(1), false));
+        }
     }
-
     pub fn client(&mut self, id: Id, mut msg: Value) {
-        let method = msg["method"].as_str().unwrap_or_default().to_owned();
-        if method.is_empty() {
-            if self.edit_reply(id, &msg) {
-                return;
-            }
-            if let Some(key) = msg["id"].as_str()
-                && self.callbacks.get(key).is_some_and(|c| c.client == id)
-            {
-                let c = self.callbacks.remove(key).unwrap();
-                msg["id"] = c.original;
-                self.upstream(msg);
-            }
+        let Some(method) = msg["method"].as_str().map(str::to_owned) else {
+            return self.callback_reply(id, msg);
+        };
+        let p = self.peers.get_mut(&id).unwrap();
+        if p.shutdown {
             return;
         }
-        match method.as_str() {
-            "textDocument/didOpen" => {
-                if let Some(uri) = msg["params"]["textDocument"]["uri"].as_str() {
-                    let key = uri_key(uri);
-                    self.bump_doc_revision(&key);
-                    self.release_agent_document(&key);
-                } else {
-                    self.bump_global_revision();
-                }
-            }
-            "textDocument/didChange" | "textDocument/didClose" => {
-                if let Some(uri) = msg["params"]["textDocument"]["uri"].as_str() {
-                    let key = self.peers[&id].key_for(uri);
-                    self.bump_doc_revision(&key);
-                } else {
-                    self.bump_global_revision();
-                }
-            }
-            "workspace/didChangeConfiguration" | "workspace/didChangeWorkspaceFolders" => {
-                self.bump_global_revision();
-            }
-            _ => (),
-        }
-        let peer = self.peers.get_mut(&id).unwrap();
         if method == "shutdown" {
-            peer.shutdown = true;
-            peer.send(response(msg["id"].take(), Value::Null));
-            self.fail_callbacks(|c| c.client == id);
-            return;
+            p.shutdown = true;
+            p.out.send(response(msg["id"].take(), Value::Null));
+            return self.fail_callbacks(|c, _| c == id);
         }
-        if peer.shutdown {
-            return;
+        if method == "window/workDoneProgress/cancel" {
+            for (k, t) in &self.tokens {
+                if t.1 == id && t.2 == msg["params"]["token"] && t.3.is_none() {
+                    msg["params"]["token"] = json!(k);
+                    break;
+                }
+            }
+            return self.out.send(msg);
         }
         if self.result.is_none() {
-            if method == "window/workDoneProgress/cancel"
-                && let Some((peer_id, upstream, original)) = &self.init_progress
-                && *peer_id == id
-                && msg["params"]["token"] == *original
-            {
-                msg["params"]["token"] = upstream.clone();
-                self.upstream(msg);
-                return;
-            }
-            if peer.ready && peer.queued.len() < peer.queued_limit {
-                peer.queued.push(msg);
-            } else if let Some(id) = msg.get("id") {
-                peer.send(error(id.clone(), -32002, "server not initialized"));
-            } else if peer.ready {
-                peer.stalled = true;
+            let sz = msg.to_string().len();
+            if p.ready && p.queued.len() < 258 && p.queued_bytes + sz <= QUEUE_BYTES {
+                p.queued_bytes += sz;
+                p.queued.push(msg);
+            } else if let Some(n) = msg.get("id") {
+                p.out.err(n.clone(), -32002, "server not initialized");
+            } else if p.ready {
+                p.out.3 = true;
             }
             return;
         }
         match method.as_str() {
             "initialized" => {
-                if peer.ready {
+                if std::mem::replace(&mut p.ready, true) {
                     return;
                 }
-                peer.ready = true;
+                for w in &p.warnings {
+                    p.out
+                        .notify("window/showMessage", json!({"type":2,"message":w}));
+                }
                 if !self.initialized {
                     self.initialize();
                 } else if !self.registrations.is_empty() {
-                    let registrations: Vec<_> = self.registrations.values().collect();
-                    let replay = notification(
-                        "client/registerCapability",
-                        json!({"registrations":registrations}),
-                    );
-                    self.notify_request(id, replay);
-                }
-                if let Some(peer) = self.peers.get_mut(&id) {
-                    for msg in std::mem::take(&mut peer.pending_warnings) {
-                        peer.send(notification(
-                            "window/showMessage",
-                            json!({"type": 2, "message": msg}),
-                        ));
-                    }
+                    let p =
+                        json!({"registrations":self.registrations.values().collect::<Vec<_>>()});
+                    self.notice(id, "client/registerCapability", p);
                 }
                 return;
             }
             "$/cancelRequest" => {
-                if let Some((&n, pending)) = self
-                    .requests
-                    .iter_mut()
-                    .find(|(_, r)| r.client == id && r.original == msg["params"]["id"])
-                {
-                    pending.cancelled_at.get_or_insert_with(Instant::now);
-                    msg["params"]["id"] = json!(n);
-                    self.upstream(msg);
+                for (&n, r) in &mut self.requests {
+                    if r.0 == id && r.1 == msg["params"]["id"] {
+                        r.4.get_or_insert_with(Instant::now);
+                        msg["params"]["id"] = json!(n);
+                        return self.out.send(msg);
+                    }
                 }
                 return;
-            }
-            "window/workDoneProgress/cancel" => {
-                if let Some((token, _)) = self
-                    .requests
-                    .values()
-                    .filter(|r| r.client == id)
-                    .flat_map(|r| &r.tokens)
-                    .find(|(_, old)| *old == msg["params"]["token"])
-                {
-                    msg["params"]["token"] = token.clone();
-                }
             }
             "workspace/didChangeWorkspaceFolders" => {
-                let event = &msg["params"]["event"];
-                let mut folders = self.upstream_params["workspaceFolders"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(removed) = event["removed"].as_array() {
-                    folders.retain(|f| !removed.iter().any(|r| r["uri"] == f["uri"]));
-                }
-                if let Some(added) = event["added"].as_array() {
-                    folders.extend(added.iter().cloned());
-                }
-                self.upstream_params["workspaceFolders"] = Value::Array(folders);
+                self.bump(None);
+                let ev = &msg["params"]["event"];
+                let mut fs = array(&self.params["workspaceFolders"]).to_vec();
+                fs.retain(|f| !array(&ev["removed"]).iter().any(|r| r["uri"] == f["uri"]));
+                fs.extend_from_slice(array(&ev["added"]));
+                self.params["workspaceFolders"] = Value::Array(fs);
             }
+            "workspace/didChangeConfiguration" if self.config.as_ref() == Some(&msg) => return,
             "workspace/didChangeConfiguration" => {
-                if self.configuration.as_ref() == Some(&msg) {
-                    return;
-                }
-                self.configuration = Some(msg.clone());
+                self.bump(None);
+                self.config = Some(msg.clone());
             }
-            "textDocument/didOpen" => {
-                let doc = &msg["params"]["textDocument"];
-                let Some(raw_uri) = doc["uri"].as_str() else {
-                    return;
-                };
-                if let Some(lang) = doc["languageId"].as_str().filter(|s| !s.is_empty())
-                    && let Some(ext) = file_path(raw_uri).and_then(|p| {
-                        p.extension()
-                            .or_else(|| p.file_name())
-                            .and_then(|s| s.to_str())
-                            .map(str::to_ascii_lowercase)
-                    })
-                {
-                    self.seen_languages.insert(ext, lang.to_owned());
-                }
-                let key = uri_key(raw_uri);
-                peer.raw_to_key.insert(raw_uri.to_owned(), key.clone());
-                peer.desynced.remove(&key);
-                peer.open.insert(
-                    key.clone(),
-                    OpenDoc {
-                        msg: msg.clone(),
-                        synced: true,
-                    },
-                );
-                if self.versions.contains_key(&key) {
-                    if let Some(d) = self.diagnostics.get(&key) {
-                        Self::diagnostic(peer, d.clone());
-                    }
-                    return;
-                }
-                self.versions.insert(key, doc["version"].clone());
+            "textDocument/didOpen" | "textDocument/didClose" | "textDocument/didChange" => {
+                return self.sync(id, msg);
             }
-            "textDocument/didClose" => {
-                let Some(raw_uri) = msg["params"]["textDocument"]["uri"].as_str() else {
-                    return;
-                };
-                let key = peer
-                    .raw_to_key
-                    .remove(raw_uri)
-                    .unwrap_or_else(|| uri_key(raw_uri));
-                peer.desynced.remove(&key);
-                let removed = peer.open.remove(&key).is_some();
-                if peer.raw_to_key.len() > peer.open.len() {
-                    peer.raw_to_key.retain(|_, v| v != &key);
-                }
-                if removed && self.other_open(id, &key).is_none() {
-                    self.close(&key, &msg["params"]["textDocument"]["uri"]);
-                }
-                return;
-            }
-            "textDocument/didChange" => {
-                let Some(raw_uri) = msg["params"]["textDocument"]["uri"].as_str() else {
-                    return;
-                };
-                let uri = peer.key_for(raw_uri);
-                let encoding = PositionEncoding::from_capabilities(self.result.as_ref());
-                let changes = msg["params"]["contentChanges"].clone();
-                let version = &mut msg["params"]["textDocument"]["version"];
-                if let Some(open) = peer.open.get_mut(&uri) {
-                    if open.synced {
-                        if update(
-                            &mut open.msg["params"]["textDocument"]["text"],
-                            &changes,
-                            encoding,
-                        )
-                        .is_none()
-                        {
-                            open.synced = false;
-                        }
-                    } else if let Some(restored) = recover_full_sync(&changes, encoding) {
-                        open.msg["params"]["textDocument"]["text"] = Value::String(restored);
-                        open.synced = true;
-                    }
-                    open.msg["params"]["textDocument"]["version"] = version.clone();
-                } else {
-                    peer.desynced.insert(uri.clone());
-                }
-                if let Some(old) = self.version(&uri)
-                    && version.as_i64().is_some_and(|v| v <= old)
-                {
-                    *version = json!(old.saturating_add(1));
-                }
-                self.diagnostics.remove(&uri);
-                self.versions.insert(uri, version.clone());
-            }
-            _ => (),
+            _ => {}
         }
-        if msg.get("id").is_some() {
-            if self.requests.values().filter(|r| r.client == id).count() >= MAX_PENDING_PER_PEER {
-                let original = msg["id"].take();
-                if let Some(peer) = self.peers.get_mut(&id) {
-                    peer.send(error(original, -32803, "too many pending requests"));
-                }
-                return;
+        if let Some(orig) = msg.get_mut("id").map(Value::take) {
+            if self.requests.values().filter(|r| r.0 == id).count() >= 1024 {
+                return self.out(id).err(orig, -32803, "too many pending requests");
             }
             self.next += 1;
-            let n = self.next;
-            let original = msg["id"].take();
-            msg["id"] = json!(n);
-            let mut tokens = vec![];
-            for key in ["workDoneToken", "partialResultToken"] {
-                if !msg["params"][key].is_null() {
-                    let token = json!(format!("mux/{}/{n}/{key}", self.gid));
-                    tokens.push((token.clone(), msg["params"][key].take()));
-                    msg["params"][key] = token;
+            msg["id"] = json!(self.next);
+            for k in ["workDoneToken", "partialResultToken"] {
+                if !msg["params"][k].is_null() {
+                    let tok = msg["params"][k].take();
+                    msg["params"][k] = self.token(id, k, tok);
                 }
             }
-            self.requests.insert(
-                n,
-                Pending {
-                    client: id,
-                    original,
-                    method,
-                    tokens,
-                    cancelled_at: None,
-                },
-            );
+            self.requests
+                .insert(self.next, Pending(id, orig, method, self.rev(), None));
         }
-        self.upstream(msg);
+        self.out.send(msg);
     }
-
-    fn diagnostic(peer: &mut Peer, mut msg: Value) {
-        if let Some(uri) = msg["params"]["uri"].as_str() {
-            let key = peer.key_for(uri);
-            if let Some(open) = peer.open.get(&key) {
-                let doc = &open.msg["params"]["textDocument"];
-                msg["params"]["uri"] = doc["uri"].clone();
-                if !msg["params"]["version"].is_null() {
-                    msg["params"]["version"] = doc["version"].clone();
+    fn sync(&mut self, id: Id, mut msg: Value) {
+        let doc = &msg["params"]["textDocument"];
+        let Some(u) = doc["uri"].as_str() else { return };
+        let key = self.peers[&id].key(u);
+        self.bump(Some(&key));
+        self.release(&key);
+        let enc = self.encoding();
+        let other = self.peers.iter().any(|(&i, p)| i != id && p.owns(&key));
+        let p = self.peers.get_mut(&id).unwrap();
+        let desynced = p.desynced.remove(&key);
+        match msg["method"].as_str().unwrap() {
+            "textDocument/didOpen" => {
+                if let Some(lang) = doc["languageId"].as_str().filter(|s| !s.is_empty())
+                    && let Some(ext) = file_path(u).and_then(|p| extension(&p))
+                {
+                    self.seen.insert(ext, lang.into());
                 }
-            }
-        }
-        peer.send(msg);
-    }
-
-    pub fn server(&mut self, mut msg: Value) {
-        let Some(method) = msg["method"].as_str() else {
-            if msg["id"] == 0 {
-                self.init_progress = None;
-                if !msg["error"].is_null() {
-                    for p in self.peers.values_mut() {
-                        if !p.ready {
-                            msg["id"] = p.init_id.clone();
-                            p.send(msg.clone());
-                        }
+                let old = p.open.insert(key.clone(), doc.clone());
+                if other {
+                    if let Some(d) = self.diagnostics.get(&key) {
+                        p.diagnostic(&key, d.clone());
                     }
-                    self.failed = true;
                     return;
                 }
-                self.result = Some(msg["result"].clone());
-                self.agent_initialized();
-                let mut replay = None;
-                for (&id, p) in &mut self.peers {
-                    if p.ready {
-                        p.queued_limit = DEFAULT_PRE_INIT_QUEUE_LIMIT;
-                        replay = Some((id, std::mem::take(&mut p.queued)));
-                    } else {
-                        p.send(response(p.init_id.clone(), msg["result"].clone()));
-                    }
+                if self.versions.contains_key(&key) {
+                    self.close(&key, &old.as_ref().unwrap_or(doc)["uri"]);
                 }
-                if let Some((id, queued)) = replay {
-                    self.initialize();
-                    for msg in queued {
-                        self.client(id, msg);
-                    }
+            }
+            "textDocument/didClose" => {
+                let old = p.open.remove(&key);
+                if (desynced || old.is_some()) && !other {
+                    self.close(&key, &old.as_ref().unwrap_or(doc)["uri"]);
                 }
-            } else if let Some(id) = msg["id"].as_u64()
-                && self.agent_reply(id, &mut msg)
-            {
                 return;
-            } else if let Some(id) = msg["id"].as_u64()
-                && let Some(pending) = self.requests.remove(&id)
-                && self.peers.contains_key(&pending.client)
-            {
-                let reply_id = pending.original;
-                msg["id"] = reply_id.clone();
-                if pending.method == "textDocument/codeAction"
-                    && let Some(actions) = msg.get_mut("result").and_then(Value::as_array_mut)
-                {
-                    actions.retain_mut(|action| {
-                        action
-                            .get_mut("edit")
-                            .is_none_or(|edit| self.translate_edits(pending.client, edit))
-                    });
-                } else if pending.method == "codeAction/resolve"
-                    && let Some(edit) = msg.get_mut("result").and_then(|r| r.get_mut("edit"))
-                {
-                    if !self.translate_edits(pending.client, edit) {
-                        msg = error(reply_id, -32801, "document version changed");
-                    }
-                } else if let Some(result) = msg.get_mut("result")
-                    && !self.translate_edits(pending.client, result)
-                {
-                    msg = error(reply_id, -32801, "document version changed");
-                }
-                self.peers.get_mut(&pending.client).unwrap().send(msg);
-            }
-            return;
-        };
-        if msg.get("id").is_some() {
-            self.callback(msg);
-            return;
-        }
-        match method {
-            "experimental/serverStatus" => {
-                self.indexing(&msg);
-                for peer in self.peers.values_mut().filter(|p| p.ready) {
-                    peer.send(msg.clone());
-                }
-            }
-            "$/cancelRequest" => {
-                if let Some((key, c)) = self
-                    .callbacks
-                    .iter()
-                    .find(|(_, c)| c.original == msg["params"]["id"])
-                {
-                    msg["params"]["id"] = json!(key);
-                    self.peers.get_mut(&c.client).unwrap().send(msg);
-                }
-            }
-            "$/progress"
-                if msg["params"]["token"]
-                    .as_str()
-                    .is_some_and(|s| s.starts_with("mux/")) =>
-            {
-                if let Some((peer_id, upstream, original)) = &self.init_progress
-                    && *upstream == msg["params"]["token"]
-                {
-                    let peer_id = *peer_id;
-                    msg["params"]["token"] = original.clone();
-                    if let Some(peer) = self.peers.get_mut(&peer_id) {
-                        peer.send(msg);
-                    }
-                    return;
-                }
-                for r in self.requests.values() {
-                    if let Some((_, token)) =
-                        r.tokens.iter().find(|(t, _)| *t == msg["params"]["token"])
-                    {
-                        msg["params"]["token"] = token.clone();
-                        self.peers.get_mut(&r.client).unwrap().send(msg);
-                        break;
-                    }
-                }
-            }
-            "textDocument/publishDiagnostics" => {
-                let Some(uri) = msg["params"]["uri"].as_str() else {
-                    return;
-                };
-                let uri = uri_key(uri);
-                if let Some(version) = self.versions.get(&uri) {
-                    if !msg["params"]["version"].is_null() && *version != msg["params"]["version"] {
-                        return;
-                    }
-                    self.diagnostics.insert(uri.to_owned(), msg.clone());
-                    self.deliver_diagnostics(&uri, &msg);
-                }
-                for peer in self.peers.values_mut().filter(|p| p.ready) {
-                    Self::diagnostic(peer, msg.clone());
-                }
             }
             _ => {
-                for peer in self
-                    .peers
-                    .values_mut()
-                    .filter(|p| p.ready || self.result.is_none())
-                {
-                    peer.send(msg.clone());
+                let ch = &msg["params"]["contentChanges"];
+                let ok = p.open.get_mut(&key).is_some_and(|old| {
+                    old["version"] = doc["version"].clone();
+                    update(&mut old["text"], ch, enc, !desynced).is_some()
+                });
+                if !ok {
+                    p.desynced.insert(key.clone());
                 }
+                let ver = &mut msg["params"]["textDocument"]["version"];
+                if let Some(old) = self.versions.get(&key).and_then(Value::as_i64)
+                    && ver.as_i64().is_some_and(|v| v <= old)
+                {
+                    *ver = json!(old.saturating_add(1));
+                }
+                self.diagnostics.remove(&key);
+            }
+        }
+        let ver = msg["params"]["textDocument"]["version"].clone();
+        self.versions.insert(key, ver);
+        self.out.send(msg);
+    }
+    pub fn server(&mut self, mut msg: Value) -> bool {
+        let was = self.result.is_some();
+        if !msg["method"].is_string() {
+            self.reply(msg);
+        } else if msg.get("id").is_some() {
+            self.callback(msg);
+        } else if msg["method"] == "$/cancelRequest" {
+            let hit = self.callbacks.iter().find(
+                |(_, (.., cb))| matches!(cb, Callback::Server(n, ..) if *n == msg["params"]["id"]),
+            );
+            if let Some((k, &(c, ..))) = hit {
+                msg["params"]["id"] = json!(k);
+                self.out(c).send(msg);
+            }
+        } else if msg["method"] == "$/progress"
+            && let Some(k) = msg["params"]["token"].as_str()
+            && let Some(&(_, c, ..)) = self.tokens.get(k)
+        {
+            let orig = if msg["params"]["value"]["kind"] == "end" {
+                self.tokens.remove(k).unwrap().2
+            } else {
+                self.tokens[k].2.clone()
+            };
+            msg["params"]["token"] = orig;
+            self.out(c).send(msg);
+        } else if msg["method"] == "textDocument/publishDiagnostics" {
+            if let Some(u) = msg["params"]["uri"].as_str() {
+                let (key, ver) = (uri_key(u), &msg["params"]["version"]);
+                let cur = self.versions.get(&key);
+                let (open, ok) = (cur.is_some(), cur.is_none_or(|v| ver.is_null() || v == ver));
+                if ok {
+                    if open {
+                        self.diagnostics.insert(key.clone(), msg.clone());
+                        let f = |(&id, r): (&Id, &Read)| (r.5 && r.2 == key).then_some(id);
+                        for id in self.reads.iter().filter_map(f).collect::<Vec<_>>() {
+                            self.finish(id, Ok(msg["params"]["diagnostics"].clone()));
+                        }
+                    }
+                    for p in self.peers.values_mut().filter(|p| p.ready) {
+                        p.diagnostic(&key, msg.clone());
+                    }
+                }
+            }
+        } else {
+            if msg["method"] == "experimental/serverStatus" && self.warmup.is_some() {
+                let idx = msg["params"]["quiescent"] == false;
+                self.warmup = idx.then(|| (self.started + Duration::from_secs(25), true));
+            }
+            let no_res = self.result.is_none();
+            let ok = |p: &&mut Peer| !p.shutdown && (p.ready || no_res);
+            for p in self.peers.values_mut().filter(ok) {
+                p.out.send(msg.clone());
+            }
+        }
+        self.flush();
+        !was && self.result.is_some()
+    }
+    fn reply(&mut self, mut msg: Value) {
+        let Some(n) = msg["id"].as_u64() else { return };
+        let exp = Some(Instant::now() + CALLBACK_LIMIT);
+        for t in self.tokens.values_mut().filter(|t| t.0 == n) {
+            t.3 = exp;
+        }
+        if n == 0 {
+            self.out.3 |= !msg["error"].is_null();
+            for p in self.peers.values_mut().filter(|p| !p.ready) {
+                msg["id"] = p.init_id.clone();
+                p.out.send(msg.clone());
+            }
+            if self.out.3 {
+                return;
+            }
+            self.result = Some(msg["result"].take());
+            if self.headless() {
+                self.initialize();
+            } else if let Some((&id, p)) = self.peers.iter_mut().find(|(_, p)| p.ready) {
+                let (docs, mut q) = (std::mem::take(&mut p.open), std::mem::take(&mut p.queued));
+                p.queued_bytes = 0;
+                self.initialize();
+                let cfg = |m: &Value| m["method"] == "workspace/didChangeConfiguration";
+                if q.first().is_some_and(cfg) {
+                    self.client(id, q.remove(0));
+                }
+                let open = |d| notification("textDocument/didOpen", json!({"textDocument":d}));
+                for m in docs.into_values().map(open).chain(q) {
+                    self.client(id, m);
+                }
+            }
+            return;
+        }
+        if self.reads.contains_key(&n) {
+            let res = if msg["error"].is_null() {
+                Ok(msg["result"].take())
+            } else {
+                Err(format!("LSP error: {}", msg["error"]).into())
+            };
+            return self.finish(n, res);
+        }
+        let reqs = &mut self.requests;
+        let Some(r) = reqs.remove(&n) else { return };
+        msg["id"] = r.1;
+        let check = |e: &mut Value| self.translate_edits(r.0, e, r.3);
+        let ok = |e: &mut Value| check(e) == Some(true);
+        let valid = match (r.2.as_str(), msg.get_mut("result")) {
+            ("textDocument/codeAction", Some(Value::Array(xs))) => {
+                let mut stale = false;
+                xs.retain_mut(|a| {
+                    let r = a.get_mut("edit").map(check);
+                    stale |= r == Some(None);
+                    r.is_none_or(|v| v == Some(true))
+                });
+                !stale
+            }
+            ("textDocument/codeAction", _) | (_, None) => true,
+            ("codeAction/resolve", Some(v)) => v.get_mut("edit").is_none_or(ok),
+            (_, Some(e)) => ok(e),
+        };
+        if !valid {
+            msg = error(msg["id"].take(), -32801, "document version changed");
+        }
+        self.out(r.0).send(msg);
+    }
+    // None means the request snapshot drifted. A version mismatch only rules out that action.
+    fn translate_edits(&self, id: Id, edit: &mut Value, since: u64) -> Option<bool> {
+        let p = &self.peers[&id];
+        for uri in edit_uris(edit) {
+            let key = p.key(uri);
+            if !self.valid(since, Some(&key)) {
+                return None;
+            }
+            let clash = self.peers.iter().any(|(&i, q)| i != id && q.owns(&key));
+            if p.desynced.contains(&key) || clash {
+                return Some(false);
+            }
+        }
+        for c in array(&edit["documentChanges"]) {
+            let d = &c["textDocument"];
+            if !d["version"].is_null()
+                && let Some(k) = d["uri"].as_str().map(|u| p.key(u))
+                && p.open.contains_key(&k)
+                && self.versions.get(&k) != Some(&d["version"])
+            {
+                return Some(false);
+            }
+        }
+        rewrite(p, edit);
+        Some(true)
+    }
+    fn supports(&self, p: &Peer, method: &str) -> bool {
+        let (sec, key) = match method {
+            "workspace/configuration" => ("workspace", "configuration"),
+            "workspace/workspaceFolders" => ("workspace", "workspaceFolders"),
+            "workspace/applyEdit" => ("workspace", "applyEdit"),
+            "window/workDoneProgress/create" => ("window", "workDoneProgress"),
+            _ => return true,
+        };
+        self.params["capabilities"][sec][key] != true || p.params["capabilities"][sec][key] == true
+    }
+    fn apply_target(&self, edit: &Value) -> Option<(Id, u64)> {
+        let ok = |p: &Peer| p.ready && !p.shutdown && self.supports(p, "workspace/applyEdit");
+        let mut owner = None;
+        for uri in edit_uris(edit) {
+            for (&id, p) in &self.peers {
+                if p.owns(&p.key(uri)) && (!ok(p) || owner.replace(id).is_some_and(|x| x != id)) {
+                    return None;
+                }
+            }
+        }
+        let is_cmd = |r: &&Pending| r.2 == "workspace/executeCommand";
+        let mut cmds = self.requests.values().filter(is_cmd);
+        if let Some(r) = cmds.next()
+            && cmds.all(|q| q.0 == r.0)
+            && ok(&self.peers[&r.0])
+            && owner.is_none_or(|id| id == r.0)
+        {
+            return Some((r.0, r.3));
+        }
+        let mut active = self.peers.iter().filter_map(|(&id, p)| ok(p).then_some(id));
+        let id = owner.or_else(|| active.next().filter(|_| active.next().is_none()))?;
+        Some((id, self.rev()))
+    }
+    fn notice(&mut self, id: Id, method: &str, params: Value) {
+        self.next += 1;
+        let m = json!({"jsonrpc":"2.0","id":format!("notice/{}/{}", self.gid, self.next),"method":method,"params":params});
+        self.out(id).send(m);
+    }
+    fn register(&mut self, method: &str, params: &Value) {
+        let key = match method {
+            "client/registerCapability" => "registrations",
+            "client/unregisterCapability" => "unregisterations",
+            _ => return,
+        };
+        for r in array(&params[key]) {
+            let Some(id) = r["id"].as_str() else { continue };
+            match key {
+                "registrations" => _ = self.registrations.insert(id.into(), r.clone()),
+                _ => _ = self.registrations.remove(id),
             }
         }
     }
-
-    fn translate_edits(&self, client: Id, edit: &mut Value) -> bool {
-        let Some(peer) = self.peers.get(&client) else {
-            return false;
+    fn callback(&mut self, mut msg: Value) {
+        let method = msg["method"].as_str().unwrap().to_owned();
+        let (orig, apply) = (msg["id"].take(), method == "workspace/applyEdit");
+        let ready = |p: &Peer| !p.shutdown && (p.ready || self.result.is_none());
+        let f = |(&id, p): (&Id, &Peer)| (ready(p) && self.supports(p, &method)).then_some(id);
+        let active: Vec<_> = self.peers.iter().filter_map(f).collect();
+        let target = if apply {
+            let e = &mut msg["params"]["edit"];
+            let t = self.apply_target(e);
+            t.and_then(|(id, rev)| self.translate_edits(id, e, rev)?.then_some(id))
+        } else {
+            active.first().copied()
         };
-        if let Some(changes) = edit.get("changes").and_then(Value::as_object) {
-            for uri in changes.keys() {
-                let key = uri_key(uri);
-                if self.other_open(client, &key).is_some() || self.other_desynced(client, &key) {
-                    return false;
-                }
+        let Some(id) = target else {
+            let f = |p: &Peer| ready(p) && !self.supports(p, &method);
+            if !self.headless() && (apply || !self.peers.values().any(f)) {
+                return self.unavailable(orig, &method);
             }
+            self.register(&method, &msg["params"]);
+            let (n, no_ed) = (array(&msg["params"]["items"]).len(), "no editor attached");
+            let result = match method.as_str() {
+                "workspace/configuration" => json!(vec![Value::Null; n]),
+                "workspace/workspaceFolders" => self.params["workspaceFolders"].clone(),
+                m if m.ends_with("/refresh") || NULL_CB.split(',').any(|s| s == m) => Value::Null,
+                "workspace/applyEdit" => json!({"applied":false,"failureReason":no_ed}),
+                _ => return self.out.err(orig, -32601, "Unsupported client method"),
+            };
+            return self.out.send(response(orig, result));
+        };
+        if method.ends_with("/refresh") || method == "window/workDoneProgress/create" {
+            let f = |&o: &Id| self.notice(o, &method, msg["params"].clone());
+            active[1..].iter().for_each(f);
         }
-        if let Some(changes) = edit.get("documentChanges").and_then(Value::as_array) {
-            for change in changes {
-                if let Some(doc) = change.get("textDocument")
-                    && let Some(uri) = doc["uri"].as_str()
-                {
-                    let key = uri_key(uri);
-                    if self.other_open(client, &key).is_some() || self.other_desynced(client, &key)
-                    {
-                        return false;
-                    }
-                    if peer.open.contains_key(&key)
-                        && !doc["version"].is_null()
-                        && self.versions.get(&key) != Some(&doc["version"])
-                    {
-                        return false;
-                    }
-                }
-                for field in ["uri", "oldUri", "newUri"] {
-                    if let Some(uri) = change.get(field).and_then(Value::as_str) {
-                        let key = uri_key(uri);
-                        if self.other_open(client, &key).is_some()
-                            || self.other_desynced(client, &key)
-                        {
-                            return false;
+        let reg = method == "client/registerCapability" || method == "client/unregisterCapability";
+        let timed = method != "window/showMessageRequest" && method != "window/showDocument";
+        let p = if reg {
+            msg["params"].clone()
+        } else {
+            Value::Null
+        };
+        self.send_callback(id, msg, timed, Callback::Server(orig, method, p));
+    }
+    fn send_callback(&mut self, id: Id, mut msg: Value, timed: bool, cb: Callback) {
+        self.next += 1;
+        let k = format!("callback/{}/{}", self.gid, self.next);
+        msg["id"] = json!(k);
+        self.out(id).send(msg);
+        let lim = timed.then(|| Instant::now() + CALLBACK_LIMIT);
+        self.callbacks.insert(k, (id, lim, cb));
+    }
+    fn callback_reply(&mut self, id: Id, mut msg: Value) {
+        let Some(k) = msg["id"].as_str() else { return };
+        if self.callbacks.get(k).is_none_or(|c| c.0 != id) {
+            return;
+        }
+        match self.callbacks.remove(k).unwrap().2 {
+            Callback::Server(orig, method, params) => {
+                if !params.is_null() && msg["error"].is_null() && msg.get("result").is_some() {
+                    self.register(&method, &params);
+                    let n = json!({"jsonrpc":"2.0","id":format!("notice/{k}"),"method":method,"params":params});
+                    for (&o, p) in &mut self.peers {
+                        if o != id && p.ready && !p.shutdown {
+                            p.out.send(n.clone());
                         }
                     }
                 }
+                msg["id"] = orig;
+                self.out.send(msg);
+            }
+            Callback::Edit(reply, files, _guard) => {
+                let res = if msg["result"]["applied"] == true {
+                    Ok(json!({"applied":true,"via":"editor","files":files}))
+                } else {
+                    let a = msg["result"]["failureReason"].as_str();
+                    let b = msg["error"]["message"].as_str();
+                    let why = a.or(b).unwrap_or("edit declined");
+                    Err(format!("workspace/applyEdit: {why}").into())
+                };
+                _ = reply.send(res);
             }
         }
-        if let Some(changes) = edit
-            .get_mut("documentChanges")
-            .and_then(Value::as_array_mut)
-        {
-            for change in changes {
-                let Some(doc) = change.get_mut("textDocument") else {
-                    continue;
-                };
-                let Some(uri) = doc["uri"].as_str() else {
-                    continue;
-                };
-                if let Some(open) = peer.open.get(&uri_key(uri)) {
-                    doc["version"] = open.msg["params"]["textDocument"]["version"].clone();
-                }
-            }
-        }
-        true
     }
-
-    fn peer_supports_callback(&self, peer: &Peer, method: &str) -> bool {
-        let cap =
-            |params: &Value, section: &str, key: &str| params["capabilities"][section][key] == true;
-        match method {
-            "workspace/configuration" => {
-                !cap(&self.upstream_params, "workspace", "configuration")
-                    || cap(&peer.init_params, "workspace", "configuration")
-            }
-            "workspace/workspaceFolders" => {
-                !cap(&self.upstream_params, "workspace", "workspaceFolders")
-                    || cap(&peer.init_params, "workspace", "workspaceFolders")
-            }
+    fn unavailable(&mut self, id: Value, method: &str) {
+        let r = match method {
             "workspace/applyEdit" => {
-                !cap(&self.upstream_params, "workspace", "applyEdit")
-                    || cap(&peer.init_params, "workspace", "applyEdit")
+                json!({"jsonrpc":"2.0","id":id,"result":{"applied":false,"failureReason":"No unambiguous responsive editor"}})
             }
-            "window/workDoneProgress/create" => {
-                !cap(&self.upstream_params, "window", "workDoneProgress")
-                    || cap(&peer.init_params, "window", "workDoneProgress")
+            "window/showMessageRequest" => response(id, Value::Null),
+            "window/showDocument" => response(id, json!({"success":false})),
+            _ => error(id, -32800, "no editor available or callback timed out"),
+        };
+        self.out.send(r);
+    }
+    fn fail_callbacks(&mut self, fail: impl Fn(Id, Option<Instant>) -> bool) {
+        let f = |_: &String, v: &mut (Id, Option<Instant>, Callback)| fail(v.0, v.1);
+        for (key, (id, _, cb)) in self.callbacks.extract_if(f).collect::<Vec<_>>() {
+            self.out(id).notify("$/cancelRequest", json!({"id":key}));
+            match cb {
+                Callback::Server(n, m, _) => self.unavailable(n, &m),
+                Callback::Edit(reply, ..) => _ = reply.send(Err(UNKNOWN.into())),
             }
-            _ => true,
         }
     }
-
-    fn notify_request(&mut self, id: Id, mut msg: Value) {
-        self.next += 1;
-        msg["id"] = json!(format!("notice/{}/{}", self.gid, self.next));
-        self.peers.get_mut(&id).unwrap().send(msg);
+    pub fn apply_edit(&mut self, id: Id, mut e: Value, fs: Vec<String>, g: Guard) -> Wait<Value> {
+        let p = &self.peers[&id];
+        rewrite(p, &mut e);
+        if p.params["capabilities"]["workspace"]["workspaceEdit"]["documentChanges"] != true {
+            let mut cs = serde_json::Map::new();
+            for c in array(&e["documentChanges"]) {
+                let u = c["textDocument"]["uri"].as_str().unwrap().into();
+                cs.insert(u, c["edits"].clone());
+            }
+            e = json!({"changes":cs});
+        }
+        let (reply, rx) = oneshot::channel();
+        let p = json!({"label":"structured-tools","edit":e});
+        let m = notification("workspace/applyEdit", p);
+        self.send_callback(id, m, true, Callback::Edit(reply, fs, g));
+        rx
     }
-
-    fn apply_target(&self, msg: &Value) -> Option<Id> {
-        let active = |id: Id| self.peers.get(&id).is_some_and(|p| p.ready && !p.shutdown);
-
-        let edit = &msg["params"]["edit"];
-        let uris = edit["changes"]
-            .as_object()
-            .into_iter()
-            .flat_map(|m| m.keys().map(String::as_str))
-            .chain(
-                edit["documentChanges"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|c| c["textDocument"]["uri"].as_str()),
-            );
-
-        let mut owner: Option<Id> = None;
-        let mut saw_open = false;
-        for uri in uris {
-            let key = uri_key(uri);
-            for (&id, p) in &self.peers {
-                if p.open.contains_key(&key) || p.desynced.contains(&key) {
-                    saw_open = true;
-                    if owner.is_some_and(|other| other != id) {
-                        return None;
-                    }
-                    owner = Some(id);
-                }
-            }
+    pub fn stopped(&mut self, reason: &str) {
+        if !self.headless() {
+            self.bump(None);
         }
-
-        let mut commands = self
-            .requests
-            .values()
-            .filter(|r| r.method == "workspace/executeCommand")
-            .map(|r| r.client);
-        if let Some(cmd_id) = commands.next()
-            && commands.all(|other| other == cmd_id)
-            && active(cmd_id)
-            && (!saw_open || owner == Some(cmd_id))
-        {
-            return Some(cmd_id);
-        }
-
-        if let Some(id) = owner {
-            return active(id).then_some(id);
-        }
-
-        let mut ready = self
-            .peers
-            .iter()
-            .filter(|(_, p)| p.ready && !p.shutdown)
-            .map(|(&id, _)| id);
-        let first = ready.next()?;
-        ready.next().is_none().then_some(first)
+        self.fail_callbacks(|_, _| true);
+        self.waiting
+            .drain(..)
+            .for_each(|w| _ = w.1.send(Err(reason.into())));
+        self.reads
+            .drain()
+            .for_each(|(_, r)| _ = r.0.send(Err(reason.into())));
     }
-
-    fn callback(&mut self, mut msg: Value) {
-        let method = msg["method"].as_str().unwrap().to_owned();
-        let original = msg["id"].take();
-        let params = &msg["params"];
-        match method.as_str() {
-            "client/registerCapability" => {
-                for r in params["registrations"].as_array().into_iter().flatten() {
-                    if let Some(id) = r["id"].as_str() {
-                        self.registrations.insert(id.to_owned(), r.clone());
-                    }
-                }
-            }
-            "client/unregisterCapability" => {
-                for r in params["unregisterations"].as_array().into_iter().flatten() {
-                    if let Some(id) = r["id"].as_str() {
-                        self.registrations.remove(id);
-                    }
-                }
-            }
-            _ => (),
-        }
-        if self.headless() {
-            self.local_callback(&method, original, params);
+    pub fn prepare(&mut self, source: Source, outline: bool) -> Wait<Source> {
+        self.last_used = Instant::now();
+        self.keep_warm |= !self.private;
+        let (reply, rx) = oneshot::channel();
+        let deadline = source
+            .deadline
+            .unwrap_or_else(|| self.last_used + request_limit());
+        self.waiting.push(Waiter(source, reply, outline, deadline));
+        self.flush();
+        rx
+    }
+    pub fn flush(&mut self) {
+        if self.waiting.is_empty() {
             return;
         }
-        if matches!(
-            method.as_str(),
-            "client/registerCapability"
-                | "client/unregisterCapability"
-                | "window/workDoneProgress/create"
-        ) || method.ends_with("/refresh")
-        {
-            let ids: Vec<_> = self
-                .peers
-                .iter()
-                .filter(|(_, p)| {
-                    !p.shutdown
-                        && (p.ready || self.result.is_none())
-                        && self.peer_supports_callback(p, &method)
-                })
-                .map(|(&id, _)| id)
-                .collect();
-            for id in ids.into_iter().skip(1) {
-                self.notify_request(id, msg.clone());
-            }
-        }
-        let target = if method == "workspace/applyEdit" {
-            self.apply_target(&msg)
-        } else {
-            self.peers
-                .iter()
-                .find(|(_, p)| {
-                    !p.shutdown
-                        && (p.ready || self.result.is_none())
-                        && self.peer_supports_callback(p, &method)
-                })
-                .map(|(&id, _)| id)
-        };
-        let Some(id) = target else {
-            if method != "workspace/applyEdit"
-                && self.peers.values().any(|p| {
-                    !p.shutdown
-                        && (p.ready || self.result.is_none())
-                        && !self.peer_supports_callback(p, &method)
-                })
-            {
-                self.local_callback(&method, original, params);
+        let (now, enc, ready) = (Instant::now(), self.encoding(), self.initialized);
+        let (warm, indexing) = self.warmup.map_or((true, false), |(t, i)| (t <= now, i));
+        self.waiting.retain(|w| !w.1.is_closed());
+        let revisions = self.revisions.lock().unwrap();
+        let take = |w: &mut Waiter| now >= w.3 || ready && (warm || w.2);
+        for Waiter(mut src, reply, outline, deadline) in self.waiting.extract_if(.., take) {
+            let res = if !ready {
+                Err("language server initialization timed out".into())
+            } else if indexing && !outline {
+                Err("workspace still indexing, retry shortly".into())
+            } else if now >= deadline {
+                Err("language server warmup timed out".into())
+            } else if !revisions.valid(src.revision, Some(&src.uri)) {
+                Err(CHANGED.into())
+            } else if self.temporary.get(&src.uri).is_some_and(|t| *t != src.text) {
+                Err("file changed during another query, retry".into())
             } else {
-                self.unavailable(original, &method);
-            }
-            return;
-        };
-        if method == "workspace/applyEdit" && !self.translate_edits(id, &mut msg["params"]["edit"])
-        {
-            self.unavailable(original, &method);
-            return;
+                src.encoding = enc;
+                Ok(src)
+            };
+            _ = reply.send(res);
+        }
+    }
+    pub fn query(&mut self, mut q: Query) -> Wait<(Value, i64)> {
+        let (reply, rx) = oneshot::channel();
+        self.last_used = Instant::now();
+        let (uri, rev) = (q.source.uri, q.source.revision);
+        let d = q.method.strip_prefix("textDocument/");
+        let single = !uri.is_empty() && d.is_some_and(|m| DOC_OPS.split(',').any(|s| s == m));
+        let lim = self.last_used + q.timeout.unwrap_or_else(request_limit);
+        let dl = q.source.deadline.map_or(lim, |d| d.min(lim));
+        let bad = self.transitioning() || !self.valid(rev, single.then_some(uri.as_str()));
+        if bad || dl <= self.last_used {
+            let e = bad.then_some(CHANGED);
+            _ = reply.send(Err(e.unwrap_or("language server request timed out").into()));
+            return rx;
         }
         self.next += 1;
-        let key = format!("callback/{}/{}", self.gid, self.next);
-        msg["id"] = json!(key);
-        self.peers.get_mut(&id).unwrap().send(msg);
-        self.callbacks.insert(
-            key,
-            Callback {
-                client: id,
-                original,
-                deadline: (!is_interactive_callback(&method))
-                    .then(|| Instant::now() + Duration::from_secs(30)),
-                method,
-            },
-        );
+        let id = self.next;
+        if !uri.is_empty() {
+            if let Some(doc) = self.peers.values().find_map(|p| p.open.get(&uri)) {
+                if q.params["textDocument"].is_object() {
+                    q.params["textDocument"]["uri"] = doc["uri"].clone();
+                }
+            } else if let Some(temp) = self.temporary.get(&uri) {
+                if *temp != q.source.text {
+                    _ = reply.send(Err("file changed during another query, retry".into()));
+                    return rx;
+                }
+            } else {
+                let p = json!({"textDocument":{"uri":uri,"languageId":q.source.language_id,
+                    "version":id,"text":q.source.text.as_str()}});
+                self.out.notify("textDocument/didOpen", p);
+                self.versions.insert(uri.clone(), json!(id));
+                self.temporary.insert(uri.clone(), q.source.text);
+            }
+        }
+        let ver = self.versions.get(&uri).and_then(Value::as_i64).unwrap_or(0);
+        let prov = &self.result.as_ref().unwrap()["capabilities"]["diagnosticProvider"];
+        let push = q.method == "textDocument/diagnostic" && !prov.is_object() && prov != true;
+        let r = Read(reply, rev, uri.clone(), ver, dl, push, single);
+        self.reads.insert(id, r);
+        if !push {
+            let m = json!({"jsonrpc":"2.0","id":id,"method":q.method,"params":q.params});
+            self.out.send(m);
+        } else if let Some(d) = self.diagnostics.get(&uri) {
+            self.finish(id, Ok(d["params"]["diagnostics"].clone()));
+        }
+        rx
+    }
+    fn finish(&mut self, id: Id, result: Result<Value>) {
+        let Read(reply, rev, uri, ver, _, _, single) = self.reads.remove(&id).unwrap();
+        self.last_used = Instant::now();
+        let ok = self.valid(rev, single.then_some(uri.as_str()));
+        let out = ok.then(|| result.map(|v| (v, ver)));
+        _ = reply.send(out.unwrap_or_else(|| Err(CHANGED.into())));
+        if !self.reads.values().any(|q| q.2 == uri) && self.temporary.remove(&uri).is_some() {
+            self.close(&uri, &json!(uri));
+        }
+    }
+    fn cancel(&mut self, pred: impl Fn(&Read) -> bool) {
+        let f = |(&id, r): (&Id, &Read)| pred(r).then_some(id);
+        for id in self.reads.iter().filter_map(f).collect::<Vec<_>>() {
+            let err = if self.reads[&id].5 {
+                "server did not publish diagnostics before timeout"
+            } else {
+                self.out.notify("$/cancelRequest", json!({"id":id}));
+                "language server request timed out"
+            };
+            self.finish(id, Err(err.into()));
+        }
+    }
+    fn release(&mut self, key: &str) {
+        if self.temporary.contains_key(key) {
+            self.cancel(|r| r.2 == key);
+        }
+    }
+    pub fn notify_watched_files(&mut self, files: &[String]) {
+        files.iter().for_each(|u| self.release(u));
+        if !self.headless() || !self.initialized {
+            return;
+        }
+        let ok = |u: &String| local(&json!(u)).is_some_and(|p| self.covers(&p));
+        let f = |u: &String| ok(u).then(|| json!({"uri":u,"type":2}));
+        let cs: Vec<_> = files.iter().filter_map(f).collect();
+        if !cs.is_empty() {
+            self.last_used = Instant::now();
+            self.out
+                .notify("workspace/didChangeWatchedFiles", json!({"changes":cs}));
+        }
+    }
+    pub fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        self.flush();
+        self.cancel(|r| r.0.is_closed() || now >= r.4);
+        self.fail_callbacks(|_, d| d.is_some_and(|t| now >= t));
+        let exp = |_: &Id, r: &mut Pending| r.4.is_some_and(|t| t.elapsed().as_secs() >= 300);
+        for (n, r) in self.requests.extract_if(.., exp) {
+            let err = error(r.1, -32800, "request cancelled and server did not respond");
+            self.peers.get_mut(&r.0).unwrap().out.send(err);
+            self.tokens.retain(|_, (req, ..)| *req != n);
+        }
+        self.tokens.retain(|_, t| t.3.is_none_or(|a| now < a));
+        let f = |(&id, p): (&Id, &Peer)| (p.out.3 || p.out.0.is_closed()).then_some(id);
+        let stale: Vec<_> = self.peers.iter().filter_map(f).collect();
+        stale.into_iter().for_each(|id| _ = self.detach(id));
+        let idle_lim = limit("STRUCTURED_TOOLS_LSP_IDLE_SECS", 600, u64::MAX);
+        self.keep_warm &= !(self.idle() && self.last_used.elapsed() >= idle_lim);
+        !self.out.3
+            && (self.initialized || self.started.elapsed().as_secs() < 90)
+            && (!self.headless() || self.keep_warm && !self.private)
     }
 }
 
-fn recover_full_sync(changes: &Value, encoding: PositionEncoding) -> Option<String> {
-    let arr = changes.as_array()?;
-    let start = arr.iter().rposition(|c| c.get("range").is_none())?;
-    let mut buf = Value::String(String::new());
-    update(&mut buf, &Value::Array(arr[start..].to_vec()), encoding)?;
-    match buf {
-        Value::String(s) => Some(s),
-        _ => None,
+fn edit_uris(edit: &Value) -> Vec<&str> {
+    let mut out = vec![];
+    if let Some(m) = edit["changes"].as_object() {
+        out.extend(m.keys().map(String::as_str));
+    }
+    for c in array(&edit["documentChanges"]) {
+        out.extend(c["textDocument"]["uri"].as_str());
+        for k in ["uri", "oldUri", "newUri"] {
+            out.extend(c[k].as_str());
+        }
+    }
+    out
+}
+fn rewrite(p: &Peer, edit: &mut Value) {
+    let cs = edit
+        .get_mut("documentChanges")
+        .and_then(Value::as_array_mut);
+    for c in cs.into_iter().flatten() {
+        if let Some(doc) = c.get_mut("textDocument")
+            && let Some(old) = doc["uri"].as_str().and_then(|u| p.open.get(&p.key(u)))
+        {
+            (doc["uri"], doc["version"]) = (old["uri"].clone(), old["version"].clone());
+        }
     }
 }
-
-fn update(buffer: &mut Value, changes: &Value, encoding: PositionEncoding) -> Option<()> {
-    let Value::String(text) = buffer else {
-        return None;
-    };
-    for change in changes.as_array()? {
-        let replacement = change["text"].as_str()?;
-        if let Some(range) = change.get("range") {
-            let start = encoding.offset(text, &range["start"])?;
-            let end = encoding.offset(text, &range["end"])?;
-            text.get(start..end)?;
-            text.replace_range(start..end, replacement);
+fn update(buf: &mut Value, changes: &Value, enc: PositionEncoding, synced: bool) -> Option<()> {
+    let Value::String(t) = buf else { return None };
+    let cs = changes.as_array()?;
+    let full = cs.iter().rposition(|c| c.get("range").is_none());
+    for c in &cs[full.or_else(|| synced.then_some(0))?..] {
+        let rep = c["text"].as_str()?;
+        if let Some(r) = c.get("range") {
+            let (a, b) = (enc.offset(t, &r["start"])?, enc.offset(t, &r["end"])?);
+            t.get(a..b)?;
+            t.replace_range(a..b, rep);
         } else {
-            text.clear();
-            text.push_str(replacement);
+            *t = rep.to_owned();
         }
     }
     Some(())
@@ -1205,641 +1065,173 @@ fn update(buffer: &mut Value, changes: &Value, encoding: PositionEncoding) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn replay_incremental_edits() {
-        for (encoding, column) in [
-            (PositionEncoding::Utf8, 4),
-            (PositionEncoding::Utf16, 2),
-            (PositionEncoding::Utf32, 1),
-        ] {
-            let mut buffer = json!("old");
-            let changes = json!([{"text":"start\r\n🦀!"},
-                {"range":{"start":{"line":1,"character":column},"end":{"line":1,"character":column+1}},"text":"?"}]);
-            update(&mut buffer, &changes, encoding).unwrap();
-            assert_eq!(buffer, "start\r\n🦀?");
-        }
+    const URI: &str = "file:///x.rs";
+    fn next(rx: &mut Inbox) -> Value {
+        serde_json::from_slice(&rx.try_recv().unwrap().0).unwrap()
     }
-
-    #[test]
-    fn rejects_stale_upstream_edit_matching_local_version() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
-        let mut peer = Peer::new(tx.clone(), err_tx, json!(1), json!({}));
-        peer.open.insert(
-            "file:///x.rs".into(),
-            OpenDoc {
-                msg: json!({"params":{"textDocument":{"uri":"file:///x.rs","version":2}}}),
-                synced: true,
-            },
-        );
-        peer.open.insert(
-            "file:///y.rs".into(),
-            OpenDoc {
-                msg: json!({"params":{"textDocument":{"uri":"file:///y.rs","version":1}}}),
-                synced: true,
-            },
-        );
-        let mut versions = HashMap::new();
-        versions.insert("file:///x.rs".into(), json!(3));
-        versions.insert("file:///y.rs".into(), json!(9));
-
-        let (up_tx, _up_rx) = tokio::sync::mpsc::channel(8);
-        let mut group = Group::new(
-            1,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 1,
-                params: json!({}),
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: None,
-            },
-        );
-        group.versions = versions;
-        group.attach(7, peer);
-
-        let mut atomic = json!({
-            "documentChanges": [
-                {"textDocument": {"uri": "file:///y.rs", "version": 9}, "edits": []},
-                {"textDocument": {"uri": "file:///x.rs", "version": 2}, "edits": []}
-            ]
-        });
-        assert!(!group.translate_edits(7, &mut atomic));
-        assert_eq!(atomic["documentChanges"][0]["textDocument"]["version"], 9);
-
-        for (req_id, method, result) in [
-            (
-                10,
-                "textDocument/rename",
-                json!({"documentChanges": [{"textDocument": {"uri": "file:///x.rs", "version": 2}, "edits": []}]}),
-            ),
-            (
-                11,
-                "textDocument/codeAction",
-                json!([
-                    {"title": "stale", "edit": {"documentChanges": [{"textDocument": {"uri": "file:///x.rs", "version": 2}, "edits": []}]}},
-                    {"title": "fresh", "edit": {"documentChanges": [{"textDocument": {"uri": "file:///y.rs", "version": 9}, "edits": []}]}}
-                ]),
-            ),
-            (
-                12,
-                "codeAction/resolve",
-                json!({"title": "stale", "edit": {"documentChanges": [{"textDocument": {"uri": "file:///x.rs", "version": 2}, "edits": []}]}}),
-            ),
-        ] {
-            group.requests.insert(
-                req_id,
-                Pending {
-                    client: 7,
-                    original: json!(req_id),
-                    method: method.into(),
-                    tokens: vec![],
-                    cancelled_at: None,
-                },
-            );
-            group.server(json!({"id": req_id, "result": result}));
-        }
-
-        let r_rename = rx.try_recv().unwrap();
-        assert_eq!(r_rename["error"]["code"], -32801);
-        let r_ca = rx.try_recv().unwrap();
-        assert_eq!(r_ca["result"].as_array().unwrap().len(), 1);
-        assert_eq!(r_ca["result"][0]["title"], "fresh");
-        assert_eq!(
-            r_ca["result"][0]["edit"]["documentChanges"][0]["textDocument"]["version"],
-            1
-        );
-        let r_resolve = rx.try_recv().unwrap();
-        assert_eq!(r_resolve["error"]["code"], -32801);
+    fn group(ready: bool) -> (Group, Inbox, Inbox) {
+        let ((out, up), (tx, rx)) = (Out::new(2048), Out::new(2048));
+        let mut g = Group::new(1, out, vec!["lsp".into()], 1, ".".into(), Arc::default());
+        let mut peer = Peer::new(tx, mpsc::channel(1).0, json!(1), json!({}));
+        peer.ready = ready;
+        g.attach(7, peer, false);
+        g.result = ready.then(|| json!({}));
+        g.initialized = ready;
+        (g, up, rx)
     }
-
-    #[test]
-    fn interactive_callbacks_have_no_timeout_and_fail_on_shutdown() {
-        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(16);
-        let mut group = Group::new(
-            1,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 1,
-                params: json!({}),
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: None,
-            },
-        );
-        let _ = up_rx.try_recv().unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
-        let mut peer = Peer::new(tx, err_tx, json!(1), json!({}));
-        peer.ready = true;
-        group.result = Some(json!({"capabilities": {}}));
-        group.initialized = true;
-        group.attach(7, peer);
-        let _ = rx.try_recv().unwrap();
-
-        group.server(json!({"id":"cb-msg","method":"window/showMessageRequest","params":{"type":3,"message":"choose"}}));
-        group.server(
-            json!({"id":"cb-doc","method":"window/showDocument","params":{"uri":"file:///x.rs"}}),
-        );
-        group.server(
-            json!({"id":"cb-cfg","method":"workspace/configuration","params":{"items":[]}}),
-        );
-
-        assert_eq!(group.callbacks.len(), 3);
-        let interactive_count = group
-            .callbacks
-            .values()
-            .filter(|c| c.deadline.is_none())
-            .count();
-        assert_eq!(interactive_count, 2);
-        assert!(
-            group
-                .callbacks
-                .values()
-                .any(|c| c.method == "workspace/configuration" && c.deadline.is_some())
-        );
-
-        group.expire();
-        assert_eq!(group.callbacks.len(), 3);
-
-        group.client(7, json!({"id":99,"method":"shutdown","params":null}));
-        assert!(group.callbacks.is_empty());
-        let mut replies = vec![];
-        while let Ok(msg) = up_rx.try_recv() {
-            replies.push(msg);
-        }
-        assert!(
-            replies
-                .iter()
-                .any(|m| m["id"] == "cb-msg" && m["result"].is_null()),
-            "{replies:?}"
-        );
-        assert!(
-            replies
-                .iter()
-                .any(|m| m["id"] == "cb-doc" && m["result"]["success"] == false),
-            "{replies:?}"
-        );
-        assert!(
-            replies
-                .iter()
-                .any(|m| m["id"] == "cb-cfg" && m["error"]["code"] == -32800),
-            "{replies:?}"
-        );
+    fn open(text: &str) -> Value {
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":URI,"text":text,"version":2}}})
     }
-
-    #[test]
-    fn initialize_work_done_token_rewritten_and_forwarded() {
-        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(16);
-        let mut group = Group::new(
-            1,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 1,
-                params: json!({"capabilities": {}}),
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: Some((7, json!("editor-init-tok"))),
-            },
-        );
-        assert!(group.upstream_params.get("workDoneToken").is_none());
-        let init_req = up_rx.try_recv().unwrap();
-        let upstream_tok = init_req["params"]["workDoneToken"].clone();
-        assert_eq!(upstream_tok, "mux/1/0/workDoneToken");
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
-        group.attach(
-            7,
-            Peer::new(tx, err_tx, json!(1), json!({"capabilities": {}})),
-        );
-
-        group.server(json!({
-            "method": "$/progress",
-            "params": {"token": upstream_tok, "value": {"kind": "begin", "title": "indexing"}}
-        }));
-        let progress = rx.try_recv().unwrap();
-        assert_eq!(progress["method"], "$/progress");
-        assert_eq!(progress["params"]["token"], "editor-init-tok");
-
-        group.client(
-            7,
-            json!({"method": "window/workDoneProgress/cancel", "params": {"token": "editor-init-tok"}}),
-        );
-        let cancel = up_rx.try_recv().unwrap();
-        assert_eq!(cancel["method"], "window/workDoneProgress/cancel");
-        assert_eq!(cancel["params"]["token"], "mux/1/0/workDoneToken");
-
-        group.server(json!({"id": 0, "result": {"capabilities": {}}}));
-        assert!(group.init_progress.is_none());
+    fn change(changes: Value) -> Value {
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":URI,"version":3},"contentChanges":changes}})
     }
-
-    #[test]
-    fn did_change_replay_failure_degrades_gracefully_and_recovers() {
-        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(16);
-        let mut group = Group::new(
-            1,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 1,
-                params: json!({}),
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: None,
-            },
-        );
-        let _ = up_rx.try_recv().unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
-        let mut peer = Peer::new(tx, err_tx, json!(1), json!({}));
-        peer.ready = true;
-        group.result = Some(json!({"capabilities": {}}));
-        group.initialized = true;
-        group.attach(7, peer);
-        let _ = rx.try_recv().unwrap();
-
-        let uri = "file:///a.rs";
-        group.client(
-            7,
-            json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"rust","version":1,"text":"fn f() {}"}}}),
-        );
-        let _ = up_rx.try_recv().unwrap();
-
-        group.client(
-            7,
-            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"range":{"start":{"line":99,"character":0},"end":{"line":99,"character":1}},"text":"bad"}]}}),
-        );
-        assert!(group.alive());
-        assert!(group.has(7));
-        let forwarded = up_rx.try_recv().unwrap();
-        assert_eq!(forwarded["method"], "textDocument/didChange");
-        assert!(matches!(group.document(uri), Some(OpenDocument::Unsynced)));
-
-        group.client(
-            7,
-            json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":3},"contentChanges":[{"text":"fn recovered() {}"}]}}),
-        );
-        match group.document(uri) {
-            Some(OpenDocument::Synced(doc)) => {
-                assert_eq!(doc["text"], "fn recovered() {}");
-                assert_eq!(doc["version"], 3);
-            }
-            _ => panic!("expected recovered synced document"),
-        }
-    }
-
-    #[test]
-    fn sole_peer_absorbs_burst_in_overflow_and_drains_in_order() {
-        let (up_tx, _up_rx) = tokio::sync::mpsc::channel(8);
-        let mut group = Group::new(
-            1,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 1,
-                params: json!({}),
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: None,
-            },
-        );
-        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
-        let mut peer = Peer::new(tx, err_tx, json!(1), json!({}));
-        peer.ready = true;
-        group.result = Some(json!({"capabilities": {}}));
-        group.attach(7, peer);
-
-        for i in 0..10 {
-            group.server(json!({"method":"test/burst","params":i}));
-        }
-        assert!(group.alive());
-        assert!(group.has(7));
-
-        let mut received = vec![];
-        while received.len() < 11 {
-            while let Ok(msg) = rx.try_recv() {
-                received.push(msg);
-            }
-            assert!(group.alive());
-        }
-        let burst: Vec<_> = received[1..]
-            .iter()
-            .map(|m| m["params"].as_i64().unwrap())
-            .collect();
-        assert_eq!(burst, (0..10).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn cross_peer_translate_edits_blocks_changes_and_document_changes() {
-        let (up_tx, _up_rx) = tokio::sync::mpsc::channel(8);
-        let mut group = Group::new(
-            1,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 1,
-                params: json!({}),
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: None,
-            },
-        );
-        let (tx_a, _rx_a) = tokio::sync::mpsc::channel(8);
-        let (err_a, _err_rx_a) = tokio::sync::mpsc::channel(8);
-        let mut peer_a = Peer::new(tx_a, err_a, json!(1), json!({}));
-        peer_a.open.insert(
-            "file:///a.rs".into(),
-            OpenDoc {
-                msg: json!({"params":{"textDocument":{"uri":"file:///a.rs","version":1}}}),
-                synced: true,
-            },
-        );
-        let (tx_b, _rx_b) = tokio::sync::mpsc::channel(8);
-        let (err_b, _err_rx_b) = tokio::sync::mpsc::channel(8);
-        let mut peer_b = Peer::new(tx_b, err_b, json!(2), json!({}));
-        peer_b.open.insert(
-            "file:///b.rs".into(),
-            OpenDoc {
-                msg: json!({"params":{"textDocument":{"uri":"file:///b.rs","version":4}}}),
-                synced: true,
-            },
-        );
-        peer_b.desynced.insert("file:///c.rs".into());
-        group.versions.insert("file:///a.rs".into(), json!(1));
-        group.versions.insert("file:///b.rs".into(), json!(4));
-        group.attach(1, peer_a);
-        group.attach(2, peer_b);
-
-        let mut via_changes = json!({"changes": {"file:///b.rs": []}});
-        assert!(!group.translate_edits(1, &mut via_changes));
-
-        let mut via_desynced = json!({"changes": {"file:///c.rs": []}});
-        assert!(!group.translate_edits(1, &mut via_desynced));
-
-        let mut via_doc_changes = json!({
-            "documentChanges": [
-                {"textDocument": {"uri": "file:///a.rs", "version": 1}, "edits": []},
-                {"textDocument": {"uri": "file:///b.rs", "version": null}, "edits": []}
-            ]
-        });
-        assert!(!group.translate_edits(1, &mut via_doc_changes));
-
-        let mut safe_edit = json!({"changes": {"file:///a.rs": [], "file:///closed.rs": []}});
-        assert!(group.translate_edits(1, &mut safe_edit));
-    }
-
-    #[test]
-    fn handshake_detach_recovers_headless() {
-        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(16);
-        let mut group = Group::new(
-            1,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 1,
-                params: json!({}),
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: None,
-            },
-        );
-        let _ = up_rx.try_recv().unwrap();
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
-        group.attach(7, Peer::new(tx, err_tx, json!(1), json!({})));
-        group.server(json!({"id": 0, "result": {"capabilities": {}}}));
-        assert!(!group.initialized);
-
-        let (wait_tx, mut wait_rx) = tokio::sync::oneshot::channel();
-        group.prepare(
-            crate::tools::Source {
-                server_name: "test".into(),
-                language_id: "rust".into(),
-                uri: "file:///a.rs".into(),
-                text: Arc::new("fn f() {}".into()),
-                group: 0,
-                revision: 0,
-                encoding: PositionEncoding::Utf16,
-            },
-            wait_tx,
-            false,
-        );
-        assert!(wait_rx.try_recv().is_err());
-
-        group.detach(7);
-        assert!(group.initialized);
-        let init_notif = up_rx.try_recv().unwrap();
-        assert_eq!(init_notif["method"], "initialized");
-        let src = wait_rx.try_recv().unwrap().unwrap();
-        assert_eq!(src.group, 1);
-
-        group.agent.last_used = Instant::now() - Duration::from_secs(700);
-        group.expire();
-        assert!(!group.agent.keep_warm);
-        assert!(!group.alive());
-    }
-
-    #[test]
-    fn rust_analyzer_outlines_wait_for_initialization_but_not_indexing() {
-        let (up_tx, _up_rx) = tokio::sync::mpsc::channel(8);
-        let mut group = Group::new(
-            2,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 2,
-                params: json!({}),
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: None,
-            },
-        );
-        let mk_src = || crate::tools::Source {
+    fn source(g: &Group, deadline: Option<Instant>) -> Source {
+        Source {
             server_name: "test".into(),
             language_id: "rust".into(),
-            uri: "file:///a.rs".into(),
-            text: Arc::new("fn f() {}".into()),
-            group: 0,
-            revision: 0,
+            uri: URI.into(),
+            text: Arc::default(),
+            group: g.gid,
+            revision: g.rev(),
             encoding: PositionEncoding::Utf16,
-        };
-        let prepare = |group: &mut Group, outline_only| {
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            group.prepare(mk_src(), tx, outline_only);
-            rx
-        };
-        drop(prepare(&mut group, false));
-        let mut outline = prepare(&mut group, true);
-        group.agent.expire_waiters_for_test();
-        group.tick();
-        let err = outline.try_recv().unwrap().err().unwrap();
-        assert_eq!(err.to_string(), "language server initialization timed out");
-
-        let mut semantic = prepare(&mut group, false);
-        let mut outline = prepare(&mut group, true);
-        group.server(json!({"id":0,"result":{"serverInfo":{"name":"rust-analyzer"}}}));
-        let busy = json!({"method":"experimental/serverStatus","params":{"quiescent":false}});
-        group.server(busy.clone());
-        group.flush();
-        outline.try_recv().unwrap().unwrap();
-        assert!(matches!(
-            semantic.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-
-        group.started -= Duration::from_secs(26);
-        group.server(busy);
-        group.flush();
-        let err = semantic.try_recv().unwrap().err().unwrap();
-        assert!(err.to_string().contains("workspace still indexing"));
-        prepare(&mut group, true).try_recv().unwrap().unwrap();
-
-        group.server(json!({"method":"experimental/serverStatus","params":{"quiescent":true}}));
-        prepare(&mut group, false).try_recv().unwrap().unwrap();
+            deadline,
+        }
     }
-
     #[test]
-    fn headless_registrations_replay_and_unadvertised_callbacks_handled_locally() {
-        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(16);
-        let headless_params = json!({
-            "capabilities": {
-                "experimental": {"serverStatusNotification": true},
-                "workspace": {"workspaceFolders": true, "configuration": true}
-            },
-            "workspaceFolders": [{"uri": "file:///repo", "name": "repo"}]
+    fn desync_and_replay() {
+        use PositionEncoding::*;
+        let (mut g, mut up, _rx) = group(true);
+        g.client(7, open("old"));
+        g.client(7, open("new"));
+        for m in ["didOpen", "didClose", "didOpen"] {
+            assert_eq!(next(&mut up)["method"], format!("textDocument/{m}"));
+        }
+        let bad = json!({"range":{},"text":"oops"});
+        g.client(7, change(json!([bad])));
+        assert!(g.peers[&7].desynced.contains(URI));
+        g.client(7, change(json!([bad,{"text":"fixed"}])));
+        let peer = g.migrate(7, change(json!([{"text":"latest"}])));
+        assert!(peer.desynced.is_empty());
+        g.result = None;
+        g.attach(7, peer, false);
+        assert!(g.transitioning() && g.peers[&7].open[URI]["text"] == "fixed");
+        g.reply(json!({"id":0,"result":{}}));
+        assert!(!g.transitioning() && g.peers[&7].open[URI]["text"] == "latest");
+        for (enc, col) in [(Utf8, 4), (Utf16, 2), (Utf32, 1)] {
+            let mut buf = json!("🦀!");
+            let c = json!([{"text":"?","range":{"start":{"line":0,"character":col},"end":{"line":0,"character":col+1}}}]);
+            update(&mut buf, &c, enc, true).unwrap();
+            assert_eq!(buf, "🦀?");
+        }
+    }
+    #[test]
+    fn edits_validate_ownership_and_revision() {
+        let (mut g, _up, mut rx) = group(true);
+        g.client(7, open("old"));
+        let e1 = json!({"changes":{(URI):[]}});
+        let e2 = json!({"documentChanges":[{"textDocument":{"uri":URI,"version":null}}]});
+        for edit in [e1, e2] {
+            g.client(7, json!({"method":"textDocument/rename","id":9}));
+            g.client(7, change(json!([{"text":"new"}])));
+            g.reply(json!({"id":g.next,"result":edit}));
+            assert_eq!(next(&mut rx)["error"]["code"], -32801);
+        }
+        let mut s = json!({"documentChanges":[{"textDocument":{"uri":URI,"version":3}}]});
+        assert_eq!(g.translate_edits(7, &mut s, g.rev()), Some(false));
+        s["documentChanges"][0]["textDocument"]["version"] = json!(4);
+        assert_eq!(g.translate_edits(7, &mut s, g.rev()), Some(true));
+        assert_eq!(s["documentChanges"][0]["textDocument"]["version"], 3);
+        g.attach(8, group(true).0.detach(7), false);
+        let mut res = json!({"documentChanges":[{"kind":"rename","oldUri":URI}]});
+        assert_eq!(g.apply_target(&res).unwrap().0, 7);
+        g.params = json!({"capabilities":{"workspace":{"applyEdit":true}}});
+        assert!(g.apply_target(&res).is_none());
+        assert_eq!(g.translate_edits(8, &mut res, g.rev()), Some(false));
+    }
+    #[test]
+    fn progress_routing_and_callbacks() {
+        assert!(validate_init(&json!({"method":"initialize","params":{},"id":null})).is_err());
+        let (mut g, mut up, mut rx) = group(false);
+        g.begin(json!({}), Some((7, json!("init"))));
+        let token = next(&mut up)["params"]["workDoneToken"].take();
+        let c = json!({"method":"window/workDoneProgress/cancel","params":{"token":"init"}});
+        g.client(7, c);
+        assert_eq!(next(&mut up)["params"]["token"], token);
+        g.reply(json!({"id":0,"result":{}}));
+        g.client(7, json!({"method":"initialized"}));
+        let _ = (next(&mut rx), next(&mut up));
+        for (key, exp) in [(token, "init"), (json!("mux/server"), "mux/server")] {
+            g.server(json!({"method":"$/progress","params":{"token":key,"value":{"kind":"end"}}}));
+            assert_eq!(next(&mut rx)["params"]["token"], exp);
+        }
+        let reg = json!({"id":3,"method":"client/registerCapability","params":{"registrations":[{"id":"r"}]}});
+        g.server(reg.clone());
+        assert!(g.registrations.is_empty());
+        g.client(7, error(next(&mut rx)["id"].take(), -1, "failed"));
+        assert!(g.registrations.is_empty());
+        g.server(reg.clone());
+        g.client(7, response(next(&mut rx)["id"].take(), Value::Null));
+        assert!(g.registrations.contains_key("r"));
+        for m in ["showMessageRequest", "showDocument"] {
+            g.server(json!({"id":m,"method":format!("window/{m}")}));
+        }
+        g.server(json!({"id":1,"method":"workspace/configuration"}));
+        assert_eq!(g.callbacks.values().filter(|c| c.1.is_none()).count(), 2);
+        g.client(7, json!({"method":"shutdown","id":0}));
+        assert!(g.callbacks.is_empty());
+        let rev = g.rev();
+        g.client(7, open("ignored"));
+        assert_eq!(g.rev(), rev);
+        g.detach(7);
+        g.registrations.clear();
+        g.server(reg);
+        assert!(g.registrations.contains_key("r"));
+    }
+    #[test]
+    fn indexing_deadlines_and_cross_group_staleness() {
+        let (mut g, _up, _rx) = group(false);
+        g.detach(7);
+        let mut exp = g.prepare(source(&g, Some(Instant::now())), false);
+        assert!(exp.try_recv().unwrap().is_err());
+        let mut out = g.prepare(source(&g, None), true);
+        let mut sem = g.prepare(source(&g, None), false);
+        g.reply(json!({"id":0,"result":{"serverInfo":{"name":"rust-analyzer"}}}));
+        g.server(json!({"method":"experimental/serverStatus","params":{"quiescent":false}}));
+        assert!(out.try_recv().unwrap().is_ok() && sem.try_recv().is_err());
+        g.warmup = Some((Instant::now(), true));
+        g.flush();
+        assert!(sem.try_recv().unwrap().is_err());
+        let (mut other, ..) = group(true);
+        other.revisions = g.revisions.clone();
+        let mut rx = g.query(Query {
+            method: "textDocument/hover",
+            params: json!({}),
+            source: source(&g, None),
+            timeout: None,
         });
-        let mut group = Group::new(
-            1,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 1,
-                params: headless_params,
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: None,
-            },
-        );
-        let _ = up_rx.try_recv().unwrap();
-        group.server(json!({"id": 0, "result": {"capabilities": {}}}));
-        let _ = up_rx.try_recv().unwrap();
-
-        group.server(json!({
-            "id": "reg-1",
-            "method": "client/registerCapability",
-            "params": {"registrations": [{"id": "r1", "method": "workspace/didChangeWatchedFiles"}]}
-        }));
-        let reg_ack = up_rx.try_recv().unwrap();
-        assert_eq!(reg_ack["id"], "reg-1");
-        assert!(group.registrations.contains_key("r1"));
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
-        group.attach(
-            9,
-            Peer::new(tx, err_tx, json!(1), json!({"capabilities": {}})),
-        );
-        let _ = rx.try_recv().unwrap();
-        group.client(9, json!({"method": "initialized", "params": {}}));
-        let replayed = rx.try_recv().unwrap();
-        assert_eq!(replayed["method"], "client/registerCapability");
-        assert_eq!(replayed["params"]["registrations"][0]["id"], "r1");
-
-        group.server(json!({
-            "id": "cfg-1",
-            "method": "workspace/configuration",
-            "params": {"items": [{"section": "a"}, {"section": "b"}]}
-        }));
-        assert!(rx.try_recv().is_err());
-        let cfg_reply = up_rx.try_recv().unwrap();
-        assert_eq!(cfg_reply["id"], "cfg-1");
-        assert_eq!(cfg_reply["result"], json!([null, null]));
+        other.client(7, open("changed"));
+        g.reply(json!({"id":g.next,"result":"stale"}));
+        assert_eq!(rx.try_recv().unwrap().unwrap_err().to_string(), CHANGED);
+        g.last_used -= Duration::from_secs(700);
+        assert!(!g.tick());
     }
-
     #[test]
-    fn upstream_overflow_absorbs_burst_and_drains_fifo() {
-        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(2);
-        let mut group = Group::new(
-            1,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 1,
-                params: json!({}),
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: None,
-            },
-        );
-        for i in 0..10 {
-            group.upstream(json!({"method": "test/n", "params": i}));
+    fn queue_and_request_limits() {
+        let (mut g, mut up, mut rx) = group(true);
+        (0..=1024).for_each(|id| g.client(7, json!({"id":id,"method":"test"})));
+        assert_eq!(next(&mut rx)["error"]["code"], -32803);
+        (1..=1024).for_each(|id| assert_eq!(next(&mut up)["id"], id));
+        g.client(7, json!({"method":"$/cancelRequest","params":{"id":0}}));
+        g.requests.get_mut(&1).unwrap().4 = Some(Instant::now() - Duration::from_secs(301));
+        assert!(g.tick());
+        assert_eq!(next(&mut rx)["error"]["code"], -32800);
+        for id in 0..270 {
+            g.server(json!({"method":"test","params":id}));
         }
-        assert!(!group.failed);
-        assert!(group.out_waiting.load(Ordering::Acquire));
-
-        let mut drained = vec![];
-        while drained.len() < 11 {
-            while let Ok(msg) = up_rx.try_recv() {
-                drained.push(msg);
-            }
-            group.drain_upstream();
-        }
-        assert!(!group.out_waiting.load(Ordering::Acquire));
-        let seq: Vec<_> = drained[1..]
-            .iter()
-            .map(|m| m["params"].as_i64().unwrap())
-            .collect();
-        assert_eq!(seq, (0..10).collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn pending_cap_and_cancelled_cleanup_bound_memory() {
-        let (up_tx, mut up_rx) = tokio::sync::mpsc::channel(2048);
-        let mut group = Group::new(
-            1,
-            up_tx,
-            GroupSpec {
-                command: vec!["lsp".into()],
-                pid: 1,
-                params: json!({}),
-                private: false,
-                workspace_root: PathBuf::from("."),
-                init_token: None,
-            },
-        );
-        let _ = up_rx.try_recv().unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(2048);
-        let (err_tx, _err_rx) = tokio::sync::mpsc::channel(8);
-        let mut peer = Peer::new(tx, err_tx, json!(1), json!({}));
-        peer.ready = true;
-        group.result = Some(json!({"capabilities": {}}));
-        group.initialized = true;
-        group.attach(7, peer);
-        let _ = rx.try_recv().unwrap();
-
-        for i in 0..MAX_PENDING_PER_PEER {
-            group.client(7, json!({"id": i, "method": "test/req", "params": {}}));
-        }
-        assert_eq!(group.requests.len(), MAX_PENDING_PER_PEER);
-        group.client(7, json!({"id": 99999, "method": "test/req", "params": {}}));
-        let rejected = rx.try_recv().unwrap();
-        assert_eq!(rejected["id"], 99999);
-        assert_eq!(rejected["error"]["code"], -32803);
-
-        group.client(7, json!({"method": "$/cancelRequest", "params": {"id": 0}}));
-        let first_key = *group.requests.keys().next().unwrap();
-        group.requests.get_mut(&first_key).unwrap().cancelled_at =
-            Some(Instant::now() - CANCELLED_PENDING_TTL - Duration::from_secs(1));
-        group.expire();
-        assert_eq!(group.requests.len(), MAX_PENDING_PER_PEER - 1);
-        let swept = rx.try_recv().unwrap();
-        assert_eq!(swept["id"], 0);
-        assert_eq!(swept["error"]["code"], -32800);
+        (0..270).for_each(|id| assert_eq!(next(&mut rx)["params"], id));
+        let (mut out, _rx) = Out::new(2);
+        out.1 = Arc::new(tokio::sync::Semaphore::new(3));
+        (0..2).for_each(|_| out.push(vec![0; 2]));
+        assert!(out.3);
     }
 }
