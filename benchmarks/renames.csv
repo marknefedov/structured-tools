@@ -1,0 +1,187 @@
+project,from,to,file,lines
+bevy,get_added_plugins,installed_plugins_of_type,crates/bevy_app/src/app.rs,596 1669 1677
+bevy,get_added_plugins,installed_plugins_of_type,crates/bevy_render/src/texture/mod.rs,61
+bevy,get_added_plugins,installed_plugins_of_type,examples/large_scenes/mipmap_generator/src/lib.rs,134
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_anti_alias/src/contrast_adaptive_sharpening/mod.rs,128
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_anti_alias/src/fxaa/mod.rs,93
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_anti_alias/src/smaa/mod.rs,359
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_anti_alias/src/taa/mod.rs,56
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_app/src/app.rs,1219 1230
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/blit/mod.rs,24
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/core_2d/mod.rs,59
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/core_3d/mod.rs,112
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/deferred/copy_lighting_id.rs,28
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/fullscreen_material.rs,60
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/lib.rs,61
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/mip_generation/mod.rs,330
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/oit/mod.rs,97
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/oit/resolve/mod.rs,45
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/prepass/background_motion_vectors.rs,101 108
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/skybox/mod.rs,45
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/tonemapping/mod.rs,96
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_core_pipeline/src/upscaling/mod.rs,20
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_dev_tools/src/infinite_grid.rs,62
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_dev_tools/src/render_debug.rs,87 98
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_extract/src/extract_component.rs,90
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_extract/src/extract_instances.rs,103
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_extract/src/extract_plugin.rs,234 253 288 439 442 449 470 505 526
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_extract/src/extract_resource.rs,50
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_gizmos_render/src/lib.rs,100
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_gizmos_render/src/pipeline_2d.rs,41
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_gizmos_render/src/pipeline_3d.rs,40
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/atmosphere/mod.rs,122 128
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/cluster/gpu.rs,137
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/contact_shadows.rs,105
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/decal/clustered.rs,183
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/deferred/mod.rs,100
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/diagnostic.rs,68
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/lib.rs,295 326 351 356 435
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/light_probe/generate.rs,108 136
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/light_probe/mod.rs,383
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/lightmap/mod.rs,187
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/material.rs,374 460
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/medium.rs,30
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/meshlet/mod.rs,157
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/prepass/mod.rs,86 148
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/render/fog.rs,133
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/render/gpu_preprocess.rs,503
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/render/mesh.rs,195 236
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/ssao/mod.rs,57
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/ssr/mod.rs,199
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/transmission/mod.rs,32
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/volumetric_fog/mod.rs,73
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_pbr/src/wireframe.rs,127
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_post_process/src/auto_exposure/mod.rs,62
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_post_process/src/bloom/mod.rs,55
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_post_process/src/dof/mod.rs,225
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_post_process/src/effect_stack/mod.rs,151
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_post_process/src/motion_blur/mod.rs,159
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_post_process/src/msaa_writeback.rs,25
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_remote/src/http.rs,151
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_remote/src/lib.rs,1215
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/batching/gpu_preprocessing.rs,64 99
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/camera.rs,88
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/diagnostic/erased_render_asset_diagnostic_plugin.rs,43
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/diagnostic/mesh_allocator_diagnostic_plugin.rs,50
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/diagnostic/mod.rs,72 78
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/diagnostic/render_asset_diagnostic_plugin.rs,39
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/erased_render_asset.rs,124
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/globals.rs,19
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/gpu_readback.rs,61
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/lib.rs,431
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/material_bind_groups.rs,530
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/mesh/allocator.rs,199 214
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/mesh/mod.rs,49 76
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/render_asset.rs,137
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/render_phase/mod.rs,1627 1748
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/render_resource/sparse_buffer_vec.rs,53
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/storage.rs,39
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/texture/mod.rs,35 65
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/uniform.rs,43
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/view/mod.rs,187 225
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/view/visibility/range.rs,47
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/view/window/mod.rs,56
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_render/src/view/window/screenshot.rs,481
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_sprite_render/src/lib.rs,77
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_sprite_render/src/mesh2d/material.rs,295 354
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_sprite_render/src/mesh2d/mesh.rs,90
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_sprite_render/src/mesh2d/wireframe2d.rs,110
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_ui_render/src/blur.rs,221
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_ui_render/src/box_shadow.rs,50
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_ui_render/src/gradient.rs,49
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_ui_render/src/lib.rs,238
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_ui_render/src/ui_material_pipeline.rs,61
+bevy,get_sub_app_mut,try_sub_app_mut,crates/bevy_ui_render/src/ui_texture_slice_pipeline.rs,43
+bevy,get_sub_app_mut,try_sub_app_mut,examples/2d/dynamic_mip_generation.rs,241
+bevy,get_sub_app_mut,try_sub_app_mut,examples/2d/mesh2d_manual.rs,328
+bevy,get_sub_app_mut,try_sub_app_mut,examples/3d/occlusion_culling.rs,221
+bevy,get_sub_app_mut,try_sub_app_mut,examples/ecs/extraction.rs,61
+bevy,get_sub_app_mut,try_sub_app_mut,examples/shader/gpu_readback.rs,46
+bevy,get_sub_app_mut,try_sub_app_mut,examples/shader_advanced/compute_mesh.rs,52 63
+bevy,get_sub_app_mut,try_sub_app_mut,examples/shader_advanced/custom_post_processing.rs,58
+bevy,get_sub_app_mut,try_sub_app_mut,examples/shader_advanced/custom_render_phase.rs,142
+bevy,get_sub_app_mut,try_sub_app_mut,examples/shader_advanced/deferred_raymarch.rs,93
+bevy,get_sub_app_mut,try_sub_app_mut,examples/shader_advanced/manual_material.rs,62
+bevy,get_sub_app_mut,try_sub_app_mut,examples/shader_advanced/mesh_shader_intro.rs,114
+bevy,get_sub_app_mut,try_sub_app_mut,examples/shader_advanced/render_depth_to_texture.rs,114
+bevy,get_sub_app_mut,try_sub_app_mut,examples/shader_advanced/specialized_mesh_pipeline.rs,132
+bevy,get_sub_app_mut,try_sub_app_mut,examples/shader_advanced/texture_binding_array.rs,47
+bevy,get_sub_app_mut,try_sub_app_mut,examples/stress_tests/many_lights.rs,154
+bevy,init_schedule,ensure_schedule,crates/bevy_animation/src/lib.rs,1344
+bevy,init_schedule,ensure_schedule,crates/bevy_app/src/app.rs,1264
+bevy,init_schedule,ensure_schedule,crates/bevy_remote/src/lib.rs,1166
+bevy,init_schedule,ensure_schedule,examples/showcase/stepping.rs,43
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_app/src/app.rs,570 1654 1668 1676 2051
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_asset/src/io/web.rs,75
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_dev_tools/src/ci_testing/mod.rs,60 66
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_dev_tools/src/fps_overlay.rs,71 75
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_dev_tools/src/frame_time_graph/mod.rs,37
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_feathers/src/lib.rs,71
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_gizmos_render/src/lib.rs,111 117
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_input_focus/src/tab_navigation.rs,380
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_inspector/src/details_panel/tests/mod.rs,668
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_inspector/src/lib.rs,463 469 472 475
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_inspector/src/outline.rs,47
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_internal/src/default_plugins.rs,134 135 148 149
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_sprite/src/lib.rs,68
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_sprite_render/src/lib.rs,63
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_text/src/lib.rs,118
+bevy,is_plugin_added,has_installed_plugin,crates/bevy_winit/src/cursor/mod.rs,29
+django,_strip_once,_strip_single_pass,django/utils/html.py,206 229
+django,avoid_wrapping,prevent_line_wrap,django/template/defaultfilters.py,16 910 940
+django,avoid_wrapping,prevent_line_wrap,django/utils/html.py,509
+django,avoid_wrapping,prevent_line_wrap,django/utils/timesince.py,4 79 121 130
+django,smart_urlquote,quote_url_safely,django/contrib/admin/widgets.py,16 426
+django,smart_urlquote,quote_url_safely,django/utils/html.py,244 361 381
+django,smart_urlquote,quote_url_safely,tests/utils_tests/test_html.py,21 370
+django,strip_spaces_between_tags,trim_intertag_spaces,django/template/defaulttags.py,454 456
+django,strip_spaces_between_tags,trim_intertag_spaces,django/utils/html.py,239
+django,strip_spaces_between_tags,trim_intertag_spaces,tests/utils_tests/test_html.py,22 228 229 239 240
+gin,filterFlags,stripContentFlags,context.go,1067
+gin,filterFlags,stripContentFlags,utils.go,92
+gin,filterFlags,stripContentFlags,utils_test.go,83 86
+gin,joinPaths,joinRoutePaths,routergroup.go,291
+gin,joinPaths,joinRoutePaths,utils.go,136
+gin,joinPaths,joinRoutePaths,utils_test.go,103 104 105 106 107 108 109 110 111 112
+gin,nameOfFunction,functionDisplayName,context.go,159 170
+gin,nameOfFunction,functionDisplayName,debug.go,35
+gin,nameOfFunction,functionDisplayName,gin.go,489
+gin,nameOfFunction,functionDisplayName,utils.go,132
+gin,nameOfFunction,functionDisplayName,utils_test.go,94
+gin,resolveAddress,resolveListenAddress,gin.go,638
+gin,resolveAddress,resolveListenAddress,utils.go,148
+rust-analyzer,is_editable_crate,can_edit_crate,crates/ide-assists/src/handlers/generate_function.rs,9 76 154
+rust-analyzer,is_editable_crate,can_edit_crate,crates/ide-completion/src/context.rs,16 763
+rust-analyzer,is_editable_crate,can_edit_crate,crates/ide-db/src/helpers.rs,135
+rust-analyzer,is_editable_crate,can_edit_crate,crates/ide-diagnostics/src/handlers/no_such_field.rs,5 91
+rust-analyzer,is_editable_crate,can_edit_crate,crates/ide-diagnostics/src/handlers/unresolved_field.rs,6 86
+rust-analyzer,mod_path_to_ast,module_path_syntax,crates/ide-assists/src/handlers/auto_import.rs,7 131 151
+rust-analyzer,mod_path_to_ast,module_path_syntax,crates/ide-db/src/helpers.rs,39
+rust-analyzer,mod_path_to_ast,module_path_syntax,crates/ide-diagnostics/src/handlers/json_is_not_rust.rs,8 174 185
+rust-analyzer,mod_path_to_ast,module_path_syntax,crates/ide-diagnostics/src/handlers/missing_fields.rs,159
+rust-analyzer,next_non_trivia_token,following_code_token,crates/ide-assists/src/handlers/convert_named_struct_to_tuple_struct.rs,5 271 277
+rust-analyzer,next_non_trivia_token,following_code_token,crates/ide-assists/src/handlers/convert_tuple_struct_to_named_struct.rs,9 315 334
+rust-analyzer,next_non_trivia_token,following_code_token,crates/ide-completion/src/completions/record.rs,6 106
+rust-analyzer,next_non_trivia_token,following_code_token,crates/syntax/src/algo.rs,136
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide-db/src/helpers.rs,28
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/call_hierarchy.rs,9 107
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/doc_links.rs,23 154
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/expand_macro.rs,3 33
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/goto_definition.rs,18 66
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/goto_implementation.rs,5 33
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/goto_type_definition.rs,2 24
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/highlight_related.rs,8 67
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/hover.rs,14 167
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/moniker.rs,11 149
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/move_item.rs,6 35
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/references.rs,25 451
+rust-analyzer,pick_best_token,choose_ranked_token,crates/ide/src/view_memory_layout.rs,7 88
+typescript,getNormalizedAbsolutePathWithoutRoot,getNormalizedRootlessAbsolutePath,src/compiler/path.ts,757
+typescript,getNormalizedAbsolutePathWithoutRoot,getNormalizedRootlessAbsolutePath,src/compiler/program.ts,131 3611 3612
+typescript,getPathWithoutRoot,getPathExcludingRoot,src/compiler/path.ts,751 758
+typescript,isDiskPathRoot,isDiskRootOnly,src/compiler/path.ts,69
+typescript,isDiskPathRoot,isDiskRootOnly,src/compiler/resolutionCache.ts,38 496 1611
+typescript,isDiskPathRoot,isDiskRootOnly,src/harness/vpathUtil.ts,7
+typescript,reducePathComponents,collapsePathComponents,src/compiler/path.ts,538 623 908 909 977 978 1011 1012
+typescript,reducePathComponents,collapsePathComponents,src/harness/vpathUtil.ts,14
+typescript,reducePathComponents,collapsePathComponents,src/testRunner/unittests/paths.ts,219 220 221 222 223 224 225 226 227 228 229 230 231 232

@@ -496,7 +496,11 @@ pub fn server() {
                 let edit = if exists("changes") {
                     json!({"changes":{(target.unwrap()):edits}})
                 } else {
-                    let version = target.is_none().then(|| &doc["version"]);
+                    let version = if exists("version-zero") {
+                        Some(json!(0))
+                    } else {
+                        target.is_none().then(|| doc["version"].clone())
+                    };
                     json!({"documentChanges":[{"textDocument":{"uri":target.as_deref().unwrap_or(uri),"version":version},"edits":edits}]})
                 };
                 if p["newName"] == "delayed" {

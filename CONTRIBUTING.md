@@ -22,9 +22,12 @@ a specific build with the same driver.
 | [Unit tests](src/) | LSP framing, URIs, position encodings, buffer replay, symbol resolution, edit validation and shim classification |
 | [Integration tests](tests/integration.rs) | Editor and MCP sharing, tools, guarded edits, project isolation, broker recovery, shim ownership and passthrough |
 
-[CI](.github/workflows/ci.yml) tests pull requests on Windows x64 and Linux x64
-with stable Rust and [mr-boxington](https://github.com/jdx/mr-boxington).
-Pushes to `master` and manual runs also test Linux ARM64 and macOS ARM64.
+For optional tests with installed language servers and pinned repositories,
+see [language server checks](docs/benchmarks.md#language-server-checks).
+
+[CI](.github/workflows/ci.yml) tests pull requests, pushes to `master` and
+manual runs on Windows x64, Linux x64, Linux ARM64 and macOS ARM64 with
+stable Rust and [mr-boxington](https://github.com/jdx/mr-boxington).
 
 ## Publish a release
 

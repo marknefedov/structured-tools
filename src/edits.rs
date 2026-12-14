@@ -15,6 +15,7 @@ pub async fn structural(p: &Pool, src: &Source, name: &str, sym: &V, a: &V, lock
         ensure!(key == src.uri, "symbol belongs to another file");
     }
     let started = Time::now();
+    let mut kind = Kind::Structural;
     let content = if name == "safe_delete_symbol" {
         let selection = &sym["selectionRange"];
         let named = symbols::contains(&range, selection);
@@ -31,6 +32,12 @@ pub async fn structural(p: &Pool, src: &Source, name: &str, sym: &V, a: &V, lock
             declaration |= symbols::intersects(selection, &r["range"]);
         }
         ensure!(declaration, "server did not confirm the declaration");
+        let offset = |key: &str| src.encoding.offset(&src.text, &selection[key]);
+        let ident = offset("start")
+            .zip(offset("end"))
+            .and_then(|(start, end)| src.text.get(start..end))
+            .ok_or("invalid deletion selection")?;
+        kind = Kind::Delete(ident.to_owned());
         ""
     } else {
         match name {
@@ -41,9 +48,16 @@ pub async fn structural(p: &Pool, src: &Source, name: &str, sym: &V, a: &V, lock
         string(a, "content")?
     };
     let edit = json!({"changes":{(src.uri.clone()):[{"range":range,"newText":content}]}});
-    apply(p, src, edit, a["dry_run"] == true, started, 0, lock).await
+    let mut plan = plan(p, src, edit, a["dry_run"] == true, started, 0, lock)?;
+    plan.kind = kind;
+    p.apply(plan).await
 }
-fn transform(text: &str, edits: &V, enc: PositionEncoding) -> Result<String> {
+fn transform(
+    text: &str,
+    edits: &V,
+    enc: PositionEncoding,
+    exact: Option<&Rename>,
+) -> Result<String> {
     let mut changes = vec![];
     for e in edits.as_array().ok_or("expected text edits")? {
         let plain = e["annotationId"].is_null();
@@ -54,6 +68,15 @@ fn transform(text: &str, edits: &V, enc: PositionEncoding) -> Result<String> {
         let ordered = symbols::coord(a) <= symbols::coord(b);
         ensure!(ordered && start <= end, "reversed edit");
         let new = e["newText"].as_str().ok_or("missing newText")?;
+        if let Some(rename) = exact {
+            let word = |c: char| c == '_' || c.is_alphanumeric();
+            let matches = !rename.old.is_empty()
+                && text[start..end] == rename.old
+                && new == rename.new
+                && !text[..start].ends_with(word)
+                && !text[end..].starts_with(word);
+            ensure!(matches, "unverified gopls rename range");
+        }
         changes.push((start, end, new));
     }
     changes.sort_by_key(|&(a, b, _)| (a, b));
@@ -139,10 +162,21 @@ impl Staged {
         Ok(())
     }
 }
+pub struct Rename {
+    pub old: String,
+    pub new: String,
+    pub verify: bool,
+}
+pub enum Kind {
+    Structural,
+    Delete(String),
+    Rename(Rename),
+}
 pub struct Plan {
     pub source: Source,
     pub changes: Vec<Change>,
     pub preview: bool,
+    pub kind: Kind,
     pub guard: Guard,
     pub started: Time,
 }
@@ -155,7 +189,7 @@ pub struct Change {
     pub before: String,
     pub after: String,
 }
-pub async fn apply(p: &Pool, src: &Source, ws: V, dry: bool, at: Time, v: i64, g: Guard) -> Reply {
+pub fn plan(p: &Pool, src: &Source, ws: V, dry: bool, at: Time, v: i64, g: Guard) -> Result<Plan> {
     let (mut paths, mut changes) = (HashSet::new(), vec![]);
     let mut add = |uri: &str, edits: V, version: V| -> Result<()> {
         let path = uri_path(&p.root, uri)?;
@@ -190,22 +224,38 @@ pub async fn apply(p: &Pool, src: &Source, ws: V, dry: bool, at: Time, v: i64, g
         }
     }
     ensure!(!changes.is_empty(), "no files to edit");
-    p.apply(Plan {
+    Ok(Plan {
+        kind: Kind::Structural,
         source: src.clone(),
         changes,
         started: at,
         preview: dry,
         guard: g,
     })
-    .await
 }
 impl Plan {
+    pub fn review(&self, root: &Path) -> Result<Option<V>> {
+        match &self.kind {
+            Kind::Rename(r) if r.verify => Ok(crate::review::edits(root, self, &r.old)),
+            Kind::Delete(name) => {
+                // Incomplete workspace indexes can return just the declaration.
+                // A text match can veto a deletion, never authorize one.
+                if let Some(report) = crate::review::edits(root, self, name) {
+                    return Err(format!("cannot verify deletion, review possible references or incomplete scan: {report}").into());
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub fn validate(&mut self, open: &[Option<V>], get: impl Fn(&str) -> Option<i64>) -> Reply {
         ensure!(open.len() == self.changes.len(), "open document mismatch");
         let mut documents = vec![];
         for (c, doc) in self.changes.iter_mut().zip(open) {
             let source = c.uri == self.source.uri;
             let mut v = V::Null;
+            let mut exact = None;
             c.before = if let Some(doc) = doc {
                 v = json!(get(&c.uri));
                 let valid = c.version.is_null() || c.version == v;
@@ -213,7 +263,19 @@ impl Plan {
                 doc["text"].as_str().ok_or("missing editor text")?.into()
             } else {
                 if !source {
-                    ensure!(c.version.is_null(), "unverified document version");
+                    // gopls sends version 0 for closed files. Only accept
+                    // literal identifier replacements on a fresh snapshot.
+                    if self.source.server_name == "gopls"
+                        && c.version == 0
+                        && c.path.extension().is_some_and(|ext| ext == "go")
+                        && let Kind::Rename(rename) = &self.kind
+                    {
+                        exact = Some(rename);
+                    }
+                    ensure!(
+                        c.version.is_null() || exact.is_some(),
+                        "unverified document version"
+                    );
                     let fresh = c.path.metadata()?.modified()? <= self.started;
                     ensure!(fresh, "rename target changed during query");
                 }
@@ -221,7 +283,7 @@ impl Plan {
             };
             let current = !source || c.before == *self.source.text;
             ensure!(current, "source changed during query");
-            c.after = transform(&c.before, &c.edits, self.source.encoding)?;
+            c.after = transform(&c.before, &c.edits, self.source.encoding, exact)?;
             documents.push(json!({"textDocument":{"uri":c.uri,"version":v},"edits":c.edits}));
         }
         Ok(json!({"documentChanges":documents}))
@@ -242,10 +304,23 @@ impl Plan {
 #[test]
 fn edit_validation() {
     let edit = |a, b| json!({"range":{"start":{"line":0,"character":a},"end":{"line":0,"character":b}},"newText":"x"});
-    let apply = |edits| transform("🦀ab\r\n", &edits, PositionEncoding::Utf16);
+    let apply = |edits| transform("🦀ab\r\n", &edits, PositionEncoding::Utf16, None);
     assert_eq!(apply(json!([edit(3, 4), edit(0, 2)])).unwrap(), "xax\r\n");
     assert!(apply(json!([edit(0, 3), edit(2, 4)])).is_err());
     assert!(apply(json!([edit(10, 5)])).is_err());
+    let rename = Rename {
+        old: "foo".into(),
+        new: "x".into(),
+        verify: false,
+    };
+    let exact =
+        |text, edit: V| transform(text, &json!([edit]), PositionEncoding::Utf16, Some(&rename));
+    assert_eq!(exact("foo()", edit(0, 3)).unwrap(), "x()");
+    assert!(exact("foobar()", edit(0, 3)).is_err());
+    assert!(exact("bar()", edit(0, 3)).is_err());
+    let mut wrong = edit(0, 3);
+    wrong["newText"] = json!("y");
+    assert!(exact("foo()", wrong).is_err());
     let mut annotated = edit(0, 2);
     annotated["annotationId"] = json!("a");
     assert!(apply(json!([annotated])).is_err());

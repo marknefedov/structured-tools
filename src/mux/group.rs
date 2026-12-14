@@ -164,6 +164,8 @@ pub(super) struct Group {
     reads: HashMap<Id, Read>,
     started: Instant,
     warmup: Option<(Instant, bool)>,
+    quiescent: Option<bool>,
+    health: Option<String>,
 }
 impl Group {
     pub fn new(gid: Id, out: Out, cmd: Vec<OsString>, pid: u32, root: PathBuf, rev: Rev) -> Self {
@@ -187,6 +189,8 @@ impl Group {
             name: None,
             role: None,
             warmup: None,
+            quiescent: None,
+            health: None,
             peers: BTreeMap::new(),
             requests: BTreeMap::new(),
             registrations: BTreeMap::new(),
@@ -246,9 +250,16 @@ impl Group {
         PositionEncoding::from_capabilities(self.result.as_ref())
     }
     pub fn status(&self) -> Value {
-        json!({"pid":self.pid,"server":self.server_name(),"executable":simplified(Path::new(&self.command[0])),
+        let mut status = json!({"pid":self.pid,"server":self.server_name(),"executable":simplified(Path::new(&self.command[0])),
             "root":simplified(&self.workspace_root),"editors":self.peers.len(),"encoding":self.encoding().as_str(),
-            "private":self.private,"open_documents":self.versions.len()})
+            "private":self.private,"open_documents":self.versions.len()});
+        if let Some(ready) = self.quiescent {
+            status["indexing"] = json!(!ready);
+        }
+        if let Some(health) = &self.health {
+            status["health"] = json!(health);
+        }
+        status
     }
     pub fn covers(&self, path: &Path) -> bool {
         let has = |u| local(u).is_some_and(|p| path.starts_with(p));
@@ -583,9 +594,26 @@ impl Group {
                 }
             }
         } else {
-            if msg["method"] == "experimental/serverStatus" && self.warmup.is_some() {
-                let idx = msg["params"]["quiescent"] == false;
-                self.warmup = idx.then(|| (self.started + Duration::from_secs(25), true));
+            if msg["method"] == "experimental/serverStatus" {
+                let params = &msg["params"];
+                if let Some(health) = params["health"].as_str() {
+                    self.health = Some(health.to_owned());
+                }
+                if let Some(ready) = params["quiescent"].as_bool() {
+                    // A workspace reload after initial startup can invalidate
+                    // the index too. Repeated busy events must not reset the deadline.
+                    if ready {
+                        self.warmup = None;
+                    } else if self.quiescent != Some(false) {
+                        let since = if self.quiescent.is_none() {
+                            self.started
+                        } else {
+                            Instant::now()
+                        };
+                        self.warmup = Some((since + Duration::from_secs(25), true));
+                    }
+                    self.quiescent = Some(ready);
+                }
             }
             let no_res = self.result.is_none();
             let ok = |p: &&mut Peer| !p.shutdown && (p.ready || no_res);
@@ -1201,6 +1229,18 @@ mod tests {
         g.warmup = Some((Instant::now(), true));
         g.flush();
         assert!(sem.try_recv().unwrap().is_err());
+        let status = |ready| json!({"method":"experimental/serverStatus","params":{"quiescent":ready,"health":"ok"}});
+        g.server(status(true));
+        assert_eq!(g.status()["indexing"], false);
+        g.server(status(false));
+        let mut retry = g.prepare(source(&g, None), false);
+        let deadline = g.warmup;
+        g.server(status(false));
+        assert_eq!(g.warmup, deadline);
+        assert!(retry.try_recv().is_err());
+        assert_eq!(g.status()["indexing"], true);
+        g.server(status(true));
+        assert!(retry.try_recv().unwrap().is_ok());
         let (mut other, ..) = group(true);
         other.revisions = g.revisions.clone();
         let mut rx = g.query(Query {

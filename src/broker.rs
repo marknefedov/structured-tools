@@ -9,6 +9,7 @@ use std::{env, ffi::OsString, fs, net::TcpStream, thread};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 const LOCAL: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
+pub const MAX_KEEP_WARM: u64 = 3600;
 const HELLO: Duration = Duration::from_secs(2);
 const MAX_LINE: u64 = MAX_FRAME_BYTES as u64 + 1;
 fn endpoint(root: &Path) -> Result<PathBuf> {
@@ -29,7 +30,7 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
     #[cfg(not(unix))]
     fs::create_dir_all(&dir)?;
     let mut h = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(&(root, VERSION, 5), &mut h);
+    std::hash::Hash::hash(&(root, VERSION, 6), &mut h);
     Ok(dir.join(format!("{:016x}.addr", std::hash::Hasher::finish(&h))))
 }
 fn connect(path: &Path) -> Result<TcpStream> {
@@ -193,14 +194,31 @@ pub async fn serve(root: PathBuf) -> Result<()> {
         fs::rename(tmp, &path)?;
         let hub = crate::mux::Hub::new(root.clone(), reg);
         let (pool, mut clients) = (Pool::new(root, hub.handle()), tokio::task::JoinSet::new());
+        // Each authenticated agent can request a bounded grace period on
+        // disconnect. A probe or editor cannot extend another agent's lease.
+        let mut until = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut first = true;
         loop {
             tokio::select! {
                 inc = listener.accept(), if clients.len() < 64 => match inc {
-                    Ok((s, _)) => { clients.spawn(session(s, pool.clone(), rec)); }
+                    Ok((s, _)) => {
+                        let pool = pool.clone();
+                        clients.spawn(async move {
+                            let mut grace = Duration::ZERO;
+                            let _ = session(s, pool, rec, &mut grace).await;
+                            tokio::time::Instant::now() + grace
+                        });
+                    }
                     Err(e) => { let _ = writeln!(std::io::stderr(), "broker accept error: {e}"); tokio::time::sleep(Duration::from_millis(50)).await; }
                 },
-                _ = clients.join_next(), if !clients.is_empty() => if clients.is_empty() { break; },
-                _ = tokio::time::sleep(Duration::from_secs(5)), if clients.is_empty() => break,
+                done = clients.join_next(), if !clients.is_empty() => {
+                    let now = tokio::time::Instant::now();
+                    let deadline = done.and_then(|r| r.ok()).unwrap_or(now);
+                    until = if first { deadline } else { until.max(deadline) };
+                    first = false;
+                    if clients.is_empty() && until <= now { break; }
+                },
+                _ = tokio::time::sleep_until(until), if clients.is_empty() => break,
             }
         }
         let _ = fs::remove_file(&path);
@@ -212,7 +230,12 @@ pub async fn serve(root: PathBuf) -> Result<()> {
     cleanup(&path, lease);
     res
 }
-async fn session(mut conn: tokio::net::TcpStream, pool: Pool, rec: [u8; 34]) -> Result<()> {
+async fn session(
+    mut conn: tokio::net::TcpStream,
+    pool: Pool,
+    rec: [u8; 34],
+    grace: &mut Duration,
+) -> Result<()> {
     conn.set_nodelay(true)?;
     let cmd: Vec<OsString> = tokio::time::timeout(HELLO, async {
         let mut proof = [0; 16];
@@ -235,12 +258,19 @@ async fn session(mut conn: tokio::net::TcpStream, pool: Pool, rec: [u8; 34]) -> 
     while (&mut stream).take(MAX_LINE).read_line(&mut line).await? > 0 {
         let ok = line.len() <= MAX_FRAME_BYTES && line.ends_with('\n');
         ensure!(ok, "invalid call");
-        let call = serde_json::from_str(&line)?;
+        let call: Value = serde_json::from_str(&line)?;
+        let secs = call["keep_warm_secs"]
+            .as_u64()
+            .unwrap_or(0)
+            .min(MAX_KEEP_WARM);
         line.clear();
         let reply = tokio::select! {
             _ = stream.fill_buf() => return Ok(()),
             res = tools::run(&pool, call) => res.map_or_else(|e| json!({"error": e.to_string()}), |d| json!({"result": d})),
         };
+        if reply.get("result").is_some() && secs > 0 {
+            *grace = Duration::from_secs(secs);
+        }
         let bytes = format!("{reply}\n");
         tokio::time::timeout(Duration::from_secs(15), stream.write_all(bytes.as_bytes())).await??;
     }

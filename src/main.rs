@@ -11,6 +11,7 @@ mod edits;
 mod lsp;
 mod mux;
 mod registry;
+mod review;
 mod shim;
 mod symbols;
 mod tools;
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, process::ExitCode};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
+const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools --agent\nStart MCP with on-demand tools and 120 seconds of broker reuse between agents.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct Error(String);
@@ -69,9 +70,10 @@ fn serve_broker(root: &std::ffi::OsStr) -> Result<()> {
 }
 fn run(args: &[std::ffi::OsString]) -> Result<()> {
     let Some((first, rest)) = args.split_first() else {
-        return run_mcp();
+        return run_mcp(false);
     };
     match (first.to_str(), rest) {
+        (Some("--agent"), []) => return run_mcp(true),
         (Some("shim"), _) => return shim::run_cli(rest),
         (Some("lsp"), [d, c @ ..]) if d == "--" && !c.is_empty() => return mux::proxy(c.to_vec()),
         (Some("lsp"), _) => return Err("expected lsp -- SERVER [ARGS...]".into()),
@@ -102,14 +104,20 @@ struct McpSession {
     next_server_req: u64,
     idle_ttl: Option<Duration>,
     max_projects: usize,
+    catalog: tools::Catalog,
+    keep_warm_secs: u64,
 }
 impl McpSession {
-    fn open() -> Result<Self> {
+    fn open(agent: bool) -> Result<Self> {
         let env_u64 = |k| env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
         let idle = env_u64("STRUCTURED_TOOLS_IDLE_SECS").unwrap_or(600);
         Ok(Self {
             cwd: env::current_dir()?.canonicalize()?,
             home: registry::user_home(),
+            catalog: tools::Catalog::new(agent),
+            keep_warm_secs: env_u64("STRUCTURED_TOOLS_KEEP_WARM_SECS")
+                .unwrap_or(if agent { 120 } else { 0 })
+                .min(broker::MAX_KEEP_WARM),
             idle_ttl: (idle > 0).then(|| Duration::from_secs(idle)),
             max_projects: env_u64("STRUCTURED_TOOLS_MAX_PROJECTS").unwrap_or(8).max(1) as usize,
             ..Default::default()
@@ -129,7 +137,7 @@ impl McpSession {
             self.clients.retain(|_, (_, t)| t.elapsed() < ttl);
         }
     }
-    fn call_broker(&mut self, root: &PathBuf, params: &Value) -> Result<(Value, bool)> {
+    fn call_broker(&mut self, root: &PathBuf, params: Value) -> Result<(Value, bool)> {
         if !self.clients.contains_key(root) {
             self.evict_idle();
             if self.clients.len() >= self.max_projects {
@@ -141,7 +149,11 @@ impl McpSession {
         }
         let (client, last) = self.clients.get_mut(root).unwrap();
         *last = Instant::now();
-        let res = client.call_or_reconnect(params);
+        let mut call = params;
+        if self.keep_warm_secs > 0 && call["name"] != "status" {
+            call["keep_warm_secs"] = json!(self.keep_warm_secs);
+        }
+        let res = client.call_or_reconnect(&call);
         if res.is_ok() {
             self.clients.get_mut(root).unwrap().1 = Instant::now();
         } else {
@@ -154,6 +166,7 @@ impl McpSession {
         let has_abs = |s: &str| normalize_path(s).is_ok_and(|p| p.is_absolute());
         matches!(self.roots, Roots::Pending(Some(_)))
             && msg["method"] == "tools/call"
+            && msg["params"]["name"] != "load_tool"
             && !args["root"].as_str().is_some_and(|s| !s.is_empty())
             && !args["path"].as_str().is_some_and(has_abs)
     }
@@ -177,13 +190,23 @@ impl McpSession {
         let bad = !roots.is_empty() && next.is_empty();
         self.roots = if bad { Failed } else { Resolved(next) };
     }
-    fn run_tool(&mut self, params: &Value) -> Result<(Value, bool)> {
+    fn run_tool(&mut self, params: &Value) -> Result<(Value, bool, Option<Value>)> {
         self.evict_idle();
         let name = params["name"].as_str().unwrap_or_default();
         let av = &params["arguments"];
         let ok = av.is_null() || av.is_object();
         ensure!(ok, "arguments must be an object");
         let compact = tools::compact_output(name, av)?;
+        let verify = match av.get("verify") {
+            Some(val) => {
+                ensure!(
+                    matches!(name, "incoming_calls" | "rename_symbol" | "rename_preview"),
+                    "{name} does not support verify"
+                );
+                val.as_bool().ok_or("expected boolean verify")?
+            }
+            None => true,
+        };
         let mut args = av.as_object().cloned().unwrap_or_default();
         args.remove("format");
         fn nonempty<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
@@ -203,7 +226,7 @@ impl McpSession {
         }
         let raw_path = args.get("path").map(|v| nonempty(v, "path")).transpose()?;
         if name == "status" && explicit.is_none() && raw_path.is_none() {
-            return Ok((self.global_status(), false));
+            return Ok((self.global_status(), false, None));
         }
         let (target_root, rewritten) = self.resolve(raw_path, explicit)?;
         if name == "status" {
@@ -213,18 +236,35 @@ impl McpSession {
         }
         // Keep the broker's reply stable for clients sharing a language server.
         let (mut data, failed) =
-            self.call_broker(&target_root, &json!({"name": name, "arguments": args}))?;
-        if compact && !failed {
+            self.call_broker(&target_root, json!({"name": name, "arguments": args}))?;
+        let mut review = None;
+        if !failed && name == "incoming_calls" {
+            let lines = symbols::compact_incoming_calls(&target_root, &data);
+            if verify
+                && let Ok(lines) = &lines
+                && let Some(path) = av["path"].as_str()
+            {
+                review = review::calls(&target_root, Path::new(path), &data[0]["item"], lines);
+            }
+            if compact {
+                data = lines?;
+            }
+        } else if !failed && matches!(name, "rename_preview" | "rename_symbol") {
+            if let Some(obj) = data.as_object_mut() {
+                review = obj.remove("review");
+                if compact && let Some(Value::Array(files)) = obj.remove("files") {
+                    obj.insert("file_count".into(), json!(files.len()));
+                }
+            }
+        } else if compact && !failed {
             if name == "read_symbol" {
                 let symbol = data.as_object_mut().ok_or("invalid symbol reply")?;
                 symbol.retain(|key, _| key == "source");
-            } else if name == "incoming_calls" {
-                data = symbols::compact_incoming_calls(&target_root, &data)?;
             } else {
                 data = symbols::compact_references(&target_root, &data)?;
             }
         }
-        Ok((data, failed))
+        Ok((data, failed, review))
     }
     fn resolve_existing(&self, p: &Path, exp: Option<PathBuf>) -> Target {
         let c = canon(p, "resolving")?;
@@ -360,8 +400,8 @@ fn read_bounded_line(reader: &mut impl BufRead, max: usize) -> io::Result<LineFr
         }
     }
 }
-fn run_mcp() -> Result<()> {
-    let mut session = McpSession::open()?;
+fn run_mcp(agent: bool) -> Result<()> {
+    let mut session = McpSession::open(agent)?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<LineFrame>>(64);
     std::thread::spawn(move || {
         let mut stdin = io::stdin().lock();
@@ -451,20 +491,49 @@ fn handle(session: &mut McpSession, msg: Value, out: &mut impl Write) -> Result<
             let v = params["protocolVersion"].as_str().unwrap_or_default();
             let vs = ["2024-11-05", "2025-03-26", "2025-06-18"];
             let ver = if vs.contains(&v) { v } else { "2025-11-25" };
-            json!({"protocolVersion": ver, "capabilities": {"tools": {}}, "serverInfo": {"name": "structured-tools", "version": VERSION}})
+            let caps = if session.catalog.dynamic() {
+                json!({"listChanged":true})
+            } else {
+                json!({})
+            };
+            json!({"protocolVersion": ver, "capabilities": {"tools": caps}, "serverInfo": {"name": "structured-tools", "version": VERSION}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools::list()}),
+        "tools/list" => json!({"tools": session.catalog.list()}),
+        "tools/call" if session.catalog.dynamic() && params["name"] == "load_tool" => {
+            let args = &params["arguments"];
+            match session.catalog.load(args) {
+                Ok(changed) => {
+                    if changed {
+                        write_json(
+                            out,
+                            &json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+                        )?;
+                    }
+                    let data = json!({"available":args["tool"]});
+                    json!({"content":[{"type":"text","text":data.to_string()}],"isError":false})
+                }
+                Err(e) => json!({"content":[{"type":"text","text":e.to_string()}],"isError":true}),
+            }
+        }
         "tools/call" => {
-            if !tools::known(params["name"].as_str().unwrap_or_default()) {
+            if !session
+                .catalog
+                .visible(params["name"].as_str().unwrap_or_default())
+            {
                 return Ok(Some(error(id, -32602, "Unknown tool")));
             }
-            let (text, failed) = match session.run_tool(params) {
-                Ok((Value::String(s), true)) => (s, true),
-                Ok((d, e)) => (d.to_string(), e),
-                Err(e) => (e.to_string(), true),
+            let (text, failed, review) = match session.run_tool(params) {
+                Ok((Value::String(s), true, _)) => (s, true, None),
+                Ok((d, e, review)) => (d.to_string(), e, review),
+                Err(e) => (e.to_string(), true, None),
             };
-            json!({"content":[{"type":"text","text":text}],"isError":failed})
+            let mut content = vec![json!({"type":"text","text":text})];
+            if let Some(review) = review {
+                let info = json!({"review":review});
+                content.push(json!({"type":"text","text":info.to_string()}));
+            }
+            json!({"content":content,"isError":failed})
         }
         _ => return Ok(Some(error(id, -32601, "Method not found"))),
     };

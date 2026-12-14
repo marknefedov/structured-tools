@@ -34,15 +34,15 @@ catalog! {
     signature_help(path): "textDocument/signatureHelp", 0, "Get signatures at a call site.";
     code_actions(path): "textDocument/codeAction", 0, "List available actions at a range or position across applicable servers. Does not execute commands.";
     type_hierarchy(path): "textDocument/prepareTypeHierarchy", 0, "Get direct supertypes and/or subtypes.";
-    incoming_calls(path): "textDocument/prepareCallHierarchy", 0, "Find callers in the active build. Use compact for distinct one-based call lines by file, full for caller names and ranges. Check feature flags for missing calls.";
+    incoming_calls(path): "textDocument/prepareCallHierarchy", 0, "Distinct one-based call lines by file in the active build. Full adds caller names and ranges. Review possible missing Rust calls separately.";
     outgoing_calls(path): "textDocument/prepareCallHierarchy", 0, "Find direct callees.";
     diagnostics(path): "textDocument/diagnostic", 0, "Get diagnostics for a file or named symbol across applicable primary and auxiliary servers.";
     rename_preview(path, new_name): "textDocument/rename", 0, "Preview a validated workspace rename without writing.";
-    rename_symbol(path, new_name): "textDocument/rename", RW_DEST, "Apply a workspace rename to existing project files.";
+    rename_symbol(path, new_name): "textDocument/rename", RW_DEST, "Apply a semantic rename. Review remaining text matches separately. Full lists changed files.";
     replace_symbol_body(path, name, content): "", RW_DEST, "Replace a complete symbol definition including its signature.";
     insert_before_symbol(path, name, content): "", RW_EDIT, "Insert literal content immediately before the symbol range. Include whitespace.";
     insert_after_symbol(path, name, content): "", RW_EDIT, "Insert literal content immediately after the symbol range. Include whitespace.";
-    safe_delete_symbol(path, name): "textDocument/references", RW_DEST, "Remove a definition only if the server reports no uses outside it.";
+    safe_delete_symbol(path, name): "textDocument/references", RW_DEST, "Delete only when references and a bounded text scan find no outside uses.";
 }
 fn spec(name: &str) -> Option<&'static Spec> {
     TOOLS.iter().find(|t| t.0 == name)
@@ -57,13 +57,69 @@ pub fn is_dry_run(call: &V) -> bool {
     let name = call["name"].as_str().unwrap_or_default();
     call["arguments"]["dry_run"] == true && spec(name).is_some_and(|t| t.2 & DRY != 0)
 }
-pub fn list() -> Vec<V> {
-    TOOLS.iter().copied().map(schema).collect()
+// A dynamic catalog is local to one stdio connection. Never dispatch writes
+// through the loader: clients must see and authorize the named operation.
+const CORE: &[Key] = &[
+    "find_symbol",
+    "read_symbol",
+    "incoming_calls",
+    "referencing_symbols",
+    "diagnostics",
+    "rename_symbol",
+];
+#[derive(Default)]
+pub struct Catalog {
+    extra: Option<std::collections::BTreeSet<Key>>,
+}
+impl Catalog {
+    pub fn new(agent: bool) -> Self {
+        Self {
+            extra: agent.then(Default::default),
+        }
+    }
+    pub fn dynamic(&self) -> bool {
+        self.extra.is_some()
+    }
+    pub fn visible(&self, name: &str) -> bool {
+        known(name)
+            && self
+                .extra
+                .as_ref()
+                .is_none_or(|set| CORE.contains(&name) || set.contains(name))
+    }
+    pub fn load(&mut self, args: &V) -> Result<bool> {
+        let name = string(args, "tool")?;
+        let spec = spec(name).ok_or("unknown tool")?;
+        let set = self.extra.as_mut().ok_or("static catalog")?;
+        Ok(!CORE.contains(&name) && set.insert(spec.0))
+    }
+    pub fn list(&self) -> Vec<V> {
+        let mut list: Vec<_> = TOOLS
+            .iter()
+            .copied()
+            .filter(|t| self.visible(t.0))
+            .map(schema)
+            .collect();
+        if self.dynamic() {
+            let names: Vec<_> = TOOLS
+                .iter()
+                .map(|t| t.0)
+                .filter(|n| !CORE.contains(n))
+                .collect();
+            list.push(json!({"name":"load_tool",
+                "description":"Add a tool to this session. Refresh tools/list, then call it by name. Does not execute it.",
+                "inputSchema":{"type":"object","additionalProperties":false,"required":["tool"],
+                    "properties":{"tool":{"type":"string","enum":names}}},
+                "annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true}}));
+        }
+        list
+    }
 }
 fn default_format(name: &str) -> Option<Key> {
     match name {
-        "read_symbol" | "referencing_symbols" => Some("compact"),
-        "incoming_calls" => Some("full"),
+        "read_symbol" | "referencing_symbols" | "incoming_calls" | "rename_symbol" => {
+            Some("compact")
+        }
         _ => None,
     }
 }
@@ -119,6 +175,9 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
     }
     if let Some(default) = default_format(name) {
         p["format"] = json!({"type":"string","enum":["compact","full"],"default":default});
+    }
+    if matches!(name, "rename_symbol" | "rename_preview" | "incoming_calls") {
+        p["verify"] = json!({"type":"boolean","default":true,"description":"Check disk for possible omissions. Returns a separate review block."});
     }
     if req.contains(&"content") {
         p["content"] = text("Literal replacement or inserted text.");
@@ -334,7 +393,13 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     let (data, version) = pool.request(src.query(method, params, None)).await?;
     if rename {
         let preview = name == "rename_preview" || a["dry_run"] == true;
-        return edits::apply(pool, src, data, preview, started, version, guard).await;
+        let mut plan = edits::plan(pool, src, data, preview, started, version, guard)?;
+        plan.kind = edits::Kind::Rename(edits::Rename {
+            old: crate::review::identifier(src, &start).unwrap_or_default(),
+            new: string(a, "new_name")?.to_owned(),
+            verify: a["verify"] != false,
+        });
+        return pool.apply(plan).await;
     }
     if name == "referencing_symbols" {
         return symbols::enclosing(pool, src, &start, data).await;
@@ -533,7 +598,7 @@ async fn fan_out(p: &Pool, method: Key, srcs: Vec<Source>, a: &V, range: Option<
 }
 #[test]
 fn contracts_and_encodings() {
-    let tools = list();
+    let tools = Catalog::default().list();
     assert_eq!(tools.len(), 24);
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], false);
@@ -541,20 +606,15 @@ fn contracts_and_encodings() {
         let format = &t["inputSchema"]["properties"]["format"];
         if matches!(
             name,
-            "read_symbol" | "referencing_symbols" | "incoming_calls"
+            "read_symbol" | "referencing_symbols" | "incoming_calls" | "rename_symbol"
         ) {
-            let default = if name == "incoming_calls" {
-                "full"
-            } else {
-                "compact"
-            };
-            assert_eq!(format["default"], default);
+            assert_eq!(format["default"], "compact");
             assert_eq!(format["enum"], json!(["compact", "full"]));
         } else {
             assert!(format.is_null(), "{name}");
         }
     }
-    assert!(compact_output("rename_symbol", &json!({"format":"compact"})).is_err());
+    assert!(compact_output("hover", &json!({"format":"compact"})).is_err());
     assert!(mutating("rename_symbol") && !mutating("rename_preview"));
     let mut src = Source::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
     src.encoding = PositionEncoding::Utf8;
@@ -572,6 +632,7 @@ fn contracts_and_encodings() {
         source: src,
         changes: vec![],
         preview: false,
+        kind: edits::Kind::Structural,
         guard: None,
         started: SystemTime::now(),
     };

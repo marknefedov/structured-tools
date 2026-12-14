@@ -24,7 +24,7 @@ fn main() {
         indexing, timeout, shims, passthrough, launchers, polyglot, projects,
         mixed, editors, proxy, tools, sharing, snapshot, safety, revisions,
         trust, discovery, adopt, warnings, recovery, contention, initializing,
-        disconnect, agent_first, custom
+        disconnect, agent_first, custom, agent_catalog, keep_warm, review, go_versions
     };
     let total = cases.len();
     let queue = std::sync::Mutex::new(cases.into_iter());
@@ -326,8 +326,11 @@ fn tools(root: &Path) {
     let compact = json!(["lib.rs:1 Outer/f"]);
     assert_eq!(m.tool("referencing_symbols", args.clone()), compact);
     assert_eq!(m.tool("referencing_symbols", pos(LIB)), compact);
-    let callers = m.tool("incoming_calls", args.clone());
-    assert_eq!(callers, m.tool("incoming_calls", full));
+    let callers = m.tool("incoming_calls", full.clone());
+    assert_eq!(
+        m.tool("incoming_calls", args.clone()),
+        json!({"lib.rs":[1]})
+    );
     assert_eq!(
         callers[0]["incoming"][0]["fromRanges"]
             .as_array()
@@ -352,7 +355,12 @@ fn tools(root: &Path) {
         ("incoming_calls", "incoming"),
         ("outgoing_calls", "outgoing"),
     ] {
-        assert!(m.tool(name, args.clone())[0][key].is_array())
+        let target = if name == "incoming_calls" {
+            &full
+        } else {
+            &args
+        };
+        assert!(m.tool(name, target.clone())[0][key].is_array())
     }
     let body = || fs::read_to_string(root.join(LIB)).unwrap();
     m.tool("rename_preview", rename());
@@ -377,6 +385,14 @@ fn tools(root: &Path) {
     assert_eq!(body(), BODY);
     fs::remove_file(root.join("used")).unwrap();
     fs::remove_file(root.join("inline-use")).unwrap();
+    // The server reports only the declaration, but another file still uses it.
+    write(root, "unindexed.rs", "fn h() { f(); }");
+    m.error("safe_delete_symbol", args.clone(), "unindexed.rs");
+    assert_eq!(body(), BODY);
+    write(root, "unindexed.rs", [0xff]);
+    m.error("safe_delete_symbol", args.clone(), "partial");
+    assert_eq!(body(), BODY);
+    fs::remove_file(root.join("unindexed.rs")).unwrap();
     m.tool("safe_delete_symbol", args);
     assert_eq!(body(), "")
 }
@@ -623,6 +639,198 @@ fn indexing(root: &Path) {
     let args = json!({"path":LIB,"scope":"file","query":"Outer"});
     assert_eq!(m.tool("find_symbol", args)[0]["name"], "Outer");
     m.error("hover", pos(LIB), "workspace still indexing");
+    assert_eq!(m.status()["sessions"][0]["indexing"], true);
+}
+
+fn go_versions(root: &Path) {
+    for f in ["lib.go", "other.go"] {
+        write(root, f, BODY);
+    }
+    write(root, "version-zero", "");
+    write(root, "target-uri", file_uri(&root.join("other.go")));
+    let servers = json!({"gopls":{"command":[driver(),"--tag","go"]},"rust-analyzer":{"command":[driver(),"--tag","rust"]}});
+    let mut m = Agent::spawn(&mut configured(root, servers));
+    let mut a = rename();
+    a["verify"] = json!(false);
+    m.error("rename_symbol", a.clone(), "unverified document version");
+    a["path"] = json!("lib.go");
+    write(root, "other.go", "fn y() {}");
+    m.error("rename_symbol", a.clone(), "unverified gopls rename range");
+    assert_eq!(
+        fs::read_to_string(root.join("other.go")).unwrap(),
+        "fn y() {}"
+    );
+    write(root, "other.go", BODY);
+    m.tool("rename_symbol", a.clone());
+    assert_eq!(
+        fs::read_to_string(root.join("other.go")).unwrap(),
+        "fn g() {}"
+    );
+    write(root, "target-uri", file_uri(&root.join("lib.go")));
+    m.error("rename_symbol", a, "unverified document version");
+}
+
+fn agent_catalog(root: &Path) {
+    let agent = || {
+        Agent::spawn(
+            command(root)
+                .arg("--agent")
+                .env("STRUCTURED_TOOLS_KEEP_WARM_SECS", "0"),
+        )
+    };
+    let mut m = agent();
+    let init = m.request("initialize", json!({}));
+    assert_eq!(init["capabilities"]["tools"]["listChanged"], true);
+    let list = |client: &mut Agent| {
+        client.request("tools/list", json!({}))["tools"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let first = list(&mut m);
+    assert_eq!(first.len(), 7);
+    assert!(first.iter().any(|t| t["name"] == "load_tool"));
+    let mut other = agent();
+    let mut full = Agent::new(root);
+    let all = list(&mut full);
+    assert_eq!(all.len(), 24);
+    let delete = "safe_delete_symbol";
+    m.begin(delete, json!({"path":LIB,"name":"f"}));
+    assert_eq!(m.recv()["error"]["code"], -32602);
+    m.error("load_tool", json!({"tool":"unknown"}), "unknown");
+    let args = json!({"tool":delete});
+    m.begin("load_tool", args.clone());
+    assert_eq!(m.recv()["method"], "notifications/tools/list_changed");
+    assert_eq!(m.finish(false)["available"], delete);
+    let updated = list(&mut m);
+    assert_eq!(updated.len(), first.len() + 1);
+    let schema = updated.iter().find(|t| t["name"] == delete).unwrap();
+    assert_eq!(schema["annotations"]["destructiveHint"], true);
+    assert!(all.contains(schema));
+    assert_eq!(m.tool("load_tool", args)["available"], delete);
+    assert_eq!(list(&mut other), first);
+    assert!(!state(root).exists());
+    m.tool(delete, json!({"name":"f","path":LIB,"dry_run":true}));
+    assert_eq!(fs::read_to_string(root.join(LIB)).unwrap(), BODY);
+}
+
+fn keep_warm(root: &Path) {
+    let mut m = Agent::spawn(command(root).env("STRUCTURED_TOOLS_KEEP_WARM_SECS", "2"));
+    assert_eq!(m.read(LIB), BODY);
+    let before = m.status();
+    drop(m);
+    thread::sleep(Duration::from_millis(100));
+    let mut next = Agent::new(root);
+    assert_eq!(next.read(LIB), BODY);
+    let after = next.status();
+    assert_eq!(before["broker_pid"], after["broker_pid"]);
+    assert_eq!(before["servers"][RA], after["servers"][RA]);
+    drop(next);
+    wait(|| root.join("exited").exists());
+    empty(root);
+    assert_eq!(Agent::new(root).status()["servers"], json!({}));
+}
+
+fn review(root: &Path) {
+    write(
+        root,
+        LIB,
+        "fn f() {}\n#[cfg(feature = \"extra\")]\nmod extra;\nfn h(){ f() }\n",
+    );
+    write(
+        root,
+        "extra.rs",
+        "fn call() { f::<u8>(); }\nfn next() { ff(); }\n",
+    );
+    write(root, "other.rs", "fn f() {}\n");
+    fs::create_dir(root.join("target")).unwrap();
+    write(root, "target/ignore.rs", BODY);
+    #[cfg(unix)]
+    {
+        write(base(root), "outside.rs", BODY);
+        std::os::unix::fs::symlink(base(root).join("outside.rs"), root.join("link.rs")).unwrap();
+    }
+    let mut m = Agent::new(root);
+    let mut blocks = |name: &str, args: Value| {
+        let reply = m.request("tools/call", json!({"name":name,"arguments":args}));
+        assert_eq!(reply["isError"], false, "{reply}");
+        reply["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| serde_json::from_str::<Value>(b["text"].as_str().unwrap()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let calls = blocks("incoming_calls", pos(LIB));
+    assert_eq!(calls[0], json!({"lib.rs":[1]}));
+    assert_eq!(
+        calls[1],
+        json!({"review":{"possible_cfg":{"extra.rs":[1]}}})
+    );
+    assert_eq!(
+        blocks(
+            "incoming_calls",
+            json!({"path":LIB,"name":"f","verify":false})
+        )
+        .len(),
+        1
+    );
+    let mut dry = rename();
+    dry["dry_run"] = json!(true);
+    let proposed = blocks("rename_symbol", dry);
+    let preview = blocks("rename_preview", rename());
+    assert_eq!(proposed[1], preview[1]);
+    assert!(preview[0]["documentChanges"].is_array());
+    assert!(preview[0].get("review").is_none());
+    assert!(
+        fs::read_to_string(root.join(LIB))
+            .unwrap()
+            .starts_with("fn f")
+    );
+    let mut coords = pos(LIB);
+    coords["new_name"] = json!("g");
+    let result = blocks("rename_symbol", coords);
+    assert_eq!(
+        result[0],
+        json!({"via":"disk","applied":true,"file_count":1})
+    );
+    assert_eq!(result[1], preview[1]);
+    assert_eq!(result[1]["review"]["possible_cfg"]["extra.rs"], json!([1]));
+    assert_eq!(result[1]["review"]["remaining"]["other.rs"], json!([1]));
+    assert!(
+        !result[1].to_string().contains("ignore.rs") && !result[1].to_string().contains("link.rs")
+    );
+    assert!(
+        fs::read_to_string(root.join("extra.rs"))
+            .unwrap()
+            .contains("f::<")
+    );
+    assert!(
+        fs::read_to_string(root.join(LIB))
+            .unwrap()
+            .contains("fn g()")
+    );
+    let mut full = rename();
+    full["format"] = json!("full");
+    full["verify"] = json!(false);
+    write(root, LIB, BODY);
+    let explicit = blocks("rename_symbol", full);
+    assert_eq!(explicit.len(), 1);
+    assert_eq!(explicit[0]["files"], json!([uri(root)]));
+    write(root, LIB, BODY);
+    write(root, "many.rs", "f();\n".repeat(50));
+    let clipped = blocks("rename_preview", rename());
+    assert_eq!(clipped[1]["review"]["truncated"], true);
+    write(root, "many.rs", [0xff]);
+    let partial = blocks("rename_preview", rename());
+    assert_eq!(partial[1]["review"]["partial"], true);
+    for tool in ["incoming_calls", "rename_symbol", "rename_preview"] {
+        m.error(
+            tool,
+            json!({"path":LIB,"name":"f","verify":0}),
+            "expected boolean verify",
+        );
+    }
 }
 
 fn sharing(root: &Path) {
