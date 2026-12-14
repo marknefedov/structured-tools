@@ -1,392 +1,269 @@
-use crate::{Result, VERSION, lsp::MAX_FRAME_BYTES, mux::Pool, registry::Registry, tools};
+use crate::lsp::{INTERNAL_BROKER_ENV, MAX_FRAME_BYTES};
+use crate::{Result, VERSION, mux::Pool, registry::Registry, tools};
 use serde_json::{Value, json};
-use std::collections::hash_map::DefaultHasher;
-use std::ffi::OsString;
-use std::fs::{self, File};
-use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use std::{env, thread};
+use std::{env, ffi::OsString, fs, net::TcpStream, thread};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
 
-const LOCAL: Ipv4Addr = Ipv4Addr::LOCALHOST;
+const LOCAL: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
 const HELLO: Duration = Duration::from_secs(2);
-const MAX_CLIENTS: usize = 64;
-
-fn fill_random(buf: &mut [u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        File::open("/dev/urandom")?.read_exact(buf)?;
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        #[link(name = "bcrypt")]
-        unsafe extern "system" {
-            fn BCryptGenRandom(
-                algorithm: *mut std::ffi::c_void,
-                buffer: *mut u8,
-                length: u32,
-                flags: u32,
-            ) -> i32;
-        }
-        let status =
-            unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 2) };
-        ensure!(status == 0, "BCryptGenRandom failed: {status:#x}");
-        Ok(())
-    }
-}
-
+const MAX_LINE: u64 = MAX_FRAME_BYTES as u64 + 1;
 fn endpoint(root: &Path) -> Result<PathBuf> {
     #[cfg(unix)]
-    let uid = unsafe { libc::geteuid() };
-    #[cfg(unix)]
-    let dir = env::temp_dir().join(format!("structured-tools-{uid}"));
+    let dir = {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        let uid = rustix::process::geteuid().as_raw();
+        let d = env::temp_dir().join(format!("structured-tools-{uid}"));
+        let mut b = fs::DirBuilder::new();
+        b.mode(0o700).recursive(true).create(&d)?;
+        let (m, disp) = (d.symlink_metadata()?, d.display());
+        let ok = m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0;
+        ensure!(ok, "expected private dir owned by current user at {disp}");
+        d
+    };
     #[cfg(not(unix))]
     let dir = env::temp_dir().join("structured-tools");
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        builder.mode(0o700);
-        builder.recursive(true).create(&dir)?;
-        let meta = dir.symlink_metadata()?;
-        ensure!(
-            meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
-            "expected a private directory owned by the current user at {}",
-            dir.display()
-        );
-    }
     #[cfg(not(unix))]
-    builder.recursive(true).create(&dir)?;
-    let mut hash = DefaultHasher::new();
-    (root, VERSION, 5).hash(&mut hash);
-    Ok(dir.join(format!("{:016x}.addr", hash.finish())))
+    fs::create_dir_all(&dir)?;
+    let mut h = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(&(root, VERSION, 5), &mut h);
+    Ok(dir.join(format!("{:016x}.addr", std::hash::Hasher::finish(&h))))
 }
-
 fn connect(path: &Path) -> Result<TcpStream> {
-    let record = fs::read(path)?;
-    ensure!(record.len() == 34, "incomplete endpoint");
-    let port = u16::from_be_bytes([record[0], record[1]]);
-    let mut conn = TcpStream::connect_timeout(&(LOCAL, port).into(), HELLO)?;
-    conn.set_nodelay(true)?;
-    conn.set_read_timeout(Some(HELLO))?;
-    conn.set_write_timeout(Some(HELLO))?;
-    let mut proof = [0; 16];
-    conn.read_exact(&mut proof)?;
-    ensure!(proof == record[2..18], "wrong broker");
-    conn.write_all(&record[18..])?;
-    conn.set_read_timeout(Some(Duration::from_secs(180)))?;
-    conn.set_write_timeout(Some(Duration::from_secs(30)))?;
-    Ok(conn)
+    let rec = fs::read(path)?;
+    ensure!(rec.len() == 34, "incomplete endpoint");
+    let port = u16::from_be_bytes([rec[0], rec[1]]);
+    let mut c = TcpStream::connect_timeout(&(LOCAL, port).into(), HELLO)?;
+    let (mut proof, secs) = ([0; 16], Duration::from_secs);
+    c.set_nodelay(true)?;
+    c.set_read_timeout(Some(HELLO))?;
+    c.set_write_timeout(Some(HELLO))?;
+    c.read_exact(&mut proof)?;
+    ensure!(proof == rec[2..18], "wrong broker");
+    c.write_all(&rec[18..])?;
+    c.set_read_timeout(Some(secs(180)))?;
+    c.set_write_timeout(Some(secs(30)))?;
+    Ok(c)
 }
-
+struct ChildGuard(Option<Child>);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = (c.kill(), c.wait());
+        }
+    }
+}
+#[cfg(unix)]
+fn reap(child: Option<Child>) {
+    static LIST: std::sync::Mutex<Vec<Child>> = std::sync::Mutex::new(Vec::new());
+    if let Ok(mut list) = LIST.lock() {
+        if let Some(mut c) = child {
+            c.stderr = None;
+            list.push(c);
+        }
+        list.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+    }
+}
+#[cfg(not(unix))]
+fn reap(_: Option<Child>) {}
 fn start(root: &Path, path: &Path) -> Result<TcpStream> {
     let mut cmd = Command::new(env::current_exe()?);
-    cmd.env(crate::lsp::INTERNAL_BROKER_ENV, "1")
-        .arg("--broker")
-        .arg(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.env(INTERNAL_BROKER_ENV, "1").arg("--broker").arg(root);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    cmd.stderr(Stdio::piped());
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x00000208);
-    }
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x00000208);
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let lock = path.with_extension("lock");
-    let mut child = cmd.spawn()?;
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let (lock, mut guard) = (path.with_extension("lock"), ChildGuard(Some(cmd.spawn()?)));
     let deadline = Instant::now() + Duration::from_secs(8);
+    let timeout_msg = "could not connect to project broker";
     loop {
         thread::sleep(Duration::from_millis(40));
         match connect(path) {
             Ok(conn) => {
-                drop(child.stderr.take());
-                thread::spawn(move || child.wait());
+                reap(guard.0.take());
                 return Ok(conn);
             }
-            Err(err) if Instant::now() >= deadline => {
-                return Err(err.context("could not connect to project broker"));
-            }
-            Err(_) => (),
+            Err(e) if Instant::now() >= deadline => return Err(e.context(timeout_msg)),
+            Err(_) => {}
         }
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                let mut detail = String::new();
-                if let Some(stderr) = child.stderr.take() {
-                    let _ = stderr.take(4096).read_to_string(&mut detail);
+        if let Some(st) = guard.0.as_mut().map(Child::try_wait).transpose()?.flatten() {
+            let mut c = guard.0.take().unwrap();
+            let _ = c.wait();
+            if !st.success() {
+                let mut err = String::new();
+                if let Some(s) = c.stderr.take() {
+                    let _ = s.take(4096).read_to_string(&mut err);
                 }
-                let detail = detail.trim();
-                if detail.is_empty() {
-                    return Err(format!("broker startup failed: {status}").into());
-                }
-                return Err(detail
-                    .strip_prefix("error: ")
-                    .unwrap_or(detail)
-                    .to_owned()
-                    .into());
+                let msg = err.trim();
+                ensure!(!msg.is_empty(), "broker startup failed: {st}");
+                return Err(msg.strip_prefix("error: ").unwrap_or(msg).into());
             }
-            if !lock.exists() || claim(&lock, false).is_some() {
-                child = cmd.spawn()?;
-            }
+        }
+        if guard.0.is_none() && (!lock.exists() || claim(&lock, false).is_some()) {
+            guard.0 = Some(cmd.spawn()?);
         }
     }
 }
-
 pub fn socket(root: &Path, command: &[OsString]) -> Result<TcpStream> {
+    reap(None);
     let path = endpoint(root)?;
-    sweep(path.parent().unwrap());
-    let mut socket = connect(&path).or_else(|_| start(root, &path))?;
-    let header = serde_json::to_vec(command)?;
-    ensure!(header.len() <= 65536, "command exceeds 64 KiB");
-    socket.write_all(&(header.len() as u32).to_be_bytes())?;
-    socket.write_all(&header)?;
-    Ok(socket)
+    let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Ok(rd) = fs::read_dir(path.parent().unwrap()) {
+        for p in rd.flatten().map(|e| e.path()) {
+            let ok = p.extension() == Some("lock".as_ref())
+                && p.file_stem().and_then(|s| s.to_str()).is_some_and(hex);
+            if ok && let Some(lease) = claim(&p, false) {
+                cleanup(&p, lease);
+            }
+        }
+    }
+    let mut sock = connect(&path).or_else(|_| start(root, &path))?;
+    let hdr = serde_json::to_vec(command)?;
+    ensure!(hdr.len() <= 65536, "command exceeds 64 KiB");
+    sock.write_all(&(hdr.len() as u32).to_be_bytes())?;
+    sock.write_all(&hdr)?;
+    Ok(sock)
 }
-
-pub struct Client {
-    root: PathBuf,
-    socket: BufReader<TcpStream>,
-}
-
+pub struct Client(PathBuf, BufReader<TcpStream>);
 impl Client {
     pub fn open(root: PathBuf) -> Result<Self> {
-        let socket = socket(&root, &[])?;
-        Ok(Self {
-            root,
-            socket: BufReader::new(socket),
+        Ok(Self(root.clone(), BufReader::new(socket(&root, &[])?)))
+    }
+    pub fn call_or_reconnect(&mut self, params: &Value) -> Result<(Value, bool)> {
+        self.call_existing(params).or_else(|err| {
+            let name = params["name"].as_str().unwrap_or_default();
+            if tools::mutating(name) && !tools::is_dry_run(params) {
+                return Err(err.context("outcome unknown, check state before retrying"));
+            }
+            *self = Self::open(self.0.clone())?;
+            self.call_existing(params)
         })
     }
-
-    pub fn call_or_reconnect(&mut self, params: &Value) -> Result<(Value, bool)> {
-        match self.call_existing(params) {
-            Ok(out) => Ok(out),
-            Err(err) => {
-                let name = params["name"].as_str().unwrap_or_default();
-                let safe_retry = !tools::mutating(name) || tools::is_dry_run(params);
-                if !safe_retry {
-                    return Err(err.context("outcome unknown, check state before retrying"));
-                }
-                *self = Self::open(self.root.clone())?;
-                self.call_existing(params)
-            }
-        }
-    }
-
     pub fn call_existing(&mut self, params: &Value) -> Result<(Value, bool)> {
-        let reply = self.exchange_transport(params)?;
-        if let Some(message) = reply["error"].as_str() {
-            Ok((Value::String(message.to_owned()), true))
-        } else {
-            Ok((reply["result"].clone(), false))
-        }
-    }
-
-    fn exchange_transport(&mut self, params: &Value) -> Result<Value> {
-        let payload = format!("{params}\n");
-        self.socket.get_mut().write_all(payload.as_bytes())?;
+        writeln!(self.1.get_mut(), "{params}")?;
         let mut line = String::new();
-        (&mut self.socket)
-            .take(MAX_FRAME_BYTES as u64 + 1)
-            .read_line(&mut line)?;
+        (&mut self.1).take(MAX_LINE).read_line(&mut line)?;
         ensure!(line.len() <= MAX_FRAME_BYTES, "broker reply exceeds 16 MiB");
         ensure!(line.ends_with('\n'), "broker disconnected");
-        Ok(serde_json::from_str(&line)?)
+        let reply: Value = serde_json::from_str(&line)?;
+        let err = reply["error"].as_str();
+        let ok = || (reply["result"].clone(), false);
+        Ok(err.map_or_else(ok, |m| (Value::String(m.into()), true)))
     }
 }
-
-fn claim(path: &Path, create: bool) -> Option<File> {
-    let mut options = File::options();
+fn claim(path: &Path, create: bool) -> Option<fs::File> {
+    let mut opts = fs::File::options();
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(4);
-    }
-    let file = options.create(create).write(true).open(path).ok()?;
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut opts, 0);
+    let file = opts.create(create).write(true).open(path).ok()?;
     file.try_lock().ok()?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if file.metadata().ok()?.nlink() == 0 {
-            return None;
-        }
+    if std::os::unix::fs::MetadataExt::nlink(&file.metadata().ok()?) == 0 {
+        return None;
     }
     Some(file)
 }
-
-fn cleanup(path: &Path) {
-    for ext in ["addr", "tmp", "lock"] {
-        let _ = fs::remove_file(path.with_extension(ext));
-    }
+fn cleanup(path: &Path, lease: fs::File) {
+    let _ = fs::remove_file(path.with_extension("addr"));
+    let _ = fs::remove_file(path.with_extension("tmp"));
+    #[cfg(windows)]
+    drop(lease);
+    let _ = fs::remove_file(path.with_extension("lock"));
+    #[cfg(not(windows))]
+    drop(lease);
 }
-
-fn sweep(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "lock")
-            && path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            && let Some(_lease) = claim(&path, false)
-        {
-            cleanup(&path);
-        }
-    }
-}
-
 #[tokio::main(flavor = "current_thread")]
 pub async fn serve(root: PathBuf) -> Result<()> {
     let path = endpoint(&root)?;
-    let Some(_lease) = claim(&path.with_extension("lock"), true) else {
+    let Some(lease) = claim(&path.with_extension("lock"), true) else {
         return Ok(());
     };
-    let result = match Registry::load(&root) {
-        Ok(registry) => listen(root, &path, registry).await,
-        Err(err) => Err(err),
-    };
-    cleanup(&path);
-    result
-}
-
-async fn listen(root: PathBuf, path: &Path, registry: Registry) -> Result<()> {
-    let listener = TcpListener::bind((LOCAL, 0)).await?;
-    let mut record = [0; 34];
-    record[..2].copy_from_slice(&listener.local_addr()?.port().to_be_bytes());
-    fill_random(&mut record[2..])?;
-    let staging = path.with_extension("tmp");
-    fs::write(&staging, record)?;
-    fs::rename(staging, path)?;
-
-    let hub = crate::mux::Hub::new(root.clone(), registry);
-    let pool = Pool::new(root, hub.handle());
-    let mut clients = JoinSet::new();
-    loop {
-        tokio::select! {
-            incoming = listener.accept(), if clients.len() < MAX_CLIENTS => {
-                match incoming {
-                    Ok((stream, _)) => {
-                        clients.spawn(session(stream, pool.clone(), record));
-                    }
-                    Err(err) => {
-                        eprintln!("broker accept error: {err}");
-                        sleep(Duration::from_millis(50)).await;
-                    }
-                }
+    let res: Result<()> = async {
+        let reg = Registry::load(&root)?;
+        let listener = tokio::net::TcpListener::bind((LOCAL, 0)).await?;
+        let (mut rec, tmp) = ([0; 34], path.with_extension("tmp"));
+        rec[..2].copy_from_slice(&listener.local_addr()?.port().to_be_bytes());
+        getrandom::fill(&mut rec[2..]).map_err(|e| e.to_string())?;
+        fs::write(&tmp, rec)?;
+        fs::rename(tmp, &path)?;
+        let hub = crate::mux::Hub::new(root.clone(), reg);
+        let (pool, mut clients) = (Pool::new(root, hub.handle()), tokio::task::JoinSet::new());
+        loop {
+            tokio::select! {
+                inc = listener.accept(), if clients.len() < 64 => match inc {
+                    Ok((s, _)) => { clients.spawn(session(s, pool.clone(), rec)); }
+                    Err(e) => { let _ = writeln!(std::io::stderr(), "broker accept error: {e}"); tokio::time::sleep(Duration::from_millis(50)).await; }
+                },
+                _ = clients.join_next(), if !clients.is_empty() => if clients.is_empty() { break; },
+                _ = tokio::time::sleep(Duration::from_secs(5)), if clients.is_empty() => break,
             }
-            _ = clients.join_next(), if !clients.is_empty() => {
-                if clients.is_empty() { break; }
-            }
-            _ = sleep(Duration::from_secs(5)), if clients.is_empty() => break,
         }
+        let _ = fs::remove_file(&path);
+        drop(listener);
+        hub.shutdown().await;
+        Ok(())
     }
-    let _ = fs::remove_file(path);
-    drop(listener);
-    hub.shutdown().await;
-    Ok(())
+    .await;
+    cleanup(&path, lease);
+    res
 }
-
-async fn session(mut conn: tokio::net::TcpStream, pool: Pool, record: [u8; 34]) -> Result<()> {
+async fn session(mut conn: tokio::net::TcpStream, pool: Pool, rec: [u8; 34]) -> Result<()> {
     conn.set_nodelay(true)?;
-    let header = timeout(HELLO, async {
-        conn.write_all(&record[2..18]).await?;
+    let cmd: Vec<OsString> = tokio::time::timeout(HELLO, async {
         let mut proof = [0; 16];
+        conn.write_all(&rec[2..18]).await?;
         conn.read_exact(&mut proof).await?;
-        ensure!(proof == record[18..], "unauthorized");
-        let size = conn.read_u32().await? as usize;
-        ensure!(size <= 65536, "oversized command");
-        let mut header = vec![0; size];
-        conn.read_exact(&mut header).await?;
-        Ok::<_, crate::Error>(header)
+        ensure!(proof == rec[18..], "unauthorized");
+        let n = conn.read_u32().await? as usize;
+        ensure!(n <= 65536, "oversized command");
+        let mut hdr = vec![0; n];
+        conn.read_exact(&mut hdr).await?;
+        Ok::<_, crate::Error>(serde_json::from_slice(&hdr)?)
     })
     .await??;
-    let command: Vec<OsString> = serde_json::from_slice(&header)?;
-    if let Some(program) = command.first() {
-        ensure!(
-            Path::new(program).is_absolute(),
-            "expected absolute server executable"
-        );
-        return pool.hub.clone().session(conn, command).await;
+    if let Some(prog) = cmd.first() {
+        let abs = Path::new(prog).is_absolute();
+        ensure!(abs, "expected absolute server executable");
+        return pool.hub.clone().session(conn, cmd).await;
     }
-    let mut stream = tokio::io::BufReader::new(conn);
-    loop {
-        let mut line = String::new();
-        if (&mut stream)
-            .take(MAX_FRAME_BYTES as u64 + 1)
-            .read_line(&mut line)
-            .await?
-            == 0
-        {
-            return Ok(());
-        }
-        ensure!(
-            line.len() <= MAX_FRAME_BYTES && line.ends_with('\n'),
-            "invalid call"
-        );
+    let (mut stream, mut line) = (tokio::io::BufReader::new(conn), String::new());
+    while (&mut stream).take(MAX_LINE).read_line(&mut line).await? > 0 {
+        let ok = line.len() <= MAX_FRAME_BYTES && line.ends_with('\n');
+        ensure!(ok, "invalid call");
         let call = serde_json::from_str(&line)?;
+        line.clear();
         let reply = tokio::select! {
             _ = stream.fill_buf() => return Ok(()),
-            result = tools::run(&pool, call) => match result {
-                Ok(data) => json!({"result": data}),
-                Err(err) => json!({"error": err.to_string()}),
-            }
+            res = tools::run(&pool, call) => res.map_or_else(|e| json!({"error": e.to_string()}), |d| json!({"result": d})),
         };
-        timeout(
-            Duration::from_secs(15),
-            stream.write_all(format!("{reply}\n").as_bytes()),
-        )
-        .await??;
+        let bytes = format!("{reply}\n");
+        tokio::time::timeout(Duration::from_secs(15), stream.write_all(bytes.as_bytes())).await??;
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener as StdTcpListener;
-
     #[test]
     fn connect_sets_post_handshake_timeouts() {
-        let listener = StdTcpListener::bind((LOCAL, 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let mut record = [0u8; 34];
-        record[..2].copy_from_slice(&port.to_be_bytes());
-        for (i, b) in record[2..].iter_mut().enumerate() {
-            *b = (i as u8).wrapping_add(1);
-        }
-
-        let endpoint_path = env::temp_dir().join(format!(
-            "structured-tools-connect-test-{}.addr",
-            std::process::id()
-        ));
-        fs::write(&endpoint_path, record).unwrap();
-
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.write_all(&record[2..18]).unwrap();
-            let mut client_proof = [0u8; 16];
-            stream.read_exact(&mut client_proof).unwrap();
-            assert_eq!(client_proof, record[18..]);
+        let (l, mut rec) = (std::net::TcpListener::bind((LOCAL, 0)).unwrap(), [7u8; 34]);
+        rec[..2].copy_from_slice(&l.local_addr().unwrap().port().to_be_bytes());
+        let p = env::temp_dir().join(format!("st-conn-{}.addr", std::process::id()));
+        fs::write(&p, rec).unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, mut b) = (l.accept().unwrap().0, [0u8; 16]);
+            let (w, r) = (s.write_all(&rec[2..18]), s.read_exact(&mut b));
+            assert!(w.is_ok() && r.is_ok() && b == rec[18..]);
         });
-
-        let conn = connect(&endpoint_path).unwrap();
-        let _ = fs::remove_file(&endpoint_path);
-        server.join().unwrap();
-
-        assert_eq!(conn.read_timeout().unwrap(), Some(Duration::from_secs(180)));
-        assert_eq!(conn.write_timeout().unwrap(), Some(Duration::from_secs(30)));
+        let (c, _) = (connect(&p).unwrap(), fs::remove_file(&p));
+        srv.join().unwrap();
+        assert_eq!(c.read_timeout().unwrap(), Some(Duration::from_secs(180)));
+        assert_eq!(c.write_timeout().unwrap(), Some(Duration::from_secs(30)));
     }
 }

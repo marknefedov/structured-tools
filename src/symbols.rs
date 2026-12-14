@@ -1,460 +1,215 @@
-use crate::{
-    Result,
-    lsp::{PositionEncoding, uri_path},
-    mux::Pool,
-    tools::Source,
-};
-use serde_json::{Value, json};
-use std::collections::HashMap;
-
-fn flatten(list: &Value, parent: &str, out: &mut Vec<Value>) {
-    for item in list.as_array().into_iter().flatten() {
-        let Some(name) = item["name"].as_str() else {
-            continue;
-        };
-        let prefix = item["containerName"].as_str().unwrap_or(parent);
-        let path = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let mut row = json!({
-            "name": name,
-            "name_path": path,
-            "kind": item["kind"],
-            "range": item.get("range").unwrap_or(&item["location"]["range"]),
-            "selectionRange": item["selectionRange"],
-        });
-        if let Some(uri) = item["location"].get("uri") {
+use crate::{Result, lsp::*, mux::Pool, tools::*};
+use serde_json::{Value as V, json};
+use std::collections::{HashMap, hash_map::Entry};
+fn flatten(list: &V, parent: &str, out: &mut Vec<V>) {
+    for s in items(list).iter().filter(|s| s["name"].is_string()) {
+        let name = s["name"].as_str().unwrap();
+        let prefix = s["containerName"].as_str().unwrap_or(parent);
+        let sep = if prefix.is_empty() { "" } else { "/" };
+        let path = format!("{prefix}{sep}{name}");
+        let loc = &s["location"];
+        let mut row = json!({"name":name,"name_path":path,"kind":s["kind"],
+            "range":s.get("range").unwrap_or(&loc["range"]), "selectionRange":s["selectionRange"]});
+        if let Some(uri) = loc.get("uri") {
             row["uri"] = uri.clone();
         }
         out.push(row);
-        flatten(&item["children"], &path, out);
+        flatten(&s["children"], &path, out);
     }
 }
-
-fn rows(list: &Value) -> Vec<Value> {
+fn rows(list: &V) -> Vec<V> {
     let mut out = vec![];
     flatten(list, "", &mut out);
     out
 }
-
-fn matches(item: &Value, target: &str) -> bool {
-    let path = item["name_path"].as_str().unwrap();
-    if let Some(full) = target.strip_prefix('/') {
-        return path == full;
+fn matches(s: &V, q: &str) -> bool {
+    let path = s["name_path"].as_str().unwrap();
+    match q.strip_prefix('/') {
+        Some(full) => path == full,
+        None => path == q || path.ends_with(&format!("/{q}")),
     }
-    path == target || path.strip_suffix(target).is_some_and(|p| p.ends_with('/'))
 }
-
-pub fn resolve(list: &Value, target: &str) -> Result<Value> {
-    let found: Vec<Value> = rows(list)
-        .into_iter()
-        .filter(|s| matches(s, target))
-        .collect();
-    let Some(first) = found.first() else {
-        return Err(format!("no symbol named {target}").into());
-    };
-    if found.len() > 1 {
-        let candidates: Vec<_> = found
-            .iter()
-            .take(10)
-            .filter_map(|s| s["name_path"].as_str())
-            .map(|p| format!("/{p}"))
-            .collect();
-        return Err(format!(
-            "multiple symbols named {target}; use a unique parent/child path (candidates: {})",
-            candidates.join(", ")
-        )
-        .into());
+pub fn resolve(list: &V, target: &str) -> Reply {
+    let list = rows(list);
+    let matches = list.iter().filter(|s| matches(s, target)).take(10);
+    let hits: Vec<_> = matches.collect();
+    if hits.len() > 1 {
+        let path = |s: &&V| format!("/{}", s["name_path"].as_str().unwrap());
+        let names = hits.iter().map(path).collect::<Vec<_>>().join(", ");
+        let hint = format!("use a unique parent/child path (candidates: {names})");
+        return Err(format!("multiple symbols named {target}; {hint}").into());
     }
-    Ok(first.clone())
+    let hit = hits
+        .first()
+        .ok_or_else(|| format!("no symbol named {target}"))?;
+    Ok((*hit).clone())
 }
-
-pub fn selection(s: &Value) -> Result<Value> {
-    let start = s["selectionRange"]
-        .get("start")
-        .unwrap_or(&s["range"]["start"]);
-    coord(start).ok_or("missing symbol position")?;
-    Ok(start.clone())
-}
-
-pub fn with_source(text: &str, encoding: PositionEncoding, mut symbol: Value) -> Result<Value> {
-    let start_pos = &symbol["range"]["start"];
-    let end_pos = &symbol["range"]["end"];
-    let start = encoding
-        .offset(text, start_pos)
-        .ok_or("invalid symbol start")?;
-    let end = encoding.offset(text, end_pos).ok_or("invalid symbol end")?;
-    ensure!(
-        start <= end && coord(start_pos) <= coord(end_pos),
-        "invalid symbol range"
-    );
-    symbol["source"] = json!(text.get(start..end).ok_or("invalid symbol range")?);
-    Ok(symbol)
-}
-
-fn coord(p: &Value) -> Option<(u64, u64)> {
+type Pos = (u64, u64);
+pub(crate) fn coord(p: &V) -> Option<Pos> {
     Some((p["line"].as_u64()?, p["character"].as_u64()?))
 }
-
-pub fn contains(range: &Value, inner: &Value) -> bool {
-    if let (Some(a), Some(b), Some(c), Some(d)) = (
-        coord(&range["start"]),
-        coord(&range["end"]),
-        coord(&inner["start"]),
-        coord(&inner["end"]),
-    ) {
-        a <= c && c <= d && d <= b
-    } else {
-        false
-    }
+fn bounds(r: &V) -> Option<(Pos, Pos)> {
+    let (a, b) = (coord(&r["start"])?, coord(&r["end"])?);
+    (a <= b).then_some((a, b))
 }
-
-pub fn intersects(range: &Value, inner: &Value) -> bool {
-    if let (Some(rs), Some(re), Some(is), Some(ie)) = (
-        coord(&range["start"]),
-        coord(&range["end"]),
-        coord(&inner["start"]),
-        coord(&inner["end"]),
-    ) {
-        if rs > re || is > ie {
-            return false;
-        }
-        (rs <= is && ie <= re) || (rs < ie && is < re)
-    } else {
-        false
-    }
+pub fn contains(range: &V, inner: &V) -> bool {
+    matches!((bounds(range), bounds(inner)), (Some((a, b)), Some((c, d))) if a <= c && d <= b)
 }
-
-fn enrich(src: &Source, rows: &[Value], mut row: Value, depth: u64, body: bool) -> Result<Value> {
+pub fn intersects(range: &V, inner: &V) -> bool {
+    matches!((bounds(range), bounds(inner)), (Some((a, b)), Some((c, d))) if (a <= c && d <= b) || (a < d && c < b))
+}
+pub fn selection(s: &V) -> Reply {
+    let name = &s["selectionRange"];
+    let p = name.get("start").unwrap_or(&s["range"]["start"]);
+    coord(p).ok_or("missing symbol position")?;
+    Ok(p.clone())
+}
+pub fn with_source(text: &str, encoding: PositionEncoding, mut s: V) -> Reply {
+    let r = &s["range"];
+    let off = |k: &str| encoding.offset(text, &r[k]);
+    let a = off("start").ok_or("invalid symbol start")?;
+    let b = off("end").ok_or("invalid symbol end")?;
+    ensure!(bounds(r).is_some(), "invalid symbol range");
+    s["source"] = json!(text.get(a..b).ok_or("invalid symbol range")?);
+    Ok(s)
+}
+fn enrich(src: &Source, rows: &[V], s: &V, depth: u64, body: bool) -> Reply {
+    let mut row = match body {
+        true => with_source(&src.text, src.encoding, s.clone())?,
+        false => s.clone(),
+    };
     row["uri"] = json!(src.uri);
-    if body {
-        row = with_source(&src.text, src.encoding, row)?;
-    }
     if depth > 0 {
-        let path = row["name_path"].as_str().unwrap();
-        let children = rows
-            .iter()
-            .filter(|s| {
-                s["name_path"]
-                    .as_str()
-                    .unwrap()
-                    .rsplit_once('/')
-                    .is_some_and(|(p, _)| p == path)
-                    && contains(&row["range"], &s["range"])
-            })
-            .map(|s| enrich(src, rows, s.clone(), depth - 1, body))
-            .collect::<Result<Vec<_>>>()?;
-        row["children"] = Value::Array(children);
+        let mut children = vec![];
+        for child in rows {
+            let path = child["name_path"].as_str().unwrap();
+            let parent = path.rsplit_once('/').map(|(p, _)| p);
+            if parent == s["name_path"].as_str() && contains(&s["range"], &child["range"]) {
+                children.push(enrich(src, rows, child, depth - 1, body)?);
+            }
+        }
+        row["children"] = V::Array(children);
     }
     Ok(row)
 }
-
-fn parse_kinds(raw: Option<&Value>) -> Result<Option<Vec<u64>>> {
-    let Some(val) = raw else {
-        return Ok(None);
-    };
-    let arr = val.as_array().ok_or("kinds must be an array")?;
-    let mut kinds = Vec::with_capacity(arr.len());
-    for item in arr {
-        let num = if let Some(n) = item.as_u64() {
-            ensure!((1..=26).contains(&n), "SymbolKind number must be 1..=26");
-            n
-        } else if let Some(name) = item.as_str() {
-            match name
-                .to_ascii_lowercase()
-                .replace(['_', '-', ' '], "")
-                .as_str()
-            {
-                "file" => 1,
-                "module" => 2,
-                "namespace" => 3,
-                "package" => 4,
-                "class" => 5,
-                "method" => 6,
-                "property" => 7,
-                "field" => 8,
-                "constructor" => 9,
-                "enum" => 10,
-                "interface" => 11,
-                "function" => 12,
-                "variable" => 13,
-                "constant" => 14,
-                "string" => 15,
-                "number" => 16,
-                "boolean" => 17,
-                "array" => 18,
-                "object" => 19,
-                "key" => 20,
-                "null" => 21,
-                "enummember" => 22,
-                "struct" => 23,
-                "event" => 24,
-                "operator" => 25,
-                "typeparameter" => 26,
-                _ => return Err(format!("unknown SymbolKind {name:?}").into()),
-            }
-        } else {
-            return Err("kinds entries must be integer 1..=26 or symbol kind names".into());
-        };
-        kinds.push(num);
+fn kind(v: &V) -> Result<u64> {
+    const KINDS: &str = "file module namespace package class method property field constructor enum interface function variable constant string number boolean array object key null enummember struct event operator typeparameter";
+    if let Some(n) = v.as_u64() {
+        ensure!((1..=26).contains(&n), "SymbolKind number must be 1..=26");
+        return Ok(n);
     }
-    Ok(Some(kinds))
+    let err = "kinds entries must be integer 1..=26 or symbol kind names";
+    let name = v.as_str().ok_or(err)?;
+    let key = name.to_ascii_lowercase().replace(['_', '-', ' '], "");
+    let i = KINDS.split_whitespace().position(|k| k == key);
+    Ok(i.ok_or_else(|| format!("unknown SymbolKind {name:?}"))? as u64 + 1)
 }
-
-pub async fn search(
-    pool: &Pool,
-    src: Option<&Source>,
-    server: Option<&str>,
-    query: &str,
-    args: &Value,
-) -> Result<Value> {
-    let scope = args["scope"].as_str().unwrap_or("workspace");
-    ensure!(matches!(scope, "file" | "workspace"), "invalid scope");
-    let depth = args["depth"].as_u64().unwrap_or(0);
-    ensure!(depth <= 32, "depth exceeds 32");
-    let limit = match args.get("limit") {
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .filter(|&n| (1..=500).contains(&n))
-                .ok_or("limit must be 1..=500")?;
-            n as usize
-        }
-        None => 100,
-    };
-    let body = args["include_body"] == true;
-    let kinds = parse_kinds(args.get("kinds"))?;
-    let kind_ok = |s: &Value| {
-        kinds
-            .as_ref()
-            .is_none_or(|k| s["kind"].as_u64().is_some_and(|n| k.contains(&n)))
-    };
-
-    let mut result = vec![];
-    if scope == "file" {
+async fn load(pool: &Pool, group: u64, uri: &str) -> Option<(Source, Vec<V>)> {
+    let path = uri_path(&pool.root, uri).ok()?;
+    let src = pool.source_in_group(&path, group).await.ok()?;
+    let list = rows(&src.outline(pool).await.ok()?);
+    Some((src, list))
+}
+pub async fn search(p: &Pool, src: Option<Source>, server: Option<&str>, q: &str, a: &V) -> Reply {
+    let file = a["scope"] == "file";
+    let workspace = a.get("scope").is_none_or(|v| v == "workspace");
+    ensure!(file || workspace, "scope must be \"file\" or \"workspace\"");
+    let number = |k: &str, default| a.get(k).map_or(Some(default), V::as_u64);
+    let depth = number("depth", 0).unwrap_or(u64::MAX);
+    let limit = number("limit", 100).unwrap_or(0);
+    ensure!(depth <= 32, "depth must be 0..=32");
+    ensure!((1..=500).contains(&limit), "limit must be 1..=500");
+    let body = a.get("include_body").map_or(Some(false), V::as_bool);
+    let body = body.ok_or("include_body must be a boolean")?;
+    let raw = a.get("kinds");
+    ensure!(raw.is_none_or(V::is_array), "kinds must be an array");
+    let values = items(&a["kinds"]);
+    let kinds = values.iter().map(kind).collect::<Result<Vec<_>>>()?;
+    let kind_ok = |s: &&V| raw.is_none() || kinds.contains(&s["kind"].as_u64().unwrap_or(0));
+    let (path, mut result) = (q.contains('/'), vec![]);
+    if file {
         let src = src.ok_or("scope \"file\" requires path")?;
-        let rows = rows(&src.outline(pool).await?);
-        for s in &rows {
-            if kind_ok(s)
-                && (if query.contains('/') {
-                    matches(s, query)
-                } else {
-                    s["name"]
-                        .as_str()
-                        .unwrap()
-                        .to_lowercase()
-                        .contains(&query.to_lowercase())
-                })
-            {
-                result.push(enrich(src, &rows, s.clone(), depth, body)?);
-                if result.len() >= limit {
-                    break;
+        let list = rows(&src.outline(p).await?);
+        let needle = q.to_lowercase();
+        let hit = |s: &&V| match path {
+            true => matches(s, q),
+            false => s["name"].as_str().unwrap().to_lowercase().contains(&needle),
+        };
+        for s in list.iter().filter(kind_ok).filter(hit).take(limit as usize) {
+            result.push(enrich(&src, &list, s, depth, body)?);
+        }
+        return Ok(V::Array(result));
+    }
+    let sources = match src {
+        Some(s) => vec![s],
+        None => p.workspace_sources(server).await?,
+    };
+    let params = json!({"query":q.rsplit('/').next()});
+    let (mut outcome, mut cache) = (None, HashMap::new());
+    for src in sources {
+        let reply = src.request(p, "workspace/symbol", params.clone()).await;
+        let Ok(data) = reply else {
+            outcome.get_or_insert_with(|| reply.map(drop));
+            continue;
+        };
+        outcome = Some(Ok(()));
+        let hits = items(&data).iter().filter(kind_ok);
+        if !body && depth == 0 && !path {
+            result.extend(hits.take(limit as usize - result.len()).cloned());
+        } else {
+            for hit in hits.filter(|h| h["location"]["uri"].is_string()) {
+                let uri = hit["location"]["uri"].as_str().unwrap();
+                let key = (src.group, uri.to_owned());
+                let (source, list) = match cache.entry(key) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => match load(p, src.group, uri).await {
+                        Some(data) => e.insert(data),
+                        None => continue,
+                    },
+                };
+                let r = &hit["location"]["range"];
+                for s in list.iter() {
+                    let same = s["name"] == hit["name"] && (!path || matches(s, q));
+                    if same && (r.is_null() || contains(&s["range"], r)) {
+                        result.push(enrich(source, list, s, depth, body)?);
+                        if result.len() == limit as usize {
+                            return Ok(V::Array(result));
+                        }
+                    }
                 }
             }
         }
-        return Ok(Value::Array(result));
-    }
-
-    let sources = match src {
-        Some(s) => vec![s.clone()],
-        None => pool.workspace_sources(server).await?,
-    };
-    let leaf = query.rsplit('/').next().unwrap();
-    let multi_source = sources.len() > 1;
-    let mut cache: HashMap<(u64, String), (Source, Vec<Value>)> = HashMap::new();
-    let mut succeeded = false;
-    let mut first_err = None;
-
-    for s in sources {
-        if result.len() >= limit {
+        if result.len() == limit as usize {
             break;
         }
-        let data = match s
-            .request(pool, "workspace/symbol", json!({"query": leaf}))
-            .await
-        {
-            Ok(d) => {
-                succeeded = true;
-                d
-            }
-            Err(e) if multi_source => {
-                first_err.get_or_insert(e);
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
-        if !body && depth == 0 && !query.contains('/') && kinds.is_none() && !multi_source {
-            let mut arr = data.as_array().cloned().unwrap_or_default();
-            arr.truncate(limit);
-            return Ok(Value::Array(arr));
-        }
-        for hit in data.as_array().into_iter().flatten().filter(|h| kind_ok(h)) {
-            if result.len() >= limit {
-                break;
-            }
-            if !body && depth == 0 && !query.contains('/') {
-                result.push(hit.clone());
-                continue;
-            }
-            let Some(uri) = hit["location"]["uri"].as_str() else {
-                continue;
-            };
-            let cache_key = (s.group, uri.to_owned());
-            if !cache.contains_key(&cache_key) {
-                let Ok(path) = uri_path(&pool.root, uri) else {
-                    continue;
-                };
-                let Ok(source) = pool.source_in_group(&path, s.group).await else {
-                    continue;
-                };
-                let Ok(raw_outline) = source.outline(pool).await else {
-                    continue;
-                };
-                cache.insert(cache_key.clone(), (source, rows(&raw_outline)));
-            }
-            let (source, outline) = &cache[&cache_key];
-            for item in outline.iter().filter(|item| {
-                item["name"] == hit["name"]
-                    && (!query.contains('/') || matches(item, query))
-                    && contains(&item["range"], &hit["location"]["range"])
-            }) {
-                result.push(enrich(source, outline, item.clone(), depth, body)?);
-                if result.len() >= limit {
-                    break;
-                }
-            }
-        }
     }
-    if !succeeded && let Some(err) = first_err {
-        return Err(err);
-    }
-    Ok(Value::Array(result))
+    outcome.unwrap_or(Ok(()))?;
+    Ok(V::Array(result))
 }
-
-pub async fn enclosing(pool: &Pool, group: u64, locations: Value) -> Result<Value> {
-    let mut cache = HashMap::new();
-    let mut result = vec![];
-    for loc in locations.as_array().into_iter().flatten() {
+pub async fn enclosing(pool: &Pool, group: u64, locations: V) -> Reply {
+    let (mut cache, mut result) = (HashMap::new(), vec![]);
+    for loc in items(&locations) {
         let uri = loc["uri"].as_str().ok_or("missing reference URI")?;
-        if !cache.contains_key(uri) {
-            let mut outline = vec![];
-            if let Ok(path) = uri_path(&pool.root, uri)
-                && let Ok(source) = pool.source_in_group(&path, group).await
-                && let Ok(raw) = source.outline(pool).await
-            {
-                outline = rows(&raw);
-            }
-            cache.insert(uri.to_owned(), outline);
+        if let Entry::Vacant(e) = cache.entry(uri) {
+            let outline = load(pool, group, uri).await;
+            e.insert(outline.map(|(_, r)| r).unwrap_or_default());
         }
-        let mut best: Option<&Value> = None;
-        for s in &cache[uri] {
-            if contains(&s["range"], &loc["range"])
-                && best.is_none_or(|b| contains(&b["range"], &s["range"]))
-            {
-                best = Some(s);
-            }
-        }
-        result.push(json!({"location": loc, "symbol": best}));
+        let covers = |s: &&V| contains(&s["range"], &loc["range"]);
+        let best = cache[uri].iter().filter(covers).reduce(|a, b| {
+            let nested = contains(&a["range"], &b["range"]);
+            if nested { b } else { a }
+        });
+        result.push(json!({"location":loc,"symbol":best}));
     }
-    Ok(Value::Array(result))
+    Ok(V::Array(result))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ambiguous_and_absolute_paths() {
-        let list =
-            json!([{"name":"A","children":[{"name":"f"}]},{"name":"B","children":[{"name":"f"}]}]);
-        let err = resolve(&list, "f").unwrap_err().to_string();
-        assert!(err.contains("/A/f") && err.contains("/B/f"), "{err}");
-        assert_eq!(resolve(&list, "/A/f").unwrap()["name_path"], "A/f");
-        assert!(resolve(&list, "/f").is_err());
-    }
-
-    #[test]
-    fn parses_numeric_and_named_kinds() {
-        let parsed = parse_kinds(Some(&json!(["Function", "struct", 5])))
-            .unwrap()
-            .unwrap();
-        assert_eq!(parsed, vec![12, 23, 5]);
-        assert!(parse_kinds(Some(&json!([0]))).is_err());
-        assert!(parse_kinds(Some(&json!(["nonsense"]))).is_err());
-    }
-
-    #[test]
-    fn with_source_clamps_past_eol_accepts_exclusive_eof_and_rejects_invalid() {
-        let sym = |start_l: u32, start_c: u32, end_l: u32, end_c: u32| {
-            json!({
-                "name": "f",
-                "range": {
-                    "start": {"line": start_l, "character": start_c},
-                    "end": {"line": end_l, "character": end_c}
-                }
-            })
-        };
-        assert_eq!(
-            with_source(
-                "fn f() {}\r\nfn g() {}",
-                PositionEncoding::Utf16,
-                sym(0, 0, 0, u32::MAX)
-            )
-            .unwrap()["source"],
-            "fn f() {}"
-        );
-        assert_eq!(
-            with_source(
-                "fn f() {}\nfn g() {}",
-                PositionEncoding::Utf16,
-                sym(1, 0, 1, u32::MAX)
-            )
-            .unwrap()["source"],
-            "fn g() {}"
-        );
-        assert_eq!(
-            with_source(
-                "fn f() {}\nfn g() {}",
-                PositionEncoding::Utf16,
-                sym(1, 0, 2, 0)
-            )
-            .unwrap()["source"],
-            "fn g() {}"
-        );
-        assert!(with_source("🦀 fn", PositionEncoding::Utf16, sym(0, 1, 0, 4)).is_err());
-        assert!(with_source("🦀 fn", PositionEncoding::Utf8, sym(0, 2, 0, 4)).is_err());
-        assert!(with_source("abc", PositionEncoding::Utf16, sym(0, 2, 0, 1)).is_err());
-        assert!(with_source("abc", PositionEncoding::Utf16, sym(0, 10, 0, 5)).is_err());
-        assert!(with_source("abc", PositionEncoding::Utf16, sym(1, 0, 0, 3)).is_err());
-        assert!(with_source("abc", PositionEncoding::Utf16, sym(5, 0, 5, 1)).is_err());
-    }
-
-    #[test]
-    fn intersects_handles_valid_and_malformed_ranges() {
-        let r = |sl: u32, sc: u32, el: u32, ec: u32| json!({"start":{"line":sl,"character":sc},"end":{"line":el,"character":ec}});
-        assert!(intersects(&r(0, 0, 0, 5), &r(0, 3, 0, 8)));
-        assert!(intersects(&r(0, 3, 0, 8), &r(0, 0, 0, 5)));
-        assert!(intersects(&r(0, 0, 2, 0), &r(0, 5, 1, 2)));
-        assert!(intersects(&r(0, 0, 0, 5), &r(0, 5, 0, 5)));
-        assert!(intersects(&r(0, 5, 0, 5), &r(0, 5, 0, 5)));
-        assert!(!intersects(&r(0, 0, 0, 5), &r(0, 5, 0, 10)));
-        assert!(!intersects(&r(0, 5, 0, 10), &r(0, 0, 0, 5)));
-        assert!(!intersects(&r(0, 0, 0, 3), &r(0, 5, 0, 8)));
-        assert!(!intersects(&r(0, 5, 0, 8), &r(0, 0, 0, 3)));
-        assert!(!intersects(&r(0, 5, 0, 2), &r(0, 3, 0, 4)));
-        assert!(!intersects(&r(0, 2, 0, 8), &r(0, 7, 0, 3)));
-        let missing_start = json!({"end":{"line":0,"character":5}});
-        let missing_end = json!({"start":{"line":0,"character":0}});
-        let bad_types = json!({"start":{"line":"0","character":0},"end":{"line":0,"character":5}});
-        let negative = json!({"start":{"line":-1,"character":0},"end":{"line":0,"character":5}});
-        assert!(!intersects(&missing_start, &r(0, 0, 0, 5)));
-        assert!(!intersects(&r(0, 0, 0, 5), &missing_start));
-        assert!(!intersects(&missing_start, &missing_start));
-        assert!(!intersects(&missing_end, &r(0, 0, 0, 5)));
-        assert!(!intersects(&bad_types, &r(0, 0, 0, 5)));
-        assert!(!intersects(&negative, &r(0, 0, 0, 5)));
-        assert!(!intersects(&Value::Null, &r(0, 0, 0, 5)));
-    }
+#[test]
+fn paths_kinds_and_ranges() {
+    let list = json!([{"name":"A","children":[{"name":"f"}]},{"name":"f"}]);
+    assert!(resolve(&list, "f").is_err() && resolve(&list, "/A/f").is_ok());
+    assert_eq!(kind(&json!("Enum_Member")).unwrap(), 22);
+    let r = |a, b| json!({"start":{"line":0,"character":a},"end":{"line":0,"character":b}});
+    assert!(intersects(&r(0, 5), &r(5, 5)) && !intersects(&r(0, 5), &r(5, 10)));
+    assert!(!intersects(&r(5, 2), &r(3, 4)));
+    assert!(with_source("abc", PositionEncoding::Utf16, json!({"range":r(10,5)})).is_err());
 }

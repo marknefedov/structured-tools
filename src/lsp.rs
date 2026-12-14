@@ -1,11 +1,13 @@
 use crate::{Error, Result};
+use process_wrap::tokio as pw;
 use serde_json::{Value, json};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::io::{BufRead, Read};
+use std::io::{self, BufRead, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
-use tokio::process::Command;
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
@@ -20,7 +22,6 @@ pub enum PositionEncoding {
     Utf16,
     Utf32,
 }
-
 impl PositionEncoding {
     pub fn parse(s: &str) -> Result<Self> {
         match s {
@@ -30,14 +31,10 @@ impl PositionEncoding {
             _ => Err(format!("unknown position encoding {s:?}").into()),
         }
     }
-
     pub fn from_capabilities(result: Option<&Value>) -> Self {
-        result
-            .and_then(|r| r["capabilities"]["positionEncoding"].as_str())
-            .and_then(|s| Self::parse(s).ok())
-            .unwrap_or(Self::Utf16)
+        let enc = result.and_then(|r| r["capabilities"]["positionEncoding"].as_str());
+        enc.and_then(|s| Self::parse(s).ok()).unwrap_or_default()
     }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Utf8 => "utf-8",
@@ -45,90 +42,59 @@ impl PositionEncoding {
             Self::Utf32 => "utf-32",
         }
     }
-
     pub fn offset(self, text: &str, pos: &Value) -> Option<usize> {
         self.offset_inner(text, pos, false)
     }
-
     pub fn offset_clamped(self, text: &str, pos: &Value) -> Option<usize> {
         self.offset_inner(text, pos, true)
     }
-
-    fn offset_inner(self, text: &str, pos: &Value, clamp_line: bool) -> Option<usize> {
+    fn offset_inner(self, text: &str, pos: &Value, clamp: bool) -> Option<usize> {
         let line = usize::try_from(pos["line"].as_u64()?).ok()?;
         let mut units = usize::try_from(pos["character"].as_u64()?).ok()?;
-        let mut offset = if line == 0 {
-            0
-        } else if let Some((idx, _)) = text.match_indices('\n').nth(line - 1) {
-            idx + 1
-        } else {
-            if clamp_line {
-                return Some(text.len());
-            }
-            let nl_count = text.bytes().filter(|&b| b == b'\n').count();
-            return (!text.is_empty()
-                && !text.ends_with('\n')
-                && line == nl_count + 1
-                && units == 0)
-                .then_some(text.len());
-        };
-        for ch in text[offset..].chars() {
+        let (mut off, mut cur) = (0, 0);
+        for seg in text.split_inclusive('\n').take(line) {
+            off += seg.len();
+            cur += 1;
+        }
+        let bad = !clamp && line > 0 && off == text.len() && !text.ends_with('\n') && units > 0;
+        if cur < line || bad {
+            return clamp.then_some(text.len());
+        }
+        for ch in text[off..].chars().take_while(|&c| c != '\r' && c != '\n') {
             if units == 0 {
                 break;
             }
-            if ch == '\r' || ch == '\n' {
-                return Some(offset);
-            }
-            let step = match self {
+            units = units.checked_sub(match self {
                 Self::Utf8 => ch.len_utf8(),
                 Self::Utf16 => ch.len_utf16(),
                 Self::Utf32 => 1,
-            };
-            units = units.checked_sub(step)?;
-            offset += ch.len_utf8();
+            })?;
+            off += ch.len_utf8();
         }
-        Some(offset)
+        Some(off)
     }
-
     pub fn position(self, text: &str, offset: usize) -> Option<Value> {
-        if offset > text.len() || !text.is_char_boundary(offset) {
-            return None;
-        }
-        let prefix = &text[..offset];
-        let line = prefix.bytes().filter(|&b| b == b'\n').count();
-        let tail = prefix.rsplit('\n').next().unwrap_or("");
-        let character = match self {
+        let pre = text.is_char_boundary(offset).then(|| &text[..offset])?;
+        let line = pre.bytes().filter(|&b| b == b'\n').count();
+        let tail = pre.rsplit('\n').next().unwrap_or("");
+        let ch = match self {
             Self::Utf8 => tail.len(),
             Self::Utf16 => tail.encode_utf16().count(),
             Self::Utf32 => tail.chars().count(),
         };
-        Some(json!({"line": line, "character": character}))
+        Some(json!({"line": line, "character": ch}))
     }
-
     pub fn convert_position(self, text: &str, pos: &Value, to: Self) -> Option<Value> {
-        self.convert_position_inner(text, pos, to, false)
+        self.convert_inner(text, pos, to, false)
     }
-
-    fn convert_position_inner(
-        self,
-        text: &str,
-        pos: &Value,
-        to: Self,
-        clamp: bool,
-    ) -> Option<Value> {
-        if self == to {
-            return Some(pos.clone());
-        }
+    fn convert_inner(self, text: &str, pos: &Value, to: Self, clamp: bool) -> Option<Value> {
         let off = self.offset_inner(text, pos, clamp)?;
-        to.position(text, off)
+        let same = self == to;
+        same.then(|| pos.clone()).or_else(|| to.position(text, off))
     }
-
     pub fn convert_range_clamped(self, text: &str, range: &Value, to: Self) -> Option<Value> {
-        if self == to {
-            return Some(range.clone());
-        }
-        let start = self.convert_position_inner(text, &range["start"], to, true)?;
-        let end = self.convert_position_inner(text, &range["end"], to, true)?;
+        let start = self.convert_inner(text, &range["start"], to, true)?;
+        let end = self.convert_inner(text, &range["end"], to, true)?;
         Some(json!({"start": start, "end": end}))
     }
 }
@@ -143,530 +109,312 @@ pub fn simplified(path: &Path) -> &Path {
     }
     path
 }
-
+pub(crate) fn disp(p: &Path) -> std::path::Display<'_> {
+    simplified(p).display()
+}
+pub(crate) fn canon(path: &Path, verb: &str) -> Result<PathBuf> {
+    path.canonicalize()
+        .map_err(|e| Error::from(e).context(format!("{verb} {}", disp(path))))
+}
 pub fn is_truly_relative(path: &Path) -> bool {
     path.is_relative()
         && !path.has_root()
         && !matches!(path.components().next(), Some(Component::Prefix(_)))
 }
-
-fn push_percent_encoded(out: &mut String, bytes: &[u8]) {
-    for &b in bytes {
-        if b.is_ascii_alphanumeric()
-            || matches!(
-                b,
-                b'/' | b'-'
-                    | b'_'
-                    | b'.'
-                    | b'~'
-                    | b':'
-                    | b'!'
-                    | b'$'
-                    | b'&'
-                    | b'\''
-                    | b'('
-                    | b')'
-                    | b'*'
-                    | b'+'
-                    | b','
-                    | b';'
-                    | b'='
-                    | b'@'
-            )
-        {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
+pub fn normalize_abs(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for comp in simplified(&abs).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
+    out
 }
-
-pub fn file_uri(path: &Path) -> Result<String> {
-    let path = simplified(path);
-    ensure!(path.is_absolute(), "invalid file path: {}", path.display());
-    let mut uri = String::from("file://");
+pub fn path_starts_with(child: &Path, parent: &Path) -> bool {
     #[cfg(windows)]
     {
-        let s = path
-            .to_str()
-            .ok_or_else(|| format!("invalid file path: {}", path.display()))?;
-        let bytes = s.as_bytes();
-        ensure!(
-            bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':'),
-            "invalid file path: {}",
-            path.display()
-        );
-        uri.push('/');
-        uri.push((bytes[0] as char).to_ascii_lowercase());
-        uri.push(':');
-        push_percent_encoded(&mut uri, s[2..].replace('\\', "/").as_bytes());
+        let mut c = simplified(child).components();
+        simplified(parent).components().all(|p| {
+            let ps = p.as_os_str().to_string_lossy();
+            c.next()
+                .is_some_and(|x| x.as_os_str().to_string_lossy().eq_ignore_ascii_case(&ps))
+        })
     }
+    #[cfg(not(windows))]
+    child.starts_with(parent)
+}
+
+fn local_file_rest(uri: &str) -> Option<&str> {
+    let head = uri.get(..7)?;
+    let (host, raw) = head
+        .eq_ignore_ascii_case("file://")
+        .then(|| &uri[7..])?
+        .split_once('/')?;
+    let local = host.is_empty() || host.eq_ignore_ascii_case("localhost");
+    (local && !raw.starts_with('/')).then_some(raw)
+}
+pub fn file_uri(path: &Path) -> Result<String> {
+    let path = simplified(path);
+    let err = || format!("invalid file path: {}", path.display());
+    ensure!(path.is_absolute(), "{}", err());
+    let mut uri = String::from("file://");
+    #[cfg(windows)]
+    let rest = {
+        let s = path.to_str().ok_or_else(err)?;
+        let b = s.as_bytes();
+        let ok = b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':');
+        ensure!(ok, "{}", err());
+        let _ = write!(uri, "/{}:", (b[0] as char).to_ascii_lowercase());
+        s[2..].replace('\\', "/")
+    };
+    #[cfg(windows)]
+    let bytes = rest.as_bytes();
     #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        push_percent_encoded(&mut uri, path.as_os_str().as_bytes());
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str());
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || b"/-_.~:!'()*+,;=$&@".contains(&b) {
+            uri.push(b as char);
+        } else {
+            let _ = write!(uri, "%{b:02X}");
+        }
     }
     Ok(uri)
 }
-
 pub fn file_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri
-        .get(..7)
-        .filter(|s| s.eq_ignore_ascii_case("file://"))
-        .map(|_| &uri[7..])?
-        .split(['?', '#'])
-        .next()?;
-    let (host, raw) = rest.split_once('/')?;
-    if (!host.is_empty() && !host.eq_ignore_ascii_case("localhost")) || raw.starts_with('/') {
-        return None;
-    }
-    let bytes = raw.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len() + 1);
+    let bytes = local_file_rest(uri.split(['?', '#']).next()?)?.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 1);
     #[cfg(unix)]
-    decoded.push(b'/');
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = if bytes[i] == b'%' {
-            let hi = (*bytes.get(i + 1)? as char).to_digit(16)? as u8;
-            let lo = (*bytes.get(i + 2)? as char).to_digit(16)? as u8;
-            i += 3;
-            (hi << 4) | lo
+    out.push(b'/');
+    let mut it = bytes.iter().copied();
+    while let Some(b) = it.next() {
+        let b = if b == b'%' {
+            let h = |c| (c as char).to_digit(16).map(|d| d as u8);
+            (h(it.next()?)? << 4) | h(it.next()?)?
         } else {
-            i += 1;
-            bytes[i - 1]
+            b
         };
         if b == 0 {
             return None;
         }
-        decoded.push(b);
+        out.push(b);
     }
     #[cfg(windows)]
     {
-        let s = String::from_utf8(decoded).ok()?;
+        let s = String::from_utf8(out).ok()?;
         let b = s.as_bytes();
-        if !b.first().is_some_and(u8::is_ascii_alphabetic) || b.get(1) != Some(&b':') {
-            return None;
+        let ok = b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':');
+        match ok.then_some(b.get(2))? {
+            None => Some(PathBuf::from(format!("{s}\\"))),
+            Some(&b'/') => Some(PathBuf::from(s.replace('/', "\\"))),
+            _ => None,
         }
-        if b.len() == 2 {
-            return Some(PathBuf::from(format!("{s}\\")));
-        }
-        if b.get(2) != Some(&b'/') {
-            return None;
-        }
-        Some(PathBuf::from(s.replace('/', "\\")))
     }
     #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
-    }
+    Some(PathBuf::from(
+        <OsString as std::os::unix::ffi::OsStringExt>::from_vec(out),
+    ))
 }
-
 pub fn uri_key(uri: &str) -> String {
-    if let Some(path) = file_path(uri)
-        && let Ok(path) = path.canonicalize()
-        && let Ok(key) = file_uri(&path)
-    {
-        return key;
-    }
-    normalize_drive(uri)
+    let c = file_path(uri).and_then(|p| p.canonicalize().ok());
+    c.and_then(|p| file_uri(&p).ok())
+        .unwrap_or_else(|| normalize_drive(uri))
 }
-
 fn normalize_drive(uri: &str) -> String {
     #[cfg(windows)]
-    if let Some(rest) = uri.strip_prefix("file:///")
-        && let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic)
-        && let Some(path) = rest[1..]
-            .strip_prefix(':')
-            .or_else(|| rest[1..].strip_prefix("%3A"))
-            .or_else(|| rest[1..].strip_prefix("%3a"))
+    if let Some(rest) = local_file_rest(uri)
+        && let Some(d) = rest.chars().next().filter(char::is_ascii_alphabetic)
+        && let Some(p) = [":", "%3A", "%3a"]
+            .iter()
+            .find_map(|k| rest[1..].strip_prefix(k))
     {
-        return format!("file:///{}:{path}", drive.to_ascii_lowercase());
+        return format!("file:///{}:{p}", d.to_ascii_lowercase());
     }
     uri.to_owned()
 }
-
 pub fn project_file(root: &Path, path: &Path) -> Result<PathBuf> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|e| Error::from(e).context(format!("resolving {}", simplified(path).display())))?;
-    ensure!(
-        canonical.starts_with(root),
-        "path {} is outside project root {}",
-        simplified(&canonical).display(),
-        simplified(root).display()
-    );
-    ensure!(
-        canonical.is_file(),
-        "expected a file, got directory {}",
-        simplified(&canonical).display()
-    );
-    ensure!(
-        canonical.metadata()?.len() <= MAX_SOURCE_BYTES,
-        "source file exceeds 4 MiB"
-    );
-    Ok(canonical)
+    let c = canon(path, "resolving")?;
+    let (dc, dr, ok) = (disp(&c), disp(root), path_starts_with(&c, root));
+    ensure!(ok, "path {dc} is outside project root {dr}");
+    ensure!(c.is_file(), "expected a file, got directory {dc}");
+    let len = c.metadata()?.len();
+    ensure!(len <= MAX_SOURCE_BYTES, "source file exceeds 4 MiB");
+    Ok(c)
 }
-
 pub fn uri_path(root: &Path, uri: &str) -> Result<PathBuf> {
-    let path = file_path(uri).ok_or_else(|| format!("expected local file URI, got {uri:?}"))?;
-    project_file(root, &path)
+    let p = file_path(uri).ok_or_else(|| format!("expected local file URI, got {uri:?}"))?;
+    project_file(root, &p)
 }
-
-pub fn discover_project_root(
-    start: &Path,
-    client_roots: &[PathBuf],
-    home: Option<&Path>,
-) -> Result<PathBuf> {
-    let dir = if start.is_file() {
-        start.parent().unwrap_or(start)
-    } else {
-        start
+pub fn discover_project_root(p: &Path, ws: &[PathBuf], home: Option<&Path>) -> Result<PathBuf> {
+    let c = canon(
+        p.is_file().then(|| p.parent()).flatten().unwrap_or(p),
+        "resolving",
+    )?;
+    ensure!(c.is_dir(), "project root must be a directory: {}", disp(&c));
+    let home = home.and_then(|h| h.canonicalize().ok());
+    let find = |name: &str, file: bool| {
+        let has = |a: &&Path| {
+            let m = simplified(a).join(name);
+            if file { m.is_file() } else { m.exists() }
+        };
+        let a = c
+            .ancestors()
+            .find(has)
+            .filter(|&a| home.as_deref() != Some(a))?;
+        Some(a.to_path_buf())
     };
-    let canonical = dir
-        .canonicalize()
-        .map_err(|e| Error::from(e).context(format!("resolving {}", simplified(dir).display())))?;
-    ensure!(
-        canonical.is_dir(),
-        "project root must be a directory: {}",
-        simplified(&canonical).display()
-    );
-
-    let canonical_home = home.and_then(|h| h.canonicalize().ok());
-    let deepest_client = client_roots
-        .iter()
-        .filter(|r| canonical.starts_with(r))
-        .max_by_key(|r| r.components().count());
-
-    if let Some(git) = canonical
-        .ancestors()
-        .find(|p| simplified(p).join(".git").exists())
-        && canonical_home.as_deref() != Some(git)
-    {
-        return Ok(git.to_path_buf());
-    }
-
-    if let Some(client) = deepest_client {
-        return Ok(client.clone());
-    }
-
-    if let Some(cfg) = canonical
-        .ancestors()
-        .find(|p| simplified(p).join(".structured-tools.json").is_file())
-        && canonical_home.as_deref() != Some(cfg)
-    {
-        return Ok(cfg.to_path_buf());
-    }
-
-    Ok(canonical)
+    let ws_hit = ws.iter().filter(|r| path_starts_with(&c, r));
+    let client = || ws_hit.max_by_key(|r| r.components().count()).cloned();
+    let found = find(".git", false)
+        .or_else(client)
+        .or_else(|| find(".structured-tools.json", true));
+    Ok(found.unwrap_or(c))
 }
-
 pub fn initialize(root: &Path, init_options: Option<&Value>) -> Result<Value> {
-    let folder = json!({
-        "uri": file_uri(root)?,
-        "name": root.file_name().unwrap_or_default().to_string_lossy()
-    });
-    let mut params = json!({
-        "processId": std::process::id(),
-        "rootUri": folder["uri"],
-        "workspaceFolders": [folder],
-        "capabilities": {
-            "experimental": {"serverStatusNotification": true},
-            "workspace": {
-                "workspaceFolders": true,
-                "configuration": true,
-                "didChangeWatchedFiles": {"dynamicRegistration": false}
-            },
-            "textDocument": {
-                "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
-                "diagnostic": {},
-                "publishDiagnostics": {"versionSupport": true},
-                "callHierarchy": {},
-                "typeHierarchy": {},
-                "typeDefinition": {},
-                "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["", "quickfix", "refactor", "source"]}}}
-            },
-            "general": {"positionEncodings": ["utf-16"]}
-        }
-    });
+    let name = root.file_name().unwrap_or_default().to_string_lossy();
+    let f = json!({"uri": file_uri(root)?, "name": name});
+    let mut p = json!({"processId": std::process::id(), "rootUri": f["uri"], "workspaceFolders": [f], "capabilities": {
+        "experimental": {"serverStatusNotification": true}, "general": {"positionEncodings": ["utf-16"]},
+        "workspace": {"workspaceFolders": true, "configuration": true, "didChangeWatchedFiles": {"dynamicRegistration": false}},
+        "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": true}, "diagnostic": {},
+            "publishDiagnostics": {"versionSupport": true}, "callHierarchy": {}, "typeHierarchy": {}, "typeDefinition": {},
+            "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["", "quickfix", "refactor", "source"]}}}}
+    }});
     if let Some(opts) = init_options {
-        params["initializationOptions"] = opts.clone();
+        p["initializationOptions"] = opts.clone();
     }
-    Ok(params)
+    Ok(p)
 }
 
-pub struct Child {
-    pub inner: tokio::process::Child,
-    #[cfg(windows)]
-    job: Option<win_job::Job>,
-    #[cfg(unix)]
-    pgid: Option<libc::pid_t>,
-}
-
-#[cfg(windows)]
-mod win_job {
-    use std::ffi::c_void;
-    use std::ptr;
-
-    pub(super) struct Job(*mut c_void);
-    unsafe impl Send for Job {}
-
-    #[repr(C)]
-    struct ExtendedLimit {
-        _times: [i64; 2],
-        limit_flags: u32,
-        _working_set: [usize; 2],
-        _active: u32,
-        _affinity: usize,
-        _classes: [u32; 2],
-        _io: [u64; 6],
-        _mem: [usize; 4],
-    }
-
-    unsafe extern "system" {
-        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
-        fn SetInformationJobObject(
-            job: *mut c_void,
-            class: u32,
-            info: *const c_void,
-            len: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
-
-    impl Drop for Job {
-        fn drop(&mut self) {
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-
-    pub(super) fn attach(process: *mut c_void) -> Option<Job> {
-        unsafe {
-            let job = CreateJobObjectW(ptr::null_mut(), ptr::null());
-            if job.is_null() {
-                return None;
-            }
-            let job = Job(job);
-            let mut info: ExtendedLimit = std::mem::zeroed();
-            info.limit_flags = 0x2000;
-            let ok = SetInformationJobObject(
-                job.0,
-                9,
-                (&raw const info).cast(),
-                size_of::<ExtendedLimit>() as u32,
-            ) != 0
-                && AssignProcessToJobObject(job.0, process) != 0;
-            ok.then_some(job)
-        }
-    }
-}
-
+pub struct Child(Box<dyn pw::ChildWrapper>);
 impl Child {
+    pub fn id(&self) -> Option<u32> {
+        self.0.id()
+    }
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.0.stdin().take()
+    }
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.0.stdout().take()
+    }
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.0.stderr().take()
+    }
+    pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        self.0.wait().await
+    }
     pub fn kill_tree(&mut self) {
-        #[cfg(windows)]
-        let _ = self.job.take();
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid.take() {
-            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        if self.0.id().is_none() {
+            return;
         }
-        let _ = self.inner.start_kill();
+        let _ = self.0.start_kill();
     }
 }
-
 impl Drop for Child {
     fn drop(&mut self) {
         self.kill_tree();
     }
 }
-
 pub fn same_dir_path(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| {
-        let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let mut out = PathBuf::new();
-        for comp in simplified(&abs).components() {
-            match comp {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                        out.pop();
-                    }
-                }
-                other => out.push(other.as_os_str()),
-            }
-        }
-        out
-    };
+    #[cfg(windows)]
     let eq = |x: &Path, y: &Path| {
-        #[cfg(windows)]
-        {
-            simplified(x)
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&simplified(y).to_string_lossy())
-        }
-        #[cfg(not(windows))]
-        {
-            x == y
-        }
+        simplified(x)
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&simplified(y).to_string_lossy())
     };
-    let na = norm(a);
-    let nb = norm(b);
-    if eq(&na, &nb) {
-        return true;
-    }
-    if let (Ok(ca), Ok(cb)) = (a.canonicalize(), b.canonicalize()) {
-        return eq(&ca, &cb);
-    }
-    false
+    #[cfg(not(windows))]
+    let eq = |x: &Path, y: &Path| x == y;
+    eq(&normalize_abs(a), &normalize_abs(b))
+        || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if eq(&x, &y))
 }
-
-pub fn sanitize_child_path(
-    orig_path: Option<&std::ffi::OsStr>,
-    shim_dir: Option<&Path>,
-    child_cwd: &Path,
-) -> Option<std::ffi::OsString> {
-    let orig = orig_path?;
-    let Some(shim_dir) = shim_dir else {
+pub fn sanitize_child_path(p: Option<&OsStr>, shim: Option<&Path>, cwd: &Path) -> Option<OsString> {
+    let orig = p?;
+    let Some(shim) = shim else {
         return Some(orig.to_os_string());
     };
-    let mut kept = Vec::new();
-    for entry in std::env::split_paths(orig) {
-        if entry.as_os_str().is_empty() {
-            if !same_dir_path(child_cwd, shim_dir) {
-                kept.push(entry);
-            }
-            continue;
-        }
-        let resolved = if entry.is_absolute() {
-            entry.clone()
-        } else {
-            simplified(child_cwd).join(&entry)
-        };
-        if !same_dir_path(&resolved, shim_dir) {
-            kept.push(entry);
-        }
-    }
-    if kept.is_empty() {
-        return None;
-    }
-    std::env::join_paths(kept).ok()
+    let keep = |e: &PathBuf| !same_dir_path(&simplified(cwd).join(e), shim);
+    let kept: Vec<_> = std::env::split_paths(orig).filter(keep).collect();
+    (!kept.is_empty()).then(|| std::env::join_paths(kept).ok())?
 }
-
 pub fn spawn(
     root: &Path,
     program: &Path,
-    args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<Child> {
     let cwd = simplified(root);
-    let mut std_cmd = std::process::Command::new(program);
-    std_cmd
-        .args(args)
-        .current_dir(cwd)
-        .env_remove(INTERNAL_BROKER_ENV)
-        .env(UPSTREAM_ENV, "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let orig_path = std::env::var_os("PATH");
-    if orig_path.is_some() {
-        let shim_dir = crate::shim::shim_dir().ok().flatten();
-        match sanitize_child_path(orig_path.as_deref(), shim_dir.as_deref(), cwd) {
-            Some(clean) => {
-                std_cmd.env("PATH", clean);
-            }
-            None => {
-                std_cmd.env_remove("PATH");
-            }
+    let mut cmd = pw::CommandWrap::with_new(program, |c| {
+        c.args(args).current_dir(cwd);
+        c.env_remove(INTERNAL_BROKER_ENV).env(UPSTREAM_ENV, "1");
+        c.stdin(Stdio::piped()).stdout(Stdio::piped());
+        c.stderr(Stdio::piped());
+        if let Some(orig) = std::env::var_os("PATH") {
+            let shim = crate::shim::shim_dir().ok().flatten();
+            match sanitize_child_path(Some(&orig), shim.as_deref(), cwd) {
+                Some(clean) => c.env("PATH", clean),
+                None => c.env_remove("PATH"),
+            };
         }
-    }
+    });
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        std_cmd.creation_flags(0x0800_0000);
-    }
+    cmd.wrap(pw::CreationFlags(0x0800_0000)).wrap(pw::JobObject);
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        std_cmd.process_group(0);
-        #[cfg(target_os = "linux")]
-        unsafe {
-            std_cmd.pre_exec(|| {
-                libc::prctl(
-                    libc::PR_SET_PDEATHSIG,
-                    libc::SIGKILL as libc::c_ulong,
-                    0usize,
-                    0usize,
-                    0usize,
-                );
-                Ok(())
-            });
-        }
-    }
-    let mut cmd = Command::from(std_cmd);
-    cmd.kill_on_drop(true);
-    let inner = cmd
-        .spawn()
-        .map_err(|e| Error::from(e).context(format!("starting {}", program.display())))?;
-    #[cfg(windows)]
-    let job = inner.raw_handle().and_then(win_job::attach);
-    #[cfg(unix)]
-    let pgid = inner.id().map(|pid| pid as libc::pid_t);
-    Ok(Child {
-        inner,
-        #[cfg(windows)]
-        job,
-        #[cfg(unix)]
-        pgid,
-    })
+    cmd.wrap(pw::ProcessGroup::leader());
+    #[cfg(target_os = "linux")]
+    cmd.wrap(pw::PropagateThreadDeath::new(9)?);
+    cmd.wrap(pw::KillOnDrop);
+    let ctx = || format!("starting {}", program.display());
+    let child = cmd.spawn().map_err(|e| Error::from(e).context(ctx()))?;
+    Ok(Child(child))
 }
 
-fn parse_content_length(line: &str, length: &mut Option<usize>) -> Result<()> {
+fn parse_header(line: &str, length: &mut Option<usize>) -> Result<Option<usize>> {
+    if line == "\r\n" || line == "\n" {
+        let n = length.ok_or("missing Content-Length")?;
+        ensure!(n <= MAX_FRAME_BYTES, "LSP frame exceeds 16 MiB");
+        return Ok(Some(n));
+    }
     if let Some((name, n)) = line.split_once(':')
         && name.eq_ignore_ascii_case("Content-Length")
     {
         ensure!(length.is_none(), "duplicate Content-Length header");
-        *length = Some(n.trim().parse::<usize>()?);
+        let n = n.trim();
+        let ok = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        ensure!(ok, "invalid Content-Length");
+        *length = Some(n.parse()?);
     }
-    Ok(())
+    Ok(None)
 }
-
 pub async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
-    let mut length = None;
-    let mut headers = reader.take(8192);
-    loop {
-        let mut line = String::new();
-        ensure!(
-            headers.read_line(&mut line).await? > 0,
-            "language server closed stdout or sent oversized headers"
-        );
-        if line == "\r\n" || line == "\n" {
-            break;
+    let (mut len, mut headers, mut line) = (None, reader.take(8192), String::new());
+    let eof = "language server closed stdout or sent oversized headers";
+    let n = loop {
+        line.clear();
+        ensure!(headers.read_line(&mut line).await? > 0, "{eof}");
+        if let Some(n) = parse_header(&line, &mut len)? {
+            break n;
         }
-        parse_content_length(&line, &mut length)?;
-    }
-    let n = length.ok_or("missing Content-Length")?;
-    ensure!(n <= MAX_FRAME_BYTES, "LSP frame exceeds 16 MiB");
+    };
     let mut body = vec![0; n];
     reader.read_exact(&mut body).await?;
     Ok(serde_json::from_slice(&body)?)
 }
-
 pub fn read_frame_bytes_sync(input: &mut impl BufRead) -> Result<Vec<u8>> {
-    let mut length = None;
-    let mut headers = input.by_ref().take(8192);
-    loop {
-        let mut line = String::new();
-        ensure!(
-            headers.read_line(&mut line)? > 0,
-            "missing initialize frame"
-        );
-        if line == "\r\n" || line == "\n" {
-            break;
+    let (mut len, mut headers, mut line) = (None, input.by_ref().take(8192), String::new());
+    let n = loop {
+        line.clear();
+        let k = headers.read_line(&mut line)?;
+        ensure!(k > 0, "missing initialize frame");
+        if let Some(n) = parse_header(&line, &mut len)? {
+            break n;
         }
-        parse_content_length(&line, &mut length)?;
-    }
-    let n = length.ok_or("missing Content-Length")?;
-    ensure!(n <= MAX_FRAME_BYTES, "LSP frame exceeds 16 MiB");
+    };
     let mut body = vec![0; n];
     input.read_exact(&mut body)?;
     Ok(body)
@@ -675,248 +423,75 @@ pub fn read_frame_bytes_sync(input: &mut impl BufRead) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[tokio::test]
-    async fn frames_use_byte_lengths_and_reject_duplicates() {
-        let mut input = "Content-Type: application/json\r\ncontent-length: 6\r\n\r\n\"🦀\"Content-Length: 2\n\n{}".as_bytes();
-        assert_eq!(read_frame(&mut input).await.unwrap(), "🦀");
-        assert_eq!(read_frame(&mut input).await.unwrap(), json!({}));
-        assert!(input.is_empty());
-
-        let mut dup = b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice();
-        assert!(read_frame(&mut dup).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_lengths_and_incomplete_frames() {
-        for frame in [
+    async fn frames_parse_and_reject_invalid() {
+        let raw = "Content-Type: x\r\ncontent-length: 6\r\n\r\n\"🦀\"Content-Length: 2\n\n{}";
+        let mut ok = raw.as_bytes();
+        assert_eq!(read_frame(&mut ok).await.unwrap(), "🦀");
+        assert_eq!(read_frame(&mut ok).await.unwrap(), json!({}));
+        for bad in [
             "\r\n{}",
             "Content-Length: -1\r\n\r\n{}",
+            "Content-Length: +2\r\n\r\n{}",
             "Content-Length: 3\r\n\r\n{}",
             "Content-Length: 2\r\n\r\n{]",
+            "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
         ] {
-            assert!(
-                read_frame(&mut frame.as_bytes()).await.is_err(),
-                "{frame:?}"
-            );
+            assert!(read_frame(&mut bad.as_bytes()).await.is_err(), "{bad:?}");
         }
-        let mut oversized = b"Content-Length: 16777217\r\n\r\n".as_slice();
-        let error = read_frame(&mut oversized).await.unwrap_err();
-        assert!(error.to_string().contains("exceeds"), "{error}");
+        let mut big = &b"Content-Length: 16777217\r\n\r\n"[..];
+        let err = read_frame(&mut big).await.unwrap_err().to_string();
+        assert!(err.contains("exceeds"));
     }
-
     #[test]
-    fn position_encoding_conversions_check_char_boundaries() {
-        let text = "x\r\n🦀 fn";
-        let utf16 = json!({"line": 1, "character": 3});
-        assert_eq!(
-            PositionEncoding::Utf16.convert_position(text, &utf16, PositionEncoding::Utf8),
-            Some(json!({"line": 1, "character": 5}))
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.convert_position(text, &utf16, PositionEncoding::Utf32),
-            Some(json!({"line": 1, "character": 2}))
-        );
-        assert_eq!(PositionEncoding::Utf16.position(text, 4), None);
-        assert_eq!(
-            PositionEncoding::Utf16.offset("🦀", &json!({"line": 0, "character": 1})),
-            None
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset_clamped("🦀", &json!({"line": 0, "character": 1})),
-            None
-        );
-        assert_eq!(
-            PositionEncoding::Utf8.offset("🦀", &json!({"line": 0, "character": 1})),
-            None
-        );
-        assert_eq!(
-            PositionEncoding::Utf8.offset_clamped("🦀", &json!({"line": 0, "character": 2})),
-            None
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset("🦀 fn", &json!({"line": 0, "character": u32::MAX})),
-            Some("🦀 fn".len())
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset(text, &json!({"line": 0, "character": u32::MAX})),
-            Some(1)
-        );
-        assert_eq!(
-            PositionEncoding::Utf16
-                .offset_clamped("🦀 fn", &json!({"line": 0, "character": u32::MAX})),
-            Some("🦀 fn".len())
-        );
-    }
-
-    #[test]
-    fn exclusive_eof_and_line_clamping_without_trailing_newline() {
-        let one = "fn f() {}";
-        assert_eq!(
-            PositionEncoding::Utf16.offset(one, &json!({"line": 1, "character": 0})),
-            Some(one.len())
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset(one, &json!({"line": 1, "character": 1})),
-            None
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset(one, &json!({"line": 2, "character": 0})),
-            None
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset_clamped(one, &json!({"line": 1, "character": 5})),
-            Some(one.len())
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset_clamped(one, &json!({"line": 99, "character": 0})),
-            Some(one.len())
-        );
-
-        let two = "a\r\n🦀b";
-        assert_eq!(
-            PositionEncoding::Utf16.offset(two, &json!({"line": 0, "character": u32::MAX})),
-            Some(1)
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset(two, &json!({"line": 2, "character": 0})),
-            Some(two.len())
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset(two, &json!({"line": 2, "character": 1})),
-            None
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset_clamped(two, &json!({"line": 2, "character": 1})),
-            Some(two.len())
-        );
-
-        let trailing = "a\n";
-        assert_eq!(
-            PositionEncoding::Utf16.offset(trailing, &json!({"line": 1, "character": 0})),
-            Some(trailing.len())
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset(trailing, &json!({"line": 2, "character": 0})),
-            None
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset_clamped(trailing, &json!({"line": 2, "character": 0})),
-            Some(trailing.len())
-        );
-
-        assert_eq!(
-            PositionEncoding::Utf16.offset("", &json!({"line": 0, "character": 0})),
-            Some(0)
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset("", &json!({"line": 1, "character": 0})),
-            None
-        );
-        assert_eq!(
-            PositionEncoding::Utf16.offset_clamped("", &json!({"line": 1, "character": 0})),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn initialize_advertises_static_watched_files_capability() {
-        let root = std::env::temp_dir().canonicalize().unwrap();
-        let params = initialize(&root, None).unwrap();
-        assert_eq!(
-            params["capabilities"]["workspace"]["didChangeWatchedFiles"]["dynamicRegistration"],
-            false
-        );
-    }
-
-    #[test]
-    fn discover_project_root_prefers_enclosing_git_even_with_nested_client_root() {
-        let base =
-            std::env::temp_dir().join(format!("structured-tools-lsp-{}", std::process::id()));
-        let repo = base.join("repo");
-        let sub = repo.join("backend");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-        std::fs::create_dir_all(&sub).unwrap();
-        let canon_repo = repo.canonicalize().unwrap();
-        let canon_sub = sub.canonicalize().unwrap();
-        assert_eq!(
-            discover_project_root(&canon_sub, std::slice::from_ref(&canon_sub), None).unwrap(),
-            canon_repo
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn file_uri_round_trips_and_rejects_non_local() {
-        let sample = if cfg!(windows) {
-            Path::new(r"C:\my project\🦀\lib.rs")
-        } else {
-            Path::new("/my project/🦀/lib.rs")
-        };
-        let uri = file_uri(sample).unwrap();
-        assert!(uri.contains("my%20project/%F0%9F%A6%80/lib.rs"), "{uri}");
-        assert_eq!(file_path(&uri).unwrap(), sample);
-        assert!(file_path("https://example.com/lib.rs").is_none());
-        assert!(file_path("file://remote/share/lib.rs").is_none());
-        assert!(file_path("file:////remote/share/lib.rs").is_none());
+    fn position_encoding_and_uris() {
+        use PositionEncoding::{Utf8, Utf16, Utf32};
+        let p = |l: u64, c: u64| json!({"line": l, "character": c});
+        let (t, r) = ("x\r\n🦀 fn", json!({"start": p(0, 1), "end": p(0, 2)}));
+        assert_eq!(Utf16.convert_position(t, &p(1, 3), Utf8), Some(p(1, 5)));
+        assert_eq!(Utf16.convert_position(t, &p(1, 3), Utf32), Some(p(1, 2)));
+        assert!(Utf16.convert_position("🦀", &p(0, 1), Utf16).is_none());
+        assert!(Utf16.convert_range_clamped("🦀", &r, Utf16).is_none());
+        assert!(Utf16.position(t, 4).is_none() && Utf16.offset_clamped("", &p(1, 0)) == Some(0));
+        assert_eq!(Utf16.offset(t, &p(0, u32::MAX as u64)), Some(1));
+        for (e, s, l, c, cl, x) in [
+            (Utf16, "🦀", 0, 1, false, None),
+            (Utf8, "🦀", 0, 2, true, None),
+            (Utf16, "fn f() {}", 1, 0, false, Some(9)),
+            (Utf16, "fn f() {}", 1, 1, false, None),
+            (Utf16, "fn f() {}", 99, 0, true, Some(9)),
+            (Utf16, "a\r\n🦀b", 2, 0, false, Some(8)),
+            (Utf16, "a\n", 1, 0, false, Some(2)),
+            (Utf16, "a\n", 2, 0, false, None),
+            (Utf16, "", 1, 0, false, None),
+        ] {
+            assert_eq!(e.offset_inner(s, &p(l, c), cl), x);
+        }
+        let raw = [r"C:\my p\🦀\a.rs", "/my p/🦀/a.rs"][!cfg!(windows) as usize];
+        let (s, u) = (Path::new(raw), file_uri(Path::new(raw)).unwrap());
+        assert!(u.contains("my%20p/%F0%9F%A6%80/a.rs") && file_path(&u).unwrap() == s);
+        for bad in ["https://x/a.rs", "file://r/a.rs", "file:////r/a.rs"] {
+            assert!(file_path(bad).is_none());
+        }
         #[cfg(windows)]
         {
-            assert_eq!(
-                file_path("file:///C%3A/my%20project/l%69b.rs").unwrap(),
-                Path::new(r"C:\my project\lib.rs")
+            let (fp, p2) = (|u| file_path(u).unwrap(), Path::new);
+            assert_eq!(fp("file:///C%3A/a%20b/l%69b.rs"), p2(r"C:\a b\lib.rs"));
+            assert!(
+                fp("file:///C:") == p2(r"C:\") && simplified(p2(r"\\?\C:\foo")) == p2(r"C:\foo")
             );
-            assert_eq!(file_path("file:///C:").unwrap(), Path::new(r"C:\"));
-            assert_eq!(simplified(Path::new(r"\\?\C:\foo")), Path::new(r"C:\foo"));
-            assert_eq!(simplified(Path::new("//?/C:/foo")), Path::new("C:/foo"));
-            assert!(!is_truly_relative(Path::new("/src/main.rs")));
-            assert!(!is_truly_relative(Path::new("C:src/main.rs")));
-            assert!(is_truly_relative(Path::new("src/main.rs")));
+            let d = normalize_drive("FILE://LOCALHOST/C%3A/a.rs");
+            assert_eq!(d, "file:///c:/a.rs");
+            assert!(!is_truly_relative(p2("/a")) && !is_truly_relative(p2("C:a")));
+            assert!(is_truly_relative(p2("a/b")));
         }
     }
-
-    #[test]
-    fn sanitize_child_path_removes_shim_dir_and_preserves_order() {
-        let base =
-            std::env::temp_dir().join(format!("structured-tools-path-{}", std::process::id()));
-        let shims = base.join("shims");
-        let bin_a = base.join("bin-a");
-        let bin_b = base.join("bin-b");
-        std::fs::create_dir_all(&shims).unwrap();
-        std::fs::create_dir_all(&bin_a).unwrap();
-        std::fs::create_dir_all(&bin_b).unwrap();
-
-        assert_eq!(sanitize_child_path(None, Some(&shims), &base), None);
-
-        let joined = std::env::join_paths([
-            shims.as_path(),
-            bin_a.as_path(),
-            Path::new("shims"),
-            bin_b.as_path(),
-        ])
-        .unwrap();
-        let cleaned = sanitize_child_path(Some(joined.as_os_str()), Some(&shims), &base).unwrap();
-        let dirs: Vec<PathBuf> = std::env::split_paths(&cleaned).collect();
-        assert_eq!(dirs, vec![bin_a.clone(), bin_b.clone()]);
-
-        let only_shims = std::env::join_paths([shims.as_path()]).unwrap();
-        assert_eq!(
-            sanitize_child_path(Some(only_shims.as_os_str()), Some(&shims), &base),
-            None
-        );
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
     #[cfg(windows)]
     #[tokio::test]
     async fn attaches_windows_job_object() {
-        let mut child = spawn(
-            &std::env::temp_dir(),
-            Path::new("cmd.exe"),
-            ["/c", "exit", "0"],
-        )
-        .unwrap();
-        assert!(child.job.is_some());
-        let _ = child.inner.wait().await;
+        let cmd = Path::new("cmd.exe");
+        let mut c = spawn(&std::env::temp_dir(), cmd, ["/c", "exit", "0"]).unwrap();
+        assert!((&*c.0 as &dyn std::any::Any).is::<pw::JobObjectChild>());
+        let _ = c.wait().await;
     }
 }

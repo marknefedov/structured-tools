@@ -1,0 +1,904 @@
+#![forbid(unsafe_code)]
+mod common;
+use common::*;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
+
+const BODY: &str = "fn f() {}";
+const LIB: &str = "lib.rs";
+const RA: &str = "rust-analyzer";
+
+fn main() {
+    if env::var_os("SCRIPT_SERVER").is_some() {
+        return server();
+    }
+    let started = Instant::now();
+    macro_rules! scenarios {
+        ($($run:ident),*) => { [ $((stringify!($run), $run as fn(&Path))),* ] };
+    }
+    let cases = scenarios! {
+        indexing, timeout, shims, passthrough, launchers, polyglot, projects,
+        mixed, editors, proxy, tools, sharing, snapshot, safety, revisions,
+        trust, discovery, adopt, warnings, recovery, contention, initializing,
+        disconnect, agent_first, custom
+    };
+    let total = cases.len();
+    let queue = std::sync::Mutex::new(cases.into_iter());
+    let failures = std::sync::Mutex::new(vec![]);
+    thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                loop {
+                    let Some((name, run)) = queue.lock().unwrap().next() else {
+                        break;
+                    };
+                    let result = std::panic::catch_unwind(|| {
+                        let tmp = TempDir::new(name);
+                        let root = tmp.0.join("project");
+                        fs::create_dir_all(root.join(".git")).unwrap();
+                        write(&root, LIB, BODY);
+                        run(&root);
+                        if state(&root).exists() {
+                            empty(&root)
+                        }
+                    });
+                    if result.is_err() {
+                        failures.lock().unwrap().push(name)
+                    }
+                }
+            });
+        }
+    });
+    let failed = failures.into_inner().unwrap();
+    println!(
+        "{total} scenarios, {} failed in {:.2?}",
+        failed.len(),
+        started.elapsed()
+    );
+    assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+fn write(root: &Path, path: &str, data: impl AsRef<[u8]>) {
+    fs::write(root.join(path), data).unwrap()
+}
+fn base(root: &Path) -> &Path {
+    root.parent().unwrap()
+}
+fn uri(root: &Path) -> String {
+    file_uri(&root.join(LIB))
+}
+fn pos(path: impl AsRef<Path>) -> Value {
+    json!({"path":path.as_ref(),"line":0,"character":3})
+}
+fn rename() -> Value {
+    json!({"path":LIB,"name":"f","new_name":"g"})
+}
+fn wait(mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(12), "event timed out");
+        thread::sleep(Duration::from_millis(10))
+    }
+}
+fn editor(root: &Path) -> Editor {
+    let mut e = Editor::new(root, init(root));
+    e.open(&uri(root), 1, BODY);
+    e.status();
+    e
+}
+fn editors(root: &Path) {
+    let uri = uri(root);
+    let folders =
+        json!([{"name":"first","uri":file_uri(root)},{"name":"second","uri":file_uri(base(root))}]);
+    let open = |version| {
+        let mut e = Editor::new(
+            root,
+            json!({"processId":version,"capabilities":{},"workspaceFolders":folders}),
+        );
+        e.open(&uri, version, BODY);
+        e
+    };
+    let mut a = open(1);
+    let pid = a.status()["pid"].clone();
+    let mut b = open(12);
+    assert_eq!(b.status()["pid"], pid);
+    assert_eq!(b.status()["doc"]["version"], 1);
+    a.notify("test/diagnostics", json!({}));
+    assert_eq!(a.recv()["params"]["version"], 1);
+    assert_eq!(b.recv()["params"]["version"], 12);
+    a.send(json!({"id":7,"method":"test/pair","params":"a"}));
+    a.status();
+    b.send(json!({"id":7,"method":"test/pair","params":"b"}));
+    assert_eq!(a.recv()["result"]["params"], "a");
+    assert_eq!(b.recv()["result"]["params"], "b");
+    a.send(json!({"id":"C","method":"test/wait"}));
+    a.notify("$/cancelRequest", json!({"id":"C"}));
+    let err = a.recv();
+    assert_eq!(err["id"], "C");
+    assert_eq!(err["error"]["code"], -32800);
+    b.send(json!({"id":42,"method":"workspace/executeCommand","params":{"command":"edit"}}));
+    let callback = b.recv();
+    assert_eq!(callback["method"], "workspace/applyEdit");
+    b.send(json!({"id":callback["id"],"result":{"applied":true}}));
+    assert_eq!(b.recv()["result"]["applied"], true);
+    let edit =
+        json!({"method":"workspace/applyEdit","params":{"edit":{"changes":{(uri.clone()):[]}}}});
+    assert_eq!(a.request("test/ask", edit)["applied"], false);
+    b.send(json!({"id":"config","method":"test/ask","params":{"method":"workspace/configuration","params":{"items":[{}]}}}));
+    let q = a.recv();
+    assert_eq!(q["method"], "workspace/configuration");
+    b.send(json!({"id":q["id"],"result":["wrong"]}));
+    b.status();
+    a.send(json!({"id":q["id"],"result":["correct"]}));
+    assert_eq!(b.recv()["result"], json!(["correct"]));
+    for n in 0..270 {
+        b.open(&file_uri(&root.join(format!("{n}.rs"))), 1, BODY);
+    }
+    b.change(&uri, 13, json!({"range":range(3,4),"text":"edited"}));
+    let fork = b.status();
+    assert_ne!(fork["pid"], pid);
+    assert_eq!(fork["count"], 271);
+    assert_eq!(fork["doc"]["text"], "fn edited() {}");
+    assert_eq!(a.status()["doc"]["text"], BODY);
+    let mut c = open(2);
+    assert_eq!(c.recv()["params"]["version"], 2);
+    c.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({"event":{"added":[folders[1]],"removed":[folders[0]]}}),
+    );
+    assert_eq!(c.status()["folders"], json!([folders[1]]));
+    assert_eq!(a.status()["folders"], folders);
+    for e in [&mut c, &mut b, &mut a] {
+        assert_eq!(e.request("shutdown", Value::Null), Value::Null);
+    }
+}
+
+fn agent_first(root: &Path) {
+    adoption(root, false)
+}
+fn custom(root: &Path) {
+    adoption(root, true)
+}
+fn adoption(root: &Path, custom: bool) {
+    let mut m = Agent::new(root);
+    assert_eq!(m.read(LIB), BODY);
+    let pid = m.status()["servers"][RA].clone();
+    let mut opts = init(root);
+    if custom {
+        opts["initializationOptions"] = json!({"mode":"custom"})
+    }
+    let mut e = Editor::new(root, opts);
+    e.open(&uri(root), 1, "fn x() {}");
+    assert_eq!(e.status()["pid"] != pid, custom);
+    assert_eq!(m.read(LIB), "fn x() {}")
+}
+
+fn mixed(root: &Path) {
+    write(root, LIB, "fn d() {}");
+    let uri = uri(root).replace(LIB, "l%69b.rs");
+    let mut opts = init(root);
+    opts["capabilities"] =
+        json!({"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true}}});
+    let mut e = Editor::new(root, opts.clone());
+    e.open(&uri, 7, BODY);
+    let pid = e.status()["pid"].clone();
+    let mut m = Agent::new(root);
+    assert_eq!(m.read(LIB), BODY);
+    let st = m.status();
+    assert_eq!(st["servers"][RA], pid);
+    assert_eq!(st["sessions"][0]["editors"], 1);
+    assert!(st.get("warnings").is_none());
+    m.error(
+        "restart_language_server",
+        json!({"path":LIB}),
+        "used by an editor",
+    );
+    e.notify("test/diagnostics", json!({}));
+    assert_eq!(e.recv()["params"]["version"], 7);
+    let diags = m.tool("diagnostics", json!({"path":LIB}));
+    assert_eq!(diags[0]["message"], "test");
+    m.begin("hover", pos(LIB));
+    assert_eq!(e.recv()["method"], "test/lookupStarted");
+    e.change(&uri, 8, json!({"range":range(3,4),"text":"z"}));
+    e.notify("test/finish", Value::Null);
+    m.finish(true);
+    assert_eq!(m.read(LIB), "fn z() {}");
+    m.tool("rename_preview", rename());
+    for accepted in [false, true] {
+        m.begin("rename_symbol", rename());
+        let req = e.recv();
+        assert_eq!(req["method"], "workspace/applyEdit");
+        let delta = &req["params"]["edit"]["documentChanges"][0];
+        assert_eq!(delta["textDocument"], json!({"uri":uri,"version":8}));
+        assert_eq!(delta["edits"][0]["newText"], "g");
+        e.send(json!({"id":req["id"],"result":{"applied":accepted,"failureReason":"rejected"}}));
+        m.finish(!accepted);
+        assert_eq!(fs::read_to_string(root.join(LIB)).unwrap(), "fn d() {}")
+    }
+    e.notify("textDocument/didClose", json!({"textDocument":{"uri":uri}}));
+    e.status();
+    assert_eq!(m.read(LIB), "fn d() {}");
+    e.open(&uri, 9, BODY);
+    e.status();
+    let mut b = Editor::new(root, opts);
+    b.open(&uri, 1, BODY);
+    assert_eq!(b.status()["pid"], pid);
+    m.error("rename_symbol", rename(), "multiple editors");
+    b.change(&uri, 2, json!({"text":"fn x() {}"}));
+    assert_ne!(b.status()["pid"], pid);
+    m.error(
+        "read_symbol",
+        json!({"path":LIB,"name":"f"}),
+        "conflicting editor sessions",
+    );
+}
+
+fn proxy(root: &Path) {
+    let spawn = || {
+        let mut cmd = command(root);
+        cmd.args(["lsp", "--"]).arg(driver()).stderr(Stdio::piped());
+        let mut e = Editor::spawn(&mut cmd);
+        let mut err = BufReader::new(e.0.stderr.take().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let mut line = String::new();
+            err.read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+        });
+        (e, rx)
+    };
+    let (mut a, err1) = spawn();
+    let mut opts = init(root);
+    opts["workDoneToken"] = json!("one");
+    a.send(json!({"id":1,"method":"initialize","params":opts}));
+    let prog = a.recv();
+    assert_eq!(prog["method"], "$/progress");
+    assert_eq!(prog["params"]["token"], "one");
+    assert_eq!(prog["params"]["value"]["kind"], "begin");
+    let pid = a.recv()["result"]["pid"].clone();
+    a.notify("initialized", json!({}));
+    let (mut b, err2) = spawn();
+    opts["workDoneToken"] = json!("two");
+    assert_eq!(b.request("initialize", opts)["pid"], pid);
+    b.notify("initialized", json!({}));
+    b.status();
+    a.notify("test/stderr", Value::Null);
+    for rx in [err1, err2] {
+        let line = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(line.trim(), "from server")
+    }
+    drop(b);
+    let u = uri(root);
+    write(root, "b.rs", BODY);
+    a.open(&u, 1, BODY);
+    a.open(&file_uri(&root.join("b.rs")), 1, "fn b() {}");
+    a.change(&u,2,json!({"range":{"start":{"line":99,"character":0},"end":{"line":99,"character":1}},"text":"x"}));
+    assert_eq!(a.status()["doc"]["version"], 2);
+    let mut m = Agent::new(root);
+    m.error("read_symbol", json!({"path":LIB,"name":"f"}), "out of sync");
+    assert_eq!(m.read("b.rs"), "fn b() {}");
+    a.change(&u, 3, json!({"text":BODY}));
+    assert_eq!(a.status()["doc"]["version"], 3);
+    assert_eq!(m.read(LIB), BODY)
+}
+
+fn tools(root: &Path) {
+    write(root, "push", "");
+    let mut m = Agent::new(root);
+    let args = json!({"path":LIB,"name":"Outer/f"});
+    assert_eq!(m.read(LIB), BODY);
+    let query = json!({"path":LIB,"scope":"file","query":"Outer","depth":1,"include_body":true,"kinds":["Class"]});
+    let found = m.tool("find_symbol", query);
+    assert_eq!(found[0]["children"][0]["name_path"], "Outer/f");
+    let diag = json!({"path":LIB});
+    assert_eq!(m.tool("diagnostics", diag.clone())[0]["message"], "test");
+    write(root, "pull", "");
+    m.tool("restart_language_server", diag.clone());
+    assert_eq!(m.tool("diagnostics", diag)[0]["message"], "test");
+    let refs = m.tool("referencing_symbols", args.clone());
+    assert_eq!(refs[0]["symbol"]["name"], "f");
+    let queries = "type_definition signature_help document_highlights code_actions";
+    for name in queries.split_whitespace() {
+        m.tool(name, args.clone());
+    }
+    for (name, key) in [
+        ("type_hierarchy", "subtypes"),
+        ("incoming_calls", "incoming"),
+        ("outgoing_calls", "outgoing"),
+    ] {
+        assert!(m.tool(name, args.clone())[0][key].is_array())
+    }
+    let body = || fs::read_to_string(root.join(LIB)).unwrap();
+    m.tool("rename_preview", rename());
+    assert_eq!(body(), BODY);
+    m.tool("rename_symbol", rename());
+    assert_eq!(body(), "fn g() {}");
+    for (name, content, expected) in [
+        ("replace_symbol_body", BODY, BODY),
+        ("insert_before_symbol", "// hi\n", "// hi\nfn f() {}"),
+        ("insert_after_symbol", "\n// end", "fn f() {}\n// end"),
+    ] {
+        m.tool(name, json!({"path":LIB,"name":"f","content":content}));
+        assert_eq!(body(), expected);
+        write(root, LIB, BODY);
+    }
+    write(root, "used", "");
+    m.error("safe_delete_symbol", args.clone(), "still referenced");
+    assert_eq!(body(), BODY);
+    fs::remove_file(root.join("used")).unwrap();
+    m.tool("safe_delete_symbol", args);
+    assert_eq!(body(), "")
+}
+
+fn configured(root: &Path, servers: Value) -> Command {
+    let cfg = base(root).join("user.json");
+    fs::write(&cfg, json!({"servers":servers}).to_string()).unwrap();
+    let mut cmd = launch(root, &binary());
+    cmd.env("STRUCTURED_TOOLS_CONFIG", cfg);
+    cmd
+}
+fn polyglot(root: &Path) {
+    for dir in ["backend", "frontend"] {
+        fs::create_dir(root.join(dir)).unwrap()
+    }
+    let files =
+        "backend/Cargo.toml frontend/package.json backend/app.rs frontend/app.ts app.py db.sql";
+    for path in files.split_whitespace() {
+        write(root, path, BODY)
+    }
+    write(root, "unicode.txt", "🦀 fn");
+    let exe = driver();
+    let servers = json!({
+        "backend-rs":{"command":[exe,"--tag","backend"],"languages":{"rs":"rust"},"root_markers":["Cargo.toml"],"initialization_options":{"mode":"backend"}},
+        "frontend-ts":{"command":[exe,"--tag","frontend"],"languages":{"ts":"typescript"},"root_markers":["package.json"]},
+        "db-sql":{"command":[exe,"--tag","sql"],"extensions":["sql"]},
+        "py-primary":{"command":[exe,"--tag","pyright"],"languages":{"py":"python"},"priority":100},
+        "py-linter":{"command":[exe,"--tag","ruff"],"languages":{"py":"python"},"role":"auxiliary","priority":50},
+        "py-broken":{"command":[exe,"--tag","broken"],"languages":{"py":"python"},"role":"auxiliary","priority":40},
+        "uni-utf8":{"command":[exe,"--tag","utf8"],"extensions":["txt"],"priority":100},
+        "uni-utf16":{"command":[exe,"--tag","utf16"],"extensions":["txt"],"role":"auxiliary","priority":50}
+    });
+    let mut m = Agent::spawn(&mut configured(root, servers));
+    for (path, dir) in [
+        ("backend/app.rs", "backend"),
+        ("frontend/app.ts", "frontend"),
+    ] {
+        let h = m.tool("hover", pos(path));
+        assert_eq!(h["contents"], dir);
+        assert_eq!(h["root"], file_uri(&root.join(dir)));
+        if dir == "backend" {
+            assert_eq!(h["options"]["mode"], dir)
+        }
+    }
+    assert_eq!(m.tool("hover", pos("db.sql"))["contents"], "sql");
+    for (path, names) in [
+        ("app.py", ["pyright", "ruff"]),
+        ("unicode.txt", ["utf8", "utf16"]),
+    ] {
+        let diags = m.tool("diagnostics", json!({"path":path}));
+        assert_eq!(diags.as_array().unwrap().len(), 2);
+        let mut args = pos(path);
+        args["diagnostics"] = diags.clone();
+        let actions = m.tool("code_actions", args);
+        assert_eq!(actions.as_array().unwrap().len(), 2);
+        for (i, name) in names.into_iter().enumerate() {
+            let a = &actions[i];
+            assert_eq!(diags[i]["message"], name);
+            assert_eq!(a["title"], name);
+            let utf8 = name == "utf8";
+            assert_eq!(diags[i]["range"], range(3, if utf8 { 5 } else { 4 }));
+            assert_eq!(a["diags"].as_array().unwrap().len(), 1);
+            let (start, end) = if utf8 { (5, 7) } else { (3, 4) };
+            assert_eq!(a["range"], range(start, start));
+            assert_eq!(a["diags"][0]["range"], range(start, end));
+        }
+    }
+    let broken = json!({"path":"app.py","server":"py-broken"});
+    m.error("diagnostics", broken, "broken");
+    let ws = m.tool("find_symbol", json!({"query":"Sym","kinds":["Function"]}));
+    let has = |name: &str| ws.as_array().unwrap().iter().any(|s| s["name"] == name);
+    assert!(has("Sym_backend") && has("Sym_pyright") && !has("Sym_ruff") && !has("Sym_utf16"));
+    let before = &m.status()["servers"];
+    let restart = m.tool("restart_language_server", json!({"server":"py-linter"}));
+    let after = &m.status()["servers"];
+    assert_eq!(after["py-primary"], before["py-primary"]);
+    assert_eq!(after["py-linter"], restart["pid"]);
+    assert_ne!(before["py-linter"], restart["pid"])
+}
+
+fn projects(root: &Path) {
+    let b = base(root).join("repo-b");
+    let wt = base(root).join("worktree");
+    fs::create_dir_all(b.join(".git")).unwrap();
+    fs::create_dir(&wt).unwrap();
+    write(&wt, ".git", "gitdir: ../project/.git/worktrees/wt\n");
+    for r in [root, &b, &wt] {
+        write(r, "lib.alpha", BODY)
+    }
+    let servers = json!({"alpha":{"command":[driver(),"--tag","alpha"],"extensions":["alpha"]}});
+    let neutral = base(root).join("neutral");
+    fs::create_dir(&neutral).unwrap();
+    let mut m = Agent::spawn(&mut configured(&neutral, servers));
+    let caps =
+        json!({"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true}}});
+    let reply = m.request("initialize", caps);
+    assert_eq!(reply["protocolVersion"], "2025-11-25");
+    let roots = |m: &mut Agent, method: &str, items: Value| {
+        m.notify(method, json!({}));
+        let q = m.recv();
+        assert_eq!(q["method"], "roots/list");
+        m.send(json!({"id":q["id"],"result":{"roots":items}}));
+    };
+    let both = json!([{"uri":file_uri(root)},{"uri":file_uri(&b)}]);
+    roots(&mut m, "notifications/initialized", both);
+    let list = m.request("tools/list", json!({}));
+    let tools = list["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "hover"));
+    let st = m.tool("status", json!({}));
+    assert_eq!(st["mode"], "global");
+    assert_eq!(st["projects"], json!([]));
+    assert_eq!(st["client_roots"].as_array().unwrap().len(), 2);
+    let a = m.tool("hover", pos(root.join("lib.alpha")));
+    let mut args = pos("lib.alpha");
+    args["root"] = json!(b);
+    let h = m.tool("hover", args);
+    let w = m.tool("hover", pos(wt.join("lib.alpha")));
+    assert_ne!(a["pid"], h["pid"]);
+    assert_ne!(a["pid"], w["pid"]);
+    m.error("hover", pos("lib.alpha"), "ambiguous");
+    let st = m.tool("status", json!({}));
+    assert_eq!(st["projects"].as_array().unwrap().len(), 3);
+    let bp = &st["projects"][1]["broker_pid"];
+    assert!(st["projects"][0]["idle_secs"].is_number());
+    assert_ne!(&st["projects"][0]["broker_pid"], bp);
+    assert_eq!(&m.tool("status", json!({"root":b}))["broker_pid"], bp);
+    let only_b = json!([{"uri":file_uri(&b)}]);
+    roots(&mut m, "notifications/roots/list_changed", only_b);
+    assert_eq!(m.tool("hover", pos("lib.alpha"))["pid"], h["pid"])
+}
+
+fn trust(root: &Path) {
+    let config = r#"{"allow_project_bins":true}"#;
+    write(root, ".structured-tools.json", config);
+    Agent::new(root).error("hover", pos(LIB), "untrusted project")
+}
+fn adopt(root: &Path) {
+    write(root, "a.custom", BODY);
+    write(root, "b.custom", BODY);
+    let mut m = Agent::spawn(&mut launch(root, &binary()));
+    m.error(
+        "read_symbol",
+        json!({"path":"a.custom","name":"f"}),
+        "no language server",
+    );
+    let mut cmd = launch(root, &binary());
+    cmd.args(["lsp", "--"])
+        .arg(driver())
+        .args(["--tag", "custom"]);
+    let (mut e, info) = Editor::start(&mut cmd, init(root));
+    e.notify("textDocument/didOpen",json!({"textDocument":{"uri":file_uri(&root.join("a.custom")),"languageId":"mylang","version":1,"text":"fn x() {}"}}));
+    e.status();
+    assert_eq!(m.read("a.custom"), "fn x() {}");
+    assert_eq!(m.tool("hover", pos("a.custom"))["pid"], info["pid"]);
+    assert_eq!(m.tool("hover", pos("b.custom"))["language"], "mylang")
+}
+
+fn revisions(root: &Path) {
+    let mut e = editor(root);
+    let u = file_uri(&root.join("b.rs"));
+    e.open(&u, 1, BODY);
+    e.status();
+    write(root, "hold", "");
+    let mut m = Agent::new(root);
+    for (name, version, fail) in [("hover", 2, false), ("references", 3, true)] {
+        m.begin(name, pos(LIB));
+        assert_eq!(e.recv()["method"], "test/lookupStarted");
+        e.change(&u, version, json!({"text":format!("fn b{version}() {{}}")}));
+        e.notify("test/finish", Value::Null);
+        m.finish(fail);
+    }
+}
+
+fn safety(root: &Path) {
+    let mut a = editor(root);
+    let other = file_uri(&root.join("b.rs"));
+    write(root, "b.rs", BODY);
+    let mut b = Editor::new(root, init(root));
+    b.open(&other, 1, "fn unsaved() {}");
+    assert_eq!(b.status()["pid"], a.status()["pid"]);
+    write(root, "target-uri", &other);
+    let request = |name: &str| {
+        json!({"id":33,"method":"textDocument/rename","params":{
+        "textDocument":{"uri":uri(root)},"position":{"line":0,"character":3},"newName":name}})
+    };
+    for changes in [false, true] {
+        if changes {
+            write(root, "changes", "")
+        }
+        a.send(request("g"));
+        assert_eq!(a.recv()["error"]["code"], -32801);
+    }
+    let params =
+        json!({"textDocument":{"uri":uri(root)},"range":range(3,3),"context":{"diagnostics":[]}});
+    let actions = a.request("textDocument/codeAction", params);
+    assert_eq!(actions.as_array().unwrap().len(), 1);
+    assert_eq!(actions[0]["title"], "self");
+    let close = json!({"textDocument":{"uri":other}});
+    b.notify("textDocument/didClose", close);
+    b.status();
+    // A disk commit must invalidate even an unversioned edit returned to an editor.
+    a.send(request("delayed"));
+    assert_eq!(a.recv()["method"], "test/lookupStarted");
+    let mut m = Agent::new(root);
+    let args = json!({"path":"b.rs","name":"f","new_name":"g"});
+    m.tool("rename_symbol", args);
+    assert_eq!(m.read("b.rs"), "fn g() {}");
+    a.notify("test/finish", Value::Null);
+    assert_eq!(a.recv()["error"]["code"], -32801);
+}
+
+fn snapshot(root: &Path) {
+    let mut m = Agent::new(root);
+    let mut peer = Agent::new(root);
+    write(root, "record", "");
+    m.begin("hover", pos(LIB));
+    wait(|| root.join("waiting").exists());
+    peer.tool("rename_symbol", rename());
+    assert!(m.finish(true).as_str().unwrap().contains("changed"));
+    assert_eq!(peer.read(LIB), "fn g() {}");
+    wait(|| root.join("watched").exists());
+    let changes: Value = serde_json::from_slice(&fs::read(root.join("watched")).unwrap()).unwrap();
+    assert_eq!(changes, json!([{"uri":uri(root),"type":2}]));
+    fs::remove_file(root.join("waiting")).unwrap();
+    write(root, "b.rs", BODY);
+    write(root, "target-uri", file_uri(&root.join("b.rs")));
+    m.begin("hover", pos("b.rs"));
+    wait(|| root.join("waiting").exists());
+    write(root, "b.rs", "fn modified() {}");
+    peer.error("rename_symbol", rename(), "stale temporary snapshot");
+    let body = fs::read_to_string(root.join("b.rs")).unwrap();
+    assert_eq!(body, "fn modified() {}");
+    m.0.kill().unwrap();
+}
+
+fn short(root: &Path) -> Agent {
+    Agent::spawn(command(root).env("STRUCTURED_TOOLS_TIMEOUT_SECS", "1"))
+}
+fn indexing(root: &Path) {
+    write(root, "indexing", "");
+    let mut m = short(root);
+    assert_eq!(m.read(LIB), BODY);
+    assert_eq!(m.tool("symbols", json!({"path":LIB}))[0]["name"], "Outer");
+    let args = json!({"path":LIB,"scope":"file","query":"Outer"});
+    assert_eq!(m.tool("find_symbol", args)[0]["name"], "Outer");
+    m.error("hover", pos(LIB), "workspace still indexing");
+}
+
+fn sharing(root: &Path) {
+    write(root, "pair", "");
+    write(root, LIB, "fn f() {}\n// 🦀");
+    write(base(root), "outside.rs", "secret");
+    let (mut a, mut b) = (Agent::new(root), Agent::new(root));
+    assert_eq!(a.status()["servers"], json!({}));
+    a.begin("hover", pos(LIB));
+    wait(|| root.join("pending").exists());
+    assert_eq!(b.read(LIB), BODY);
+    write(root, LIB, "fn y() {}");
+    b.error(
+        "symbols",
+        json!({"path":LIB}),
+        "changed during another query",
+    );
+    write(root, LIB, "fn f() {}\n// 🦀");
+    let right = b.tool("hover", json!({"path":LIB,"line":1,"character":0}));
+    let left = a.finish(false);
+    assert_eq!(left["params"]["position"]["line"], 0);
+    assert_eq!(right["params"]["position"]["line"], 1);
+    assert_eq!(left["pid"], right["pid"]);
+    assert_eq!(a.status()["servers"][RA], left["pid"]);
+    drop(a);
+    let outside = json!({"root":".","path":"../outside.rs"});
+    b.error("symbols", outside, "outside project root");
+    b.error("definition", pos(LIB), "closed stdout");
+    assert_eq!(b.status()["servers"], json!({}));
+    assert_eq!(b.read(LIB), BODY);
+    assert_ne!(b.status()["servers"][RA], left["pid"]);
+    drop(b);
+    wait(|| root.join("exited").exists());
+    assert!(root.join("shutdown").exists());
+    assert_eq!(Agent::new(root).status()["servers"], json!({}));
+    let mut home = fs::read_dir(base(root).join("home")).unwrap();
+    assert!(home.next().is_none())
+}
+fn timeout(root: &Path) {
+    write(root, "hold", "");
+    let mut m = short(root);
+    let mut peer = Agent::new(root);
+    m.error("references", pos(LIB), "language server request timed out");
+    wait(|| root.join("cancelled").exists());
+    let before = peer.status();
+    assert!(before["servers"][RA].is_number());
+    assert_eq!(peer.read(LIB), BODY);
+    assert_eq!(before, peer.status())
+}
+fn disconnect(root: &Path) {
+    write(root, "hold", "");
+    let mut m = Agent::new(root);
+    m.begin("references", pos(LIB));
+    wait(|| root.join("waiting").exists());
+    m.0.kill().unwrap();
+    wait(|| root.join("exited").exists())
+}
+fn initializing(root: &Path) {
+    let file = fs::File::create(root.join("stall")).unwrap();
+    file.lock().unwrap();
+    let mut m = Agent::new(root);
+    m.begin("symbols", json!({"path":LIB}));
+    wait(|| root.join("blocked").exists());
+    m.0.kill().unwrap();
+    empty(root);
+    let init = fs::File::open(root.join("initializing")).unwrap();
+    init.try_lock().unwrap()
+}
+
+fn state(root: &Path) -> PathBuf {
+    #[cfg(unix)]
+    let name = format!("structured-tools-{}", rustix::process::geteuid().as_raw());
+    #[cfg(windows)]
+    let name = "structured-tools";
+    base(root).join(name)
+}
+fn empty(root: &Path) {
+    let dir = state(root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(dir.symlink_metadata().unwrap().mode() & 0o777, 0o700);
+    }
+    wait(|| fs::read_dir(&dir).unwrap().next().is_none())
+}
+fn address(root: &Path) -> PathBuf {
+    let find = || {
+        fs::read_dir(state(root))
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "addr"))
+    };
+    wait(|| find().is_some());
+    find().unwrap()
+}
+fn recovery(root: &Path) {
+    let mut broker = command(root).arg("--broker").arg(root).spawn().unwrap();
+    let path = address(root);
+    let mut m = Agent::new(root);
+    assert_eq!(m.status()["broker_pid"], broker.id());
+    broker.kill().unwrap();
+    broker.wait().unwrap();
+    let dead = fs::read(&path).unwrap();
+    let stale =
+        ["addr", "tmp", "lock"].map(|ext| state(root).join(format!("0123456789abcdef.{ext}")));
+    for file in &stale {
+        fs::write(file, "obsolete").unwrap()
+    }
+    assert_eq!(m.read(LIB), BODY);
+    assert_ne!(fs::read(path).unwrap(), dead);
+    assert!(stale.iter().all(|p| !p.exists()))
+}
+fn contention(root: &Path) {
+    let mut m = Agent::new(root);
+    m.status();
+    let path = address(root);
+    drop(m);
+    empty(root);
+    let lock = fs::File::create(path.with_extension("lock")).unwrap();
+    lock.lock().unwrap();
+    fs::write(&path, "stale").unwrap();
+    let status = command(root).arg("--broker").arg(root).status().unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read(&path).unwrap(), b"stale");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut record = [0; 34];
+    record[..2].copy_from_slice(&listener.local_addr().unwrap().port().to_be_bytes());
+    fs::write(&path, record).unwrap();
+    let mut m = Agent::new(root);
+    m.begin("status", json!({"path":"."}));
+    for _ in 0..3 {
+        wait(|| listener.accept().is_ok())
+    }
+    fs::remove_file(path).unwrap();
+    drop(lock);
+    assert_eq!(m.finish(false)["servers"], json!({}))
+}
+
+fn exe(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}{}", env::consts::EXE_SUFFIX))
+}
+fn install(dir: &Path, name: &str) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let dest = exe(dir, name);
+    fs::hard_link(driver(), &dest).unwrap();
+    dest
+}
+fn discovery(root: &Path) {
+    let home = base(root).join("home");
+    install(
+        &home.join(".vscode/extensions/llvm-vs-code-extensions.vscode-clangd-1.0.0/bin"),
+        "clangd",
+    );
+    install(&home.join(".cargo/bin"), RA);
+    let mut m = Agent::spawn(launch(root, &binary()).env_remove("STRUCTURED_TOOLS_NO_TOOL_DIRS"));
+    let st = m.status();
+    assert_eq!(st["available"].as_array().unwrap().len(), 1);
+    assert_eq!(st["available"][0]["name"], RA)
+}
+fn warnings(root: &Path) {
+    let one = install(&base(root).join("installs"), RA);
+    let two = install(&base(root).join("shims"), RA);
+    let mut cmd = command(root);
+    cmd.env("STRUCTURED_TOOLS_RUST_ANALYZER", one);
+    let mut m = Agent::spawn(&mut cmd);
+    assert_eq!(m.read(LIB), BODY);
+    let (e, _) = Editor::start(cmd.args(["lsp", "--"]).arg(two), init(root));
+    let notice = e.recv();
+    assert_eq!(notice["method"], "window/showMessage");
+    assert_eq!(notice["params"]["type"], 2);
+    let msg = notice["params"]["message"].as_str().unwrap();
+    for word in ["installs", "shims", "STRUCTURED_TOOLS_RUST_ANALYZER"] {
+        assert!(msg.contains(word))
+    }
+    let st = m.status();
+    assert_eq!(st["sessions"].as_array().unwrap().len(), 2);
+    assert_eq!(st["warnings"], json!([msg]))
+}
+
+fn shim(root: &Path, tool: &str) -> Command {
+    let dir = base(root).join("shims");
+    let exe = if tool.is_empty() {
+        binary()
+    } else {
+        exe(&dir, tool)
+    };
+    let mut cmd = launch(root, &exe);
+    let local = root.join("node_modules/.bin");
+    let path = env::join_paths([local, dir.clone(), base(root).join("real")]).unwrap();
+    cmd.env("PATH", path)
+        .env("STRUCTURED_TOOLS_SHIM_DIR", dir)
+        .env("STRUCTURED_TOOLS_CONFIG", base(root).join("user.json"));
+    cmd
+}
+fn setup(root: &Path, tools: &[&str]) {
+    for name in tools {
+        install(&base(root).join("real"), name);
+    }
+    let cfg =
+        json!({"servers":{"synth-lsp":{"command":["synth-lsp","--stdio"],"extensions":["synth"]}}});
+    write(base(root), "user.json", cfg.to_string())
+}
+fn output(cmd: &mut Command, ok: bool) -> String {
+    let o = cmd.output().unwrap();
+    assert_eq!(o.status.success(), ok, "{o:?}");
+    String::from_utf8(if ok { o.stdout } else { o.stderr }).unwrap()
+}
+fn cli(root: &Path, args: &str, ok: bool) -> String {
+    output(shim(root, "").arg("shim").args(args.split_whitespace()), ok)
+}
+fn shims(root: &Path) {
+    let dir = base(root).join("shims");
+    let ra = exe(&dir, RA);
+    setup(root, &[RA, "synth-lsp", "ruff", "pyright-langserver"]);
+    install(&root.join("node_modules/.bin"), "zls");
+    assert_eq!(
+        Path::new(cli(root, "dir", true).trim()),
+        dir.to_str().unwrap().trim_start_matches(r"\\?\")
+    );
+    let dry = cli(root, "sync --dry-run", true);
+    assert!(dry.contains("+ rust-analyzer") && dry.contains("+ synth-lsp"));
+    assert!(!dry.contains("+ ruff") && !dry.contains("+ zls") && !dir.exists());
+    cli(root, "sync", true);
+    assert!(ra.exists() && exe(&dir, "synth-lsp").exists());
+    assert!(cli(root, "add pyright", true).contains("promoted pyright-langserver"));
+    assert!(cli(root, "add gopls", false).contains("cannot add shim"));
+    cli(root, "add ruff", true);
+    assert!(exe(&dir, "ruff").exists());
+    assert!(cli(root, "status", true).contains("rust-analyzer"));
+    for name in ["synth-lsp", "pyright-langserver"] {
+        fs::remove_file(exe(&base(root).join("real"), name)).unwrap()
+    }
+    cli(root, "sync --prune", true);
+    assert!(!exe(&dir, "synth-lsp").exists() && exe(&dir, "pyright-langserver").exists());
+    cli(root, "remove pyright", true);
+    assert!(!exe(&dir, "pyright-langserver").exists());
+    let manifest = dir.join(".structured-tools-shims.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    data["shims"]["ruff"]["source_version"] = json!("0.0.0-old");
+    fs::write(&manifest, data.to_string()).unwrap();
+    assert!(cli(root, "sync", true).contains("ruff (updated)"));
+    let len = fs::symlink_metadata(&ra).unwrap().len() as usize;
+    fs::remove_file(&ra).unwrap();
+    fs::write(&ra, vec![b'X'; len]).unwrap();
+    assert!(cli(root, "sync", false).contains("conflict"));
+    cli(root, "remove rust-analyzer", false);
+    assert!(fs::read(ra).unwrap().iter().all(|&b| b == b'X'));
+    fs::write(manifest, "{").unwrap();
+    assert!(output(shim(root, "ruff").arg("--version"), false).contains("parsing"))
+}
+
+fn launchers(root: &Path) {
+    setup(root, &[RA, "synth-lsp"]);
+    cli(root, "sync", true);
+    install(&root.join("node_modules/.bin"), RA);
+    let (mut e, info) = Editor::start(&mut shim(root, RA), init(root));
+    assert_eq!(info["upstream"], "1");
+    let path = info["path"].as_str().unwrap();
+    assert!(!env::split_paths(path).any(|p| p.ends_with("shims")));
+    assert!(Path::new(info["exe"].as_str().unwrap()).ends_with(exe(Path::new("real"), RA)));
+    let mut m = Agent::spawn(&mut shim(root, ""));
+    assert_eq!(m.read(LIB), BODY);
+    let st = m.status();
+    assert_eq!(st["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(st["sessions"][0]["pid"], info["pid"]);
+    assert_eq!(st["sessions"][0]["editors"], 1);
+    e.request("shutdown", Value::Null);
+    drop(e);
+    drop(m);
+    empty(root);
+    write(root, "app.synth", BODY);
+    let mut m = Agent::spawn(&mut shim(root, ""));
+    assert_eq!(m.read("app.synth"), BODY);
+    let (_, info) = Editor::start(shim(root, "synth-lsp").arg("--stdio"), init(root));
+    assert_eq!(info["pid"], m.status()["sessions"][0]["pid"]);
+    assert_eq!(info["argv"], json!(["--stdio"]))
+}
+fn passthrough(root: &Path) {
+    setup(root, &[RA, "ruff"]);
+    cli(root, "sync", true);
+    cli(root, "add ruff", true);
+    for arg in "--version --help --print-config-schema --socket=9999 --".split_whitespace() {
+        let out = output(shim(root, RA).arg(arg), true);
+        assert_eq!(out.trim(), format!("passthrough:{arg}"))
+    }
+    let mut child = shim(root, "ruff")
+        .args(["check", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"x = 1").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let checked = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(checked.trim(), "checked:x = 1");
+    let code = shim(root, RA).args(["exit-code", "42"]).status().unwrap();
+    assert_eq!(code.code(), Some(42));
+    let mut cmd = shim(root, RA);
+    cmd.env("STRUCTURED_TOOLS_PASSTHROUGH", "1")
+        .env("PRINT_ONLY", "1");
+    assert_eq!(output(&mut cmd, true).trim(), "forced");
+    for (key, value, why) in [
+        ("UPSTREAM", "1", "recursive"),
+        ("SHIM_DEPTH", "2", "depth limit"),
+    ] {
+        let mut cmd = shim(root, RA);
+        cmd.env(format!("STRUCTURED_TOOLS_{key}"), value)
+            .arg("--version");
+        assert!(output(&mut cmd, false).contains(why))
+    }
+    let mut e = Editor::spawn(
+        shim(root, "")
+            .args(["lsp", "--", "missing-lsp"])
+            .stderr(Stdio::null()),
+    );
+    e.send(json!({"id":42,"method":"initialize","params":init(root)}));
+    e.0.stdin.take();
+    let err = e.recv();
+    assert_eq!(err["id"], 42);
+    assert_eq!(err["error"]["code"], -32603);
+    assert_eq!(err["error"]["data"]["retry"], false);
+    assert!(!e.0.wait().unwrap().success())
+}

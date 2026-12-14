@@ -2,29 +2,35 @@ name: CI and release
 
 on:
   push:
-    branches: ['**']
+    branches: [master]
   pull_request:
     branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   version:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     name: Check for a release
     runs-on: ubuntu-latest
+    env:
+      BEFORE: ${{ github.event.before }}
     outputs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           persist-credentials: false
+      - name: Fetch previous commit
+        run: git fetch --depth=1 origin "$BEFORE" || git fetch --unshallow origin
       - id: version
-        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
-        env:
-          BEFORE: ${{ github.event.before }}
         shell: python
         run: |
           import os, re, subprocess, tomllib
@@ -37,16 +43,49 @@ jobs:
           current = version("HEAD")
           if current == previous:
               raise SystemExit(0)
-          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", current):
+          if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", current):
               raise SystemExit(f"Expected a stable MAJOR.MINOR.PATCH version, got {current}")
           if tuple(map(int, current.split("."))) <= tuple(map(int, previous.split("."))):
               raise SystemExit(f"Version must increase from {previous} to release {current}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print(f"tag=v{current}", file=out)
 
-  build:
-    needs: version
+  test:
     name: Build and test (${{ matrix.platform }})
+    runs-on: ${{ fromJSON('{"windows-x64":"windows-latest","linux-x64":"ubuntu-latest","linux-arm64":"ubuntu-26.04-arm","macos-arm64":"macos-latest"}')[matrix.platform] }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [windows-x64, linux-x64, linux-arm64, macos-arm64]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          components=""
+          if [[ "${{ matrix.platform }}" == "linux-x64" ]]; then
+            components="--component rustfmt,clippy"
+          elif [[ "${{ matrix.platform }}" == "windows-x64" ]]; then
+            components="--component clippy"
+          fi
+          rustup toolchain install stable --profile minimal $components
+          rustup default stable
+      - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
+        with:
+          version: latest
+      - if: matrix.platform == 'linux-x64'
+        run: cargo fmt --all --check
+      - if: matrix.platform == 'linux-x64' || matrix.platform == 'windows-x64'
+        run: mbx clippy --locked --all-targets -- -D warnings
+      - run: mbx test --locked --all-targets
+        timeout-minutes: 5
+
+  release-build:
+    needs: version
+    if: needs.version.outputs.tag
+    name: Release build (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -70,50 +109,47 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install latest stable Rust
-        shell: bash
+      - shell: bash
         run: |
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup toolchain install stable --profile minimal
           rustup default stable
           rustc -vV | tr -d '\r' | grep -Fx "host: ${{ matrix.target }}"
       - uses: jdx/mr-boxington-action@3f106fb3da31d787c9c05b5b3fdb3f9b4ffca0b6 # v1.10.0
         with:
           version: latest
-      - run: cargo fmt --all --check
-      - run: mbx clippy --locked --all-targets -- -D warnings
-      - name: Run all tests with debug assertions
-        timeout-minutes: 5
-        run: mbx test --locked --all-targets
       - run: mbx build --release --locked
-      - name: Check release tag against the binary version
-        if: needs.version.outputs.tag
+      - name: Check version and exercise the release executable
+        timeout-minutes: 5
         env:
           TAG: ${{ needs.version.outputs.tag }}
         shell: bash
         run: |
-          version="$(./target/release/structured-tools --version)"
-          if [[ "$version" != "structured-tools ${TAG#v}" ]]; then
-            echo "::error::Tag $TAG does not match $version"
-            exit 1
-          fi
-      - name: Verify the release binary with the integration suites
-        timeout-minutes: 5
-        run: mbx test --release --locked --test multiplex --test features --test shims
-      - name: Package Windows
+          bin="$PWD/target/release/structured-tools"
+          if [[ "$RUNNER_OS" == Windows ]]; then bin="$(cygpath -m "$bin.exe")"; fi
+          test "$("$bin" --version)" = "structured-tools ${TAG#v}"
+          STRUCTURED_TOOLS_TEST_BINARY="$bin" mbx test --locked --test integration
+      - name: Package and verify Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist
-          ./target/release/structured-tools.exe --help
-          Compress-Archive -LiteralPath target/release/structured-tools.exe -DestinationPath dist/structured-tools-${{ matrix.platform }}.zip
-      - name: Package Unix
+          $archive = "dist/structured-tools-${{ matrix.platform }}.zip"
+          Compress-Archive -LiteralPath target/release/structured-tools.exe -DestinationPath $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath verify
+          if ((Get-FileHash target/release/structured-tools.exe).Hash -ne (Get-FileHash verify/structured-tools.exe).Hash) {
+            throw 'Packaged executable differs from the tested build'
+          }
+          ./verify/structured-tools.exe --help
+      - name: Package and verify Unix
         if: runner.os != 'Windows'
         run: |
-          mkdir dist
-          ./target/release/structured-tools --help
-          tar -czf dist/structured-tools-${{ matrix.platform }}.tar.gz -C target/release structured-tools
+          mkdir dist verify
+          archive="dist/structured-tools-${{ matrix.platform }}.tar.gz"
+          tar -czf "$archive" -C target/release structured-tools
+          tar -xzf "$archive" -C verify
+          cmp target/release/structured-tools verify/structured-tools
+          ./verify/structured-tools --help
       - uses: actions/upload-artifact@v7
-        if: needs.version.outputs.tag
         with:
           name: ${{ matrix.platform }}
           path: dist/*
@@ -122,7 +158,7 @@ jobs:
 
   release:
     name: Publish GitHub release
-    needs: [version, build]
+    needs: [version, test, release-build]
     if: needs.version.outputs.tag
     runs-on: ubuntu-latest
     env:
@@ -151,13 +187,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          # A previous attempt may have created the tag before publication failed.
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent ||
+            test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
           if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
             echo "$TAG already has a release"
             exit 0
           fi
-          # A previous attempt may have created the tag before publication failed.
-          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent ||
-            test "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$GITHUB_SHA"
           sha256sum structured-tools-windows-x64.zip structured-tools-{linux-x64,linux-arm64,macos-arm64}.tar.gz > SHA256SUMS
           gh release create "$TAG" ./* --verify-tag \
             --title "structured-tools $TAG" --generate-notes
