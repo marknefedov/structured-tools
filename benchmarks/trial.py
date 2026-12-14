@@ -50,7 +50,7 @@ def measure(repo, env, command, number):
     return {"command": command, "output": output, "start": start, "seconds": seconds}
 
 
-def record(repo, log, binary, command):
+def record(repo, log, binary, command, default_lease=False):
     repo, log = repo.resolve(), log.resolve()
     if log.is_relative_to(repo):
         raise ValueError("keep the log outside the checkout")
@@ -67,6 +67,8 @@ def record(repo, log, binary, command):
         NPM_CONFIG_OFFLINE="true",
         PYTHONDONTWRITEBYTECODE="1",
     )
+    if default_lease:
+        env.pop("STRUCTURED_TOOLS_KEEP_WARM_SECS", None)
     with open(
         log,
         "a+",
@@ -124,12 +126,25 @@ def main():
     mode.add_argument("--repo", type=Path, help="run one command from stdin here")
     mode.add_argument("--summary", action="store_true", help="count saved text offline")
     parser.add_argument("--binary", type=Path, help="expose this executable as st")
+    parser.add_argument(
+        "--default-lease",
+        action="store_true",
+        help="use the binary's default broker lifetime",
+    )
     args = parser.parse_args()
     try:
         if args.summary:
             print(json.dumps(summary(args.log)))
         else:
-            sys.stdout.write(record(args.repo, args.log, args.binary, sys.stdin.read()))
+            sys.stdout.write(
+                record(
+                    args.repo,
+                    args.log,
+                    args.binary,
+                    sys.stdin.read(),
+                    args.default_lease,
+                )
+            )
     except (OSError, ValueError, ImportError, KeyError, TypeError) as error:
         parser.error(str(error))
 

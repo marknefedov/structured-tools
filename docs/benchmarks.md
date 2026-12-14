@@ -1,5 +1,90 @@
 # Benchmarks
 
+## Repeated Go audit
+
+We froze [one new task and a compiler-derived answer key](../benchmarks/uint256/README.md)
+before testing the tool on it. Astra 6.3 had to distinguish four methods of
+`uint256.Int` from 113 other uses of the same names. All 20 agents returned
+the same correct answer, including all 85 calls and two method expressions.
+The CLI was optional, with a guide, and all 15 agents offered it used it.
+
+| Five runs each | Median text tokens | Q1–Q3 | Mean | Median with guide | Median seconds in commands | Median first command to last result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shell only | 1,163 | 969–7,470 | 3,843 | 1,163 | 1.09 | 13.47 |
+| CLI with `--usage` guide | 1,279 | 581–3,541 | 1,963 | 1,333 | 0.64 | 4.61 |
+| Follow-up asking to check gaps | 5,234 | 4,341–5,856 | 5,154 | 5,285 | 0.73 | 10.95 |
+| Follow-up explaining typed references | 913 | 784–5,152 | 2,576 | 957 | 0.71 | 4.62 |
+
+In the first comparison the CLI **increased the median by 10%** and
+**reduced the mean by 49%** before guide costs. Three shell agents wrote
+Go type checkers. Two read long text searches. The CLI returned the
+correct positions in the first round, but every agent searched again.
+A shorter mean here depends on a few expensive shell runs.
+
+We then varied the guidance on the same task. The first follow-up
+prompted broad checks in all five runs. The second explained that the
+server resolves references while the tool classifies likely calls by
+syntax. Its median including the guide fell 17.7% below shell, but two
+agents still used over 5,000 tokens. These follow-ups reuse the shell
+baseline and are exploratory. We cannot isolate the effect of inline
+source from the wording or claim a general advantage.
+
+[Raw counts](../benchmarks/uint256/trials.csv) include separate command and
+output text, each counted once with `o200k_base`. Quartiles use inclusive
+interpolation. Elapsed time excludes initial planning and final generation.
+No provider usage, cache or reasoning counters were available.
+
+## CLI and MCP replay
+
+[Replay script](../benchmarks/surfaces.py) · [Run instructions](../benchmarks/README.md#cli-and-mcp-replay)
+
+We replayed the same four single-symbol queries for `Set` and `Cmp` on
+two receiver types in cockroachdb/apd with gopls. Every batch matched
+all 226 expected direct call positions, including repeated lines.
+These are five timed **tool replays** per configuration, independent
+of the agent trials. Each warm configuration first completed a checked
+priming batch. The CLI used its new default 60-second lease.
+
+| Four queries per batch | Priming batch | Median | IQR width | Request + response tokens |
+| --- | ---: | ---: | ---: | ---: |
+| CLI, fresh broker per command | — | 1,621 ms | 198 ms | 50 + 691 |
+| CLI, reused broker | 399 ms | 51 ms | 3 ms | 50 + 691 |
+| Persistent `--agent` MCP | 391 ms | 49 ms | 36 ms | 108 + 691 |
+
+Go and OS caches were shared. The cold row pays four server starts. A
+fresh session using the default CLI pays one start in its first batch.
+Warm times exclude startup. MCP setup also transferred 65 instruction
+tokens and 1,565 for the compact `tools/list` result including its wrapper.
+The earlier binary needed 63 + 1,437 initially, then a 12-token load
+request, a five-token reply and a refreshed 1,665-token catalog. A client
+may send only changed schemas to the model. The replay counts command
+text and stdout or MCP call parameters and content, excluding RPC framing.
+This gives no estimate of provider charges or agent success over MCP.
+
+## What retrieval studies show
+
+A language server answers which declarations and references belong to
+a symbol in a build. Embedding search ranks related code for a query.
+For a question with no identifier it may help discover where to start.
+A ranked list alone cannot certify that a refactor covers every use.
+
+| Study | Comparison and limits |
+| --- | --- |
+| [Xu, LSP vs grep](https://github.com/agentconnect-md/lsp-vs-grep-token-study) | In a preliminary Claude study, looking up named symbols cost 6% more tokens on Opus and 118% more on Sonnet. In the noisy Hono reference task, the study reported a 0.246 F1 gain and 12% fewer tokens. |
+| [Braintrust, 30 Django tasks](https://www.braintrust.dev/evals/behavior-vs-output-scoring) | Sonnet 4.5 passed target tests on 87% of tasks with normal tools and 70% with vector-only discovery enforced. The restriction also disabled normal search and read tools. Intervals overlapped widely. |
+| [Chen et al., CodeGrep, Table 3](https://aclanthology.org/2026.realm-1.80.pdf) | Across 500 SWE-bench Verified instances, adding Jina retrieval to OpenHands with Qwen3-30B left the solve rate at 25.8%. Mean downstream tokens on each arm's resolved issues fell from 631K to 587K. |
+| [Cursor, optional semantic search](https://cursor.com/blog/semsearch) | Adding semantic search improved internal codebase question answering by 12.5% on average. Its online experiment measured code retention. Neither measures verified bug fixes. |
+| [Repo-Premium](https://arxiv.org/abs/2611.20455) | In file ranking, lexical retrieval benefited from adding likely identifiers. It matched dense retrieval in the Python pools after that expansion. This was a retrieval benchmark. |
+
+Keep text search available for unique names, strings and configuration.
+Use typed references for common names and competing receivers. Verify
+changes with tests and type checks. These experiments do not establish
+a repository-size threshold, or a head-to-head advantage over embeddings.
+A useful comparison would offer the same shell in every arm, vary optional
+typed and vector search independently, and include both vague questions
+and exact audits. Charge indexing, catalog, model usage and verification
+to each arm separately.
+
 ## Six-repository agent trials
 
 The strongest result was for **impact audits**. With the optional CLI,
@@ -45,9 +130,8 @@ Kubernetes (0.04 to 68.0 seconds across two tasks). Rounds fell from 41
 to 40. Concurrent workloads affected timings. No CPU, RAM, reasoning,
 billing or replay-adjusted savings can be inferred. There was no MCP
 catalog in the prompts. The current native `--agent` catalog and guide add
-1,498 tokens before loading extra schemas. Charging that and the 229-token
-`references` schema once for each of 11 separate sessions would exceed
-the observed savings. Actual MCP clients can cache and present schemas
+1,628 tokens, including `references`. Charging that once for each of 11
+separate sessions would exceed the observed savings. Actual MCP clients can cache and present schemas
 differently.
 
 These were development experiments. Tasks, languages and builds were
@@ -144,7 +228,7 @@ leaves **21.6% less** measured text. No MCP catalog was sent to these
 agents. At the time, the native `--agent` catalog and guide added
 1,409 tokens and the `references` schema added 229 when loaded. The
 1,638-token setup cost per fresh session would erase the 5,072-token
-saving across the six adopting runs. Paying those costs in every fresh task could erase the savings.
+saving across the six adopting runs.
 No billed usage, reasoning, history replay or cache data was available.
 
 First command to last result summed to **109.4 s → 72.7 s**, excluding
@@ -961,10 +1045,11 @@ six-second grace period. A repeated query took 0.18 and 0.22 seconds,
 respectively. First queries with existing build artifacts took 40.63 and
 22.86 seconds on this machine.
 
-With batched reads and manual edit checks the full catalog takes 4,604
-tokens and the agent catalog takes 1,435. Initialization instructions
-add 56 and 63 respectively. Before these additions the catalogs took
-4,511 and 1,342 tokens and the guides took 60 and 67.
+With batched references, the full and agent catalogs take 4,680 and
+1,563 tokens respectively, plus 58 and 65 for instructions. Before
+promoting `references`, they took 4,604 and 1,435 plus 56 and 63.
+This trades 130 extra tokens at agent startup for immediate access to
+the reference query without a loader call or catalog refresh.
 
 We also tested a small project per language with two calling files, an
 unrelated symbol of the same name and a string containing the name. After

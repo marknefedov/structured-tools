@@ -263,6 +263,17 @@ impl Pool {
             self.call(move |r| Ok(r.groups.get_mut(&q.source.group).ok_or(SESSION)?.query(q)));
         receive(req.await?).await
     }
+    // A project may have several instances of the same server. Only use
+    // telemetry from the group that answered this particular lookup.
+    pub async fn reference_coverage(&self, id: Id) -> Result<Value> {
+        self.call(move |r| {
+            let status = r.groups.get(&id).ok_or(SESSION)?.status();
+            Ok(json!({"server":status["server"], "root":status["root"],
+                "indexing":status["indexing"], "scope":"active_build",
+                "completeness":"unknown"}))
+        })
+        .await
+    }
     pub async fn status(&self, include_available: bool) -> Result<Value> {
         let (mut status, reg) = self
             .call(|r| {

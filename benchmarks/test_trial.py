@@ -26,6 +26,11 @@ class TrialTests(unittest.TestCase):
             cmd = "st -c 'echo \"$STRUCTURED_TOOLS_KEEP_WARM_SECS $STRUCTURED_TOOLS_TIMEOUT_SECS\"'"
             out = trial.record(repo, log, Path(shutil.which("bash")), cmd)
             self.assertEqual(out, "Round 2/18. Exit 0.\n240 65\n")
+            with patch.dict("os.environ", STRUCTURED_TOOLS_KEEP_WARM_SECS="90"):
+                out = trial.record(
+                    repo, log, Path(shutil.which("bash")), cmd, default_lease=True
+                )
+            self.assertEqual(out, "Round 3/18. Exit 0.\n 65\n")
             with self.assertRaisesRegex(ValueError, "outside"):
                 trial.record(repo, repo / "log", None, "false")
             log.write_text(log.read_text() * 9)

@@ -78,6 +78,7 @@ pub fn launch(root: &Path, exe: &Path) -> Command {
     }
     cmd.current_dir(root)
         .env("SCRIPT_SERVER", "1")
+        .env("STRUCTURED_TOOLS_KEEP_WARM_SECS", "0")
         .env("STRUCTURED_TOOLS_TIMEOUT_SECS", "12")
         .env("PATH", "")
         .env("STRUCTURED_TOOLS_NO_TOOL_DIRS", "1")
@@ -470,6 +471,15 @@ pub fn server() {
                 let mut refs = vec![json!({"uri":uri,"range":range(3,4)})];
                 if exists("reference-aliases") {
                     let alias = uri.replace("lib.rs", "l%69b.rs");
+                    #[cfg(windows)]
+                    let alias = if let Some(path) = alias.strip_prefix("file:///")
+                        && path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                        && let Some(suffix) = path[1..].strip_prefix(':')
+                    {
+                        format!("file:///{}%3A{}", path[..1].to_ascii_uppercase(), suffix)
+                    } else {
+                        alias
+                    };
                     refs.push(json!({"uri":alias,"range":range(3,4)}));
                     refs.push(json!({"uri":alias,"range":range(7,8)}));
                     refs.push(json!({"uri":uri,"range":range(5,6)}));

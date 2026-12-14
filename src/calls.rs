@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Use shell locally. Batch related methods with read_symbol(name=[...]). For collisions try references(format=usage). Batch incoming_calls(names), inspect multiple for repeats. Check index gaps. Review feedback, run project tests and type checks.";
+pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Use shell locally. Batch related methods with read_symbol(name=[...]). For collisions try references(names,format=usage). Batch incoming_calls(names), inspect multiple for repeats. Check index gaps. Review feedback, run project tests and type checks.";
 
 pub struct Options {
     pub batch: bool,
@@ -158,31 +158,10 @@ pub async fn batch(pool: &Pool, source: &Source, a: &Value) -> Reply {
     // Bound the entire batch even if the server stalls on each individual name.
     src.deadline = Some(Instant::now() + crate::mux::request_limit());
     let outline = symbols::rows(&src.outline(pool).await?);
-    let mut rows = serde_json::Map::new();
-    let mut size = 0;
-    let mut insert = |name: &str, result: Reply| -> Result<()> {
-        let row = result.unwrap_or_else(|err| json!({"error":err.to_string()}));
-        size += name.len() + row.to_string().len() + 4;
-        ensure!(
-            size < MAX_FRAME_BYTES - 1024,
-            "caller batch too large, request fewer names"
-        );
-        rows.insert(name.to_owned(), row);
-        Ok(())
-    };
-    // Two in flight amortize LSP latency without flooding the server with 32 requests.
-    for pair in items(&a["names"]).chunks(2) {
-        let first = pair[0].as_str().unwrap();
-        let query = lookup(pool, &src, &outline, first);
-        if let Some(second) = pair.get(1).and_then(Value::as_str) {
-            let (a, b) = tokio::join!(query, lookup(pool, &src, &outline, second));
-            insert(first, a)?;
-            insert(second, b)?;
-        } else {
-            insert(first, query.await)?;
-        }
-    }
-    Ok(Value::Object(rows))
+    crate::tools::batch_rows(items(&a["names"]), |name| {
+        lookup(pool, &src, &outline, name)
+    })
+    .await
 }
 
 async fn lookup(pool: &Pool, src: &Source, outline: &[Value], name: &str) -> Reply {
@@ -260,43 +239,67 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
 }
 
 pub fn refs_cli(args: &[std::ffi::OsString]) -> Result<()> {
-    let usage =
-        "usage: structured-tools refs FILE NAME [--root DIR] [--within DIR] [--source | --usage]";
+    let usage = "usage: structured-tools refs FILE NAME... [--root DIR] [--within DIR] [--exclude-tests] [--coverage] [--source | --usage | --usage-source]";
     let mut args = args
         .iter()
         .map(|arg| arg.to_str().ok_or("expected UTF-8 argument"));
     let path = args.next().ok_or(usage)??;
     if matches!(path, "-h" | "--help") {
         println!(
-            "{usage}\nOne-based occurrences in the active build. --source shows [line, byte columns, text]. --usage requests no declaration and separates call-like syntax from other references."
+            "{usage}\nOne-based occurrences for 1 to 16 symbols in one file. Multiple names return a map keyed by name. --source shows [line, byte columns, text]. --usage requests no declaration and separates call-like syntax from other references. --usage-source also shows [line, text] for other uses.\nReferences come from the language server for the active build. --coverage wraps results with server, root and indexing state (null if unavailable). An idle index can still miss uses."
         );
         return Ok(());
     }
-    let name = args.next().ok_or(usage)??;
-    ensure!(!path.starts_with('-') && !name.starts_with('-'), "{usage}");
-    let mut options = json!({"path":path,"name":name});
+    ensure!(!path.starts_with('-'), "{usage}");
+    let mut names = vec![];
+    let mut options = json!({"path":path});
     let mut format = "occurrences";
     while let Some(arg) = args.next() {
         match arg? {
             "--source" if format == "occurrences" => format = "sites",
             "--usage" if format == "occurrences" => format = "usage",
+            "--usage-source" if format == "occurrences" => format = "usage_source",
+            "--coverage" if options.get("coverage").is_none() => options["coverage"] = json!(true),
+            "--exclude-tests" if options.get("exclude_tests").is_none() => {
+                options["exclude_tests"] = json!(true)
+            }
             "--root" if options.get("root").is_none() => {
                 options["root"] = json!(args.next().ok_or(usage)??)
             }
             "--within" if options.get("within").is_none() => {
                 options["within"] = json!(args.next().ok_or(usage)??)
             }
+            name if !name.starts_with('-') => names.push(name),
             _ => return Err(usage.into()),
         }
+    }
+    ensure!((1..=16).contains(&names.len()), "{usage}");
+    let batch = names.len() > 1;
+    if batch {
+        options["names"] = json!(names);
+    } else {
+        options["name"] = json!(names[0]);
     }
     options["format"] = json!(format);
     let params = json!({"name":"references","arguments":options});
     let (data, _) = query_cli(&params)?;
     crate::write_json(&mut std::io::stdout().lock(), &data)?;
+    let data = if params["arguments"]["coverage"] == true {
+        &data["results"]
+    } else {
+        &data
+    };
     ensure!(!data.is_null(), "no reference data");
+    let incomplete =
+        |row: &Value| row.is_null() || row["error"].is_string() || row["omitted"].is_number();
+    let partial = if batch {
+        names.iter().any(|name| incomplete(&data[*name]))
+    } else {
+        incomplete(data)
+    };
     ensure!(
-        format == "occurrences" || data.get("omitted").is_none(),
-        "partial reference results"
+        !partial,
+        "partial reference results, check errors and omitted lines"
     );
     Ok(())
 }

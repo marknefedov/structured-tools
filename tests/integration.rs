@@ -29,7 +29,7 @@ fn main() {
         mixed, editors, proxy, tools, sharing, snapshot, safety, revisions,
         trust, discovery, adopt, warnings, recovery, contention, initializing,
         disconnect, agent_first, custom, agent_catalog, keep_warm, review, go_versions, batches, extraction, inspect,
-        feedback, feedback_push, feedback_editor, feedback_rename, check_files, check_push, read_batch, reference_aliases,
+        feedback, feedback_push, feedback_editor, feedback_rename, check_files, check_push, read_batch, reference_aliases, reference_batch,
         caller_aliases, caller_partial, caller_push, caller_delayed
     };
     let total = cases.len();
@@ -778,6 +778,8 @@ fn agent_catalog(root: &Path) {
     };
     let first = list(&mut m);
     assert_eq!(first.len(), 7);
+    assert!(first.iter().any(|t| t["name"] == "references"));
+    assert!(!first.iter().any(|t| t["name"] == "referencing_symbols"));
     assert!(first.iter().any(|t| t["name"] == "load_tool"));
     let mut other = agent();
     let mut full = Agent::new(root);
@@ -799,6 +801,10 @@ fn agent_catalog(root: &Path) {
     assert_eq!(m.tool("load_tool", args)["available"], delete);
     assert_eq!(list(&mut other), first);
     assert!(!state(root).exists());
+    assert_eq!(
+        m.tool("references", json!({"path":LIB,"names":["f"]})),
+        json!({"f":{"lib.rs":[1]}})
+    );
     m.tool(delete, json!({"name":"f","path":LIB,"dry_run":true}));
     assert_eq!(fs::read_to_string(root.join(LIB)).unwrap(), BODY);
 }
@@ -935,9 +941,117 @@ fn reference_aliases(root: &Path) {
         ("occurrences", json!({"lib.rs":[1,1,1]})),
         ("sites", json!({"sites":{"lib.rs":[[1,[4,6,8],BODY]]}})),
         ("usage", json!({"call_like":{},"other":{"lib.rs":[1,1]}})),
+        (
+            "usage_source",
+            json!({"call_like":{},"other":{"lib.rs":[1,1]},"other_sites":{"lib.rs":[[1,BODY]]}}),
+        ),
     ] {
         let q = json!({"path":LIB,"name":"f","format":format});
         assert_eq!(m.tool("references", q), expected, "{format}");
+    }
+}
+
+fn reference_batch(root: &Path) {
+    fs::create_dir(root.join("src")).unwrap();
+    let files = ["src/user.rs", "src/user_test.rs", "other.rs"].map(|file| {
+        write(root, file, "   f();");
+        file_uri(&root.join(file))
+    });
+    write(root, "reference-targets", files.join("\n"));
+    write(root, "reference-aliases", "");
+    write(root, "count-outlines", "");
+    let mut m = Agent::new(root);
+    let params =
+        json!({"path":LIB,"names":["Outer/f","missing","f"],"within":"src","exclude_tests":true});
+    let results = m.tool("references", params.clone());
+    assert_eq!(results["Outer/f"], json!({"src/user.rs":[1]}));
+    assert_eq!(results["Outer/f"], results["f"]);
+    assert!(results["missing"]["error"].is_string());
+    assert_eq!(
+        fs::read_to_string(root.join("count-outlines"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    for (field, bad, error) in [
+        ("names", json!([]), "1 to 16"),
+        ("names", json!(vec!["f"; 17]), "1 to 16"),
+        ("names", json!(["f", "f"]), "duplicate"),
+        ("names", json!([" "]), "nonempty"),
+        ("name", json!("f"), "coordinates"),
+        ("line", json!(0), "coordinates"),
+        ("format", json!("full"), "batches"),
+        ("exclude_tests", json!("yes"), "boolean"),
+        ("coverage", json!("yes"), "boolean"),
+        ("within", json!("../src"), "project-relative"),
+    ] {
+        let mut args = params.clone();
+        args[field] = bad;
+        m.error("references", args, error);
+    }
+    let cli = |args: &[&str], success| {
+        let out = command(root)
+            .args(["refs", LIB])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), success, "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let covered = cli(
+        &[
+            "f",
+            "missing",
+            "--within",
+            "src",
+            "--coverage",
+            "--exclude-tests",
+        ],
+        false,
+    );
+    assert_eq!(covered["coverage"]["server"], RA);
+    assert_eq!(covered["coverage"]["completeness"], "unknown");
+    assert_eq!(covered["coverage"].get("indexing"), Some(&Value::Null));
+    assert_eq!(covered["results"]["f"], results["f"]);
+    assert!(covered["results"]["missing"]["error"].is_string());
+    let compact = m.tool(
+        "references",
+        json!({"path":LIB,"name":"f","within":"src","format":"compact","coverage":true}),
+    );
+    assert_eq!(compact["coverage"], covered["coverage"]);
+    assert_eq!(
+        compact["results"],
+        json!({"src/user.rs":[1],"src/user_test.rs":[1]})
+    );
+    let mixed = cli(
+        &[
+            "f",
+            "missing",
+            "--within",
+            "src",
+            "--exclude-tests",
+            "--usage-source",
+        ],
+        false,
+    );
+    assert!(mixed["missing"]["error"].is_string());
+    assert_eq!(
+        mixed["f"],
+        json!({"call_like":{"src/user.rs":[1]},"other":{}})
+    );
+    let full = cli(&["f", "Outer/f", "--usage-source", "--exclude-tests"], true);
+    assert_eq!(full["f"], full["Outer/f"]);
+    assert_eq!(
+        full["f"],
+        json!({"call_like":{"src/user.rs":[1],"other.rs":[1]},"other":{"lib.rs":[1,1]},"other_sites":{"lib.rs":[[1,BODY]]}})
+    );
+    for args in [
+        vec!["--usage"],
+        vec!["f", "--usage", "--source"],
+        vec!["f", "--exclude-tests", "--exclude-tests"],
+    ] {
+        assert!(output(command(root).args(["refs", LIB]).args(args), false).contains("usage:"));
     }
 }
 

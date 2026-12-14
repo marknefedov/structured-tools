@@ -1,0 +1,3 @@
+Before changing the signatures of Add, Mul, Lsh and Uint64 on *uint256.Int in uint256.go, audit all explicit uses of those four methods in the root Go package, including internal tests and benchmarks in the current build. Separate direct calls from other references such as method values and method expressions. Exclude declarations, comments, strings and unrelated methods with the same names. Do not edit the checkout.
+
+Return only a JSON object with the four method names as keys. Each maps to {"calls":{"file.go":[1,1,2]},"other":{}}. In each category group the one-based lines of the method identifiers by filename, sorted ascending, repeating a line for every occurrence. Omit empty file entries and use {} for empty categories.

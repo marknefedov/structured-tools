@@ -10,6 +10,8 @@ checkout of the same revision, the same task prompt and the same round
 limits. Keep the graders and their answers outside the checkout. The
 experiments used Astra 6.3 at medium reasoning effort on Linux amd64.
 
+- [Repeated Go audit](uint256/README.md) includes one frozen task,
+  three guides and 20 measurements on holiman/uint256.
 - [Feature edits](edits/README.md) include the upstream commands, setup,
   hidden behavior checks and additional typing and cancellation observations.
 - [Impact and comprehension](impact/README.md) includes the pins, eight
@@ -43,8 +45,9 @@ from the baseline PATH. In the other arm `st` points to the built binary.
 The original host forwarded commands to a long-lived worker for each
 checkout. This script uses the same shell invocation, environment settings,
 output format, truncation and counting without that job transport. A run
-starts cold. CLI commands request 240 seconds of reuse and a 65-second
-language server timeout. The shell timeout is 155 seconds. Standard input
+starts cold. By default this runner requests 240 seconds of reuse and a
+65-second language server timeout. Use `--default-lease` in both arms of
+the uint256 trials to leave broker lifetime up to the executable. The shell timeout is 155 seconds. Standard input
 to each command is disconnected, so a bare `rg` searches the checkout.
 Agents see at most 19,000 characters per round plus the status header.
 Count command and displayed output once each with `o200k_base`.
@@ -81,3 +84,21 @@ adding Go receiver paths. Each row of `trials.csv` is one attempt. Reuse
 of a shell result across comparisons does not create independent pairs.
 The scripts reproduce the new protocol. The older seven warm-adapter
 comparisons have only [historical notes](../docs/benchmarks.md#optional-reference-queries).
+
+## CLI and MCP replay
+
+Use the [apd checkout and Go setup](impact/README.md) and the cached
+`o200k_base` vocabulary above. Run on a POSIX host with `gopls` on PATH.
+
+```sh
+python3 benchmarks/surfaces.py --checkout "$work/apd" \
+    --binary target/release/structured-tools --passes 5
+```
+
+Every cold CLI invocation uses a fresh broker directory with reuse
+disabled. The repeated CLI uses one directory with the environment
+override removed. MCP holds one `--agent` connection open. Both warm
+paths check one complete batch before the five timed ones. Each batch
+queries the same four methods one at a time for comparability across
+versions. The script checks exact direct call locations, counts the
+setup exchange separately and prints every timing in milliseconds.

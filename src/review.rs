@@ -369,35 +369,64 @@ fn walk(
 
 // Text is only a cross-check. It cannot resolve overloads, imports or build
 // configurations. Keep it separate from the language server's counts.
-// Do not spend the limited review sample on C++ test messages, trailing
-// comments or ordinary method declarations. This only filters suggestions.
-fn cpp_non_call(left: &str, rest: &str) -> bool {
-    let mut quote = None;
-    let mut chars = left.chars().peekable();
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            if c == '\\' {
-                chars.next();
-            } else if c == q {
-                quote = None;
+// Replace literals and comments with whitespace, keeping code on either side.
+// This only filters review hints on one physical line. It does not carry block
+// comments or raw strings across lines, splice lines or expand macros.
+fn cpp_code(mut line: &str) -> String {
+    let mut code = String::with_capacity(line.len());
+    while let Some(c) = line.chars().next() {
+        if line.starts_with("//") {
+            break;
+        } else if let Some(comment) = line.strip_prefix("/*") {
+            let Some((_, tail)) = comment.split_once("*/") else {
+                break;
+            };
+            line = tail;
+        } else if matches!(c, '"' | '\'') {
+            let mut quoted = line[1..].chars();
+            while let Some(ch) = quoted.next() {
+                if ch == '\\' {
+                    quoted.next();
+                } else if ch == c {
+                    break;
+                }
             }
-        } else if c == '"' || c == '\'' {
-            quote = Some(c);
-        } else if c == '/' && chars.peek() == Some(&'/') {
-            return true;
+            line = quoted.as_str();
         } else if word(c) {
             // Only a numeric token can contain separators such as 0x1'ff.
             // Consume identifiers too, so u8'0' starts a character literal.
             let number = c.is_ascii_digit();
-            while chars
-                .next_if(|&ch| word(ch) || number && matches!(ch, '.' | '\''))
-                .is_some()
-            {}
+            let tail = line.trim_start_matches(|ch| word(ch) || number && matches!(ch, '.' | '\''));
+            let token = &line[..line.len() - tail.len()];
+            if matches!(token, "R" | "u8R" | "uR" | "UR" | "LR")
+                && let Some(raw) = tail.strip_prefix('"')
+            {
+                let Some((delimiter, body)) = raw.split_once('(') else {
+                    break;
+                };
+                if delimiter.len() > 16 {
+                    break;
+                }
+                let Some((_, tail)) = body.split_once(&format!("){delimiter}\"")) else {
+                    break;
+                };
+                line = tail;
+            } else {
+                code.push_str(token);
+                line = tail;
+                continue;
+            }
+        } else {
+            code.push(c);
+            line = &line[c.len_utf8()..];
+            continue;
         }
+        code.push(' ');
     }
-    if quote.is_some() {
-        return true;
-    }
+    code
+}
+
+fn cpp_declaration(left: &str, rest: &str) -> bool {
     // e.g. "Vector3 AABB::axis() const {" or "int axis() const;".
     // Preserve calls like "return Box::axis()" and "x = box.axis()".
     let prefix = left.trim_end_matches(|c| word(c) || c == ':');
@@ -422,6 +451,11 @@ fn looks_like_call(line: &str, name: &str, cpp: bool) -> bool {
     {
         return false;
     }
+    if cpp && !line.contains(name) {
+        return false;
+    }
+    let code = (cpp && line.contains(['/', '"', '\''])).then(|| cpp_code(line));
+    let line = code.as_deref().map_or(line, str::trim);
     line.match_indices(name).any(|(i, _)| {
         let (left, right) = (&line[..i], &line[i + name.len()..]);
         if left.ends_with(word) || right.starts_with(word) {
@@ -435,7 +469,7 @@ fn looks_like_call(line: &str, name: &str, cpp: bool) -> bool {
         let call = rest.starts_with('(')
             || rest.starts_with("::<")
             || rest.starts_with('<') && rest.contains(">(");
-        call && !(cpp && cpp_non_call(left, rest))
+        call && !(cpp && cpp_declaration(left, rest))
     })
 }
 
@@ -622,6 +656,50 @@ mod tests {
             assert!(!looks_like_call(line, "axis", true), "{line}");
         }
         assert!(!looks_like_call("check('a()');", "a", true));
+    }
+
+    #[test]
+    fn cpp_quoted_calls_and_real_calls() {
+        for line in [
+            r#"trace("say \"axis()\"");"#,
+            r#"trace(R"(he said "axis() is called" // here)");"#,
+            r#"trace(u8R"tag(first )" then "axis()" )tag");"#,
+            r#"trace(LR"x-y(/* "axis()" */)x-y");"#,
+            r#"check('\"', "axis()");"#,
+        ] {
+            assert!(!looks_like_call(line, "axis", true), "{line}");
+        }
+        for line in [
+            r#"check("escaped \" //", box.axis());"#,
+            r#"check("backslash \\", box.axis());"#,
+            r#"check('\"', box.axis());"#,
+            r#"check(R"(" // )", box.axis());"#,
+            r#"check(u8R"tag(dummy )" /* )tag", box.axis());"#,
+        ] {
+            assert!(looks_like_call(line, "axis", true), "{line}");
+        }
+    }
+
+    #[test]
+    fn cpp_inline_and_trailing_comments() {
+        for line in [
+            "/* box.axis() */ next();",
+            "next(); /* axis() */ // box.axis()",
+            "next(); /* other */ /* axis() */",
+            "int /* type */ Shape::axis() const; // axis()",
+            r#"trace("//"); // axis()"#,
+        ] {
+            assert!(!looks_like_call(line, "axis", true), "{line}");
+        }
+        for line in [
+            r#"/* " // */ box.axis(); /* ' */"#,
+            "/* axis() */ return box.axis(); // done",
+            "box.axis /* call */ ();",
+            "box.axis(); // /* axis() */",
+            "box.axis(); /* trailing",
+        ] {
+            assert!(looks_like_call(line, "axis", true), "{line}");
+        }
     }
 
     #[test]

@@ -223,7 +223,7 @@ The first client to start a broker supplies its environment.
 | `STRUCTURED_TOOLS_PASSTHROUGH` | When set to a nonempty value other than `0`, `false` or `no`, bypasses shim multiplexing and forwards directly to the real executable. |
 | `STRUCTURED_TOOLS_NO_TOOL_DIRS` | When set, disables discovery in common user tool directories. |
 | `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout in seconds before the MCP client drops an unused project broker connection (default `600`). Set to `0` to disable idle eviction. |
-| `STRUCTURED_TOOLS_KEEP_WARM_SECS` | Per-client broker reuse after disconnect, capped at `3600` seconds. Defaults to `120` for `--agent`, `0` otherwise. Set to `0` for no grace period. |
+| `STRUCTURED_TOOLS_KEEP_WARM_SECS` | Per-client broker reuse after disconnect, capped at `3600` seconds. Defaults to `120` for `--agent`, `60` for `read`, `check`, `refs` and `calls`, and `0` for standard MCP. Set to `0` for no grace period. |
 | `STRUCTURED_TOOLS_LSP_IDLE_SECS` | Idle timeout for individual headless language servers inside the broker (default `600` seconds). |
 | `STRUCTURED_TOOLS_MAX_PROJECTS` | Maximum project connections per MCP client (default `8`, minimum `1`). The least recently used connection is evicted first. |
 | `STRUCTURED_TOOLS_TIMEOUT_SECS` | Per-request timeout in seconds for MCP queries (`1`–`90`, default `40`). |

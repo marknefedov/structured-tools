@@ -125,8 +125,8 @@ settings. To check the connection, try this request in your agent.
 > if needed and check which language server handled that file.
 
 For the workflows below, [build from source](#build-from-source) if
-`structured-tools --help` lacks the `read` or `check` command. The initial
-agent catalog takes **1,435 tokens** versus 4,604 for the full list (69%
+`structured-tools refs --help` lacks `--usage-source`. The initial
+agent catalog takes **1,563 tokens** versus 4,680 for the full list (67%
 less) in compact JSON with `o200k_base`. Clients vary in how they present tools.
 
 `read_symbol`, `referencing_symbols`, `incoming_calls` and applied
@@ -171,8 +171,8 @@ For a shell agent, give a short rule for choosing a command. This is the
 
 For example, from this checkout, read two functions together and check
 the definition and a caller after an edit. Adjust the idle time to suit
-the workspace. Standalone commands request **zero extra idle time** by
-default, so successive commands can pay the startup cost each time.
+the workspace. The `read`, `check`, `refs` and `calls` commands keep
+the server available for another **60 seconds** by default.
 
 ```sh
 export STRUCTURED_TOOLS_KEEP_WARM_SECS=120
@@ -193,6 +193,19 @@ columns for edits.
 structured-tools refs math/big/int.go '(*Int).Mul' --root . --within math/big --usage
 structured-tools refs math/big/int.go '(*Int).Mul' --root . --within math/big --source
 ```
+
+For several methods declared in one file, batch up to 16 names.
+In [uint256](benchmarks/uint256/README.md), for example, the language
+server distinguishes `Int` from `big.Int`. The split between likely
+calls and other uses is syntactic. `--usage-source` includes source for
+the latter. Check `other_sites`, errors, omitted lines and build scope.
+
+```sh
+structured-tools refs uint256.go Int/Add Int/Mul Int/Lsh Int/Uint64 --usage-source
+```
+
+Add `--exclude-tests` for production paths or `--coverage` for the server
+root and reported indexing state. An idle server can still miss uses.
 
 For several direct caller queries in this repository, use the batch command.
 
@@ -231,10 +244,20 @@ reasoning, final answers, history replay and caching. Billing was unavailable.
 The [earlier warm adapter](docs/benchmarks.md#optional-reference-queries)
 measured 22.5% less text on the six tasks where Astra actually used it.
 That adapter and these CLI trials paid no MCP catalog cost. With native
-`--agent`, the initial tools and instructions now cost 1,498 tokens, plus
-229 to load `references`. Paying that on every fresh task can erase the
+`--agent`, the initial tools and instructions now cost 1,628 tokens
+including `references`. Paying that on every fresh task can erase the
 savings. The [trial scripts and prompts](benchmarks/README.md) let you
 measure your own setup.
+
+[Five fresh pairs on uint256](docs/benchmarks.md#repeated-go-audit) found
+all 87 uses in both arms. With the first guide, median command and output
+tokens rose from **1,163 to 1,279**, while the mean fell from 3,843 to
+1,963. Three shell agents wrote efficient Go analyzers. Two read thousands
+of tokens of search output. A later prompt explaining what the language
+server verifies had a median of 913 on this same task. The result depends
+on how the agent checks its work.
+
+[When to use shell search, references or embeddings](docs/benchmarks.md#what-retrieval-studies-show)
 
 #### Earlier trials with a required first lookup
 

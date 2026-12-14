@@ -11,7 +11,7 @@ With no arguments, `tools/list` always includes all 25 operations. Use
 this mode for clients that cache the initial list.
 
 `structured-tools --agent` starts with `find_symbol`, `read_symbol`,
-`incoming_calls`, `referencing_symbols`, `diagnostics`, `rename_symbol`
+`incoming_calls`, `references`, `diagnostics`, `rename_symbol`
 and a loader. Its `tool` argument lists the 19 other names. For example,
 to make `definition` available, send these `tools/call` parameters.
 
@@ -192,7 +192,7 @@ Where a tool requires a **Target**, choose one way to identify the symbol.
 | `definition` | `path`, Target | Go to definition. |
 | `type_definition` | `path`, Target | Go to type definition. |
 | `implementations` | `path`, Target, optional `format` | Find implementations. |
-| `references` | `path`, Target, optional `format`, `within` | [Reference views](#reference-views) include the declaration by default. |
+| `references` | `path`, Target or `names`, optional `format`, `within`, `exclude_tests`, `coverage` | [Reference views](#reference-views) include the declaration by default. |
 | `referencing_symbols` | `path`, Target, optional `format` | Find references (excluding the declaration) and their enclosing symbols. See [compact symbol results](#compact-symbol-results). |
 | `hover` | `path`, Target | Type signature and documentation at target. |
 | `signature_help` | `path`, Target | Parameter signatures at a call site. |
@@ -203,7 +203,7 @@ Where a tool requires a **Target**, choose one way to identify the symbol.
 
 ### Compact implementation and reference locations
 
-`implementations` and `references` keep the full language-server result
+`implementations` and single-target `references` keep the full language-server result
 by default. Use `"format":"compact"` for sorted, distinct one-based lines
 by file. An empty array becomes `{}`. A null result stays null. For
 location links, the line comes from the target selection range. Use full
@@ -220,7 +220,8 @@ an interface. On Go 1.27.5, from the toolchain's `src` directory, query
 ### Reference views
 
 Use `references` when a value can be passed around or several types share
-a method name. In `--agent` mode first load `references` with `load_tool`.
+a method name. Agent mode exposes `references` immediately. Load
+`referencing_symbols` only when you need the enclosing symbols.
 For example, from a Go toolchain's `src` directory, request these arguments
 or use the equivalent shell command.
 
@@ -237,6 +238,31 @@ structured-tools refs math/big/rat.go '(*Rat).Mul' --root . --within math/big --
 | Default for `refs` | `occurrences` | File to one-based line numbers. Two distinct start columns on the same line give two entries. |
 | `--source` | `sites` | `sites` maps each file to rows of `[line, byte columns, text]`. Columns count UTF-8 bytes from one on the untrimmed line, including indentation. |
 | `--usage` | `usage` | Requests references without the declaration. `call_like` groups identifiers followed by an opening parenthesis on that line. `other` preserves the remaining occurrences, including callbacks. |
+| `--usage-source` | `usage_source` | Same split, plus `other_sites` with one `[line, text]` per line with other uses. The `other` arrays still count every occurrence. |
+
+For a batch, supply 1–16 distinct `names` from a single file instead of
+a name or coordinates. MCP returns a map keyed by the supplied names.
+The default batch format is `occurrences`. Batches also accept `sites`,
+`usage` and `usage_source`. One document outline serves the batch, with
+two requests in flight at most. A failed symbol gets an `error` entry
+alongside successful results. The CLI uses the map for multiple names
+and keeps the original unwrapped result for a single name.
+
+```sh
+structured-tools refs uint256.go Int/Add Int/Mul --usage-source --exclude-tests
+```
+
+```json
+{"name":"references","arguments":{"path":"uint256.go","names":["Int/Add","Int/Mul"],"format":"usage_source","exclude_tests":true}}
+```
+
+Use `--coverage` or `"coverage":true` to wrap the response in `results`
+and `coverage`. This reports the answering server and its root. The
+`indexing` field is true or false if the server reported activity, and
+null if unknown. Even an idle server may lack compilation commands,
+build tags or dependencies. The scope is `active_build` and
+`completeness` stays `unknown`. A missing `omitted` count only means
+the tool could read the source lines it sampled.
 
 The CLI uses Git root discovery with the working directory as a fallback.
 Use `--root .` to anchor `refs` at the current directory inside a larger
@@ -244,16 +270,17 @@ checkout. MCP accepts the usual `root` argument.
 
 For a specific directory, use `--within DIR` or `within` with any reference
 format. The directory is recursive and relative to the project root.
-The filter applies before sampling. The server still searches its active
-build. A null result means no data. The shell exits unsuccessfully for
-null or omitted results.
+Use `--exclude-tests` or `exclude_tests` for the same path rules as
+[caller queries](#call-lines-by-file). Both filters apply before sampling.
+The server still searches its active build. A null result means no data.
+The CLI exits nonzero for failed names, null results or omitted lines.
 
 Use the spelling split as a hint. Generic calls and calls split across lines
 can land in `other`. Declarations echoed by a server, casts and macros can
 look like calls. Inspect uncertain sites and check build coverage before
-editing. The two source-based formats use the editing session's view of
+editing. The source-based formats use the editing session's view of
 project files, with limits of 48 files, 120 distinct lines and two seconds
-for retrieval. Lines over 512 bytes or with over 64 starts are skipped.
+for retrieval per symbol, subject to the batch deadline. Lines over 512 bytes or with over 64 starts are skipped.
 `omitted` counts skipped lines, including unreadable or stale files. Use
 `occurrences` for the unabridged positions by line.
 
@@ -348,9 +375,9 @@ structured-tools calls src/symbols.rs resolve_rows selection --within src --summ
 
 It prints a JSON object with `results` and optional `review`. Individual
 errors preserve successful rows and set a nonzero exit status. Use
-`--exclude-tests` or `--no-verify` as needed. This command requests no
-extra broker lifetime by default. Set `STRUCTURED_TOOLS_KEEP_WARM_SECS`
-for repeated queries. If rust-analyzer reports ongoing indexing, the
+`--exclude-tests` or `--no-verify` as needed. The `read`, `check`, `refs` and `calls`
+commands keep the broker warm for 60 seconds by default. Set
+`STRUCTURED_TOOLS_KEEP_WARM_SECS=0` to disable reuse after disconnect. If rust-analyzer reports ongoing indexing, the
 CLI keeps the connection open and retries that read while the configured
 request timeout permits. For a large cold workspace, try
 `STRUCTURED_TOOLS_TIMEOUT_SECS=90`.

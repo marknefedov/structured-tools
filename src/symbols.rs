@@ -319,16 +319,45 @@ pub fn compact_locations(root: &Path, data: &V) -> Reply {
 
 // Group by location before touching disk. A value reference is as important
 // as a call during a migration. Avoid loading an outline for every use.
-pub async fn reference_rows(pool: &Pool, src: &Source, data: V, format: &str) -> Reply {
+pub async fn reference_rows(
+    pool: &Pool,
+    src: &Source,
+    mut data: V,
+    format: &str,
+    scope: Option<&crate::calls::Options>,
+    declaration: Option<&V>,
+) -> Reply {
     if data.is_null() {
         return Ok(V::Null);
+    }
+    let accepts = |uri: &str| scope.is_none_or(|o| o.accepts(&display_path(&pool.root, uri)));
+    if matches!(format, "compact" | "full") {
+        if scope.is_some() {
+            let rows = data.as_array_mut().ok_or("invalid reference list")?;
+            let mut keep = HashMap::new();
+            for row in rows.iter() {
+                let raw = string(row, "uri")?;
+                keep.entry(raw.to_owned())
+                    .or_insert_with(|| accepts(&uri_key(raw)));
+            }
+            rows.retain(|row| keep[row["uri"].as_str().unwrap()]);
+        }
+        return Ok(data);
     }
     let mut files = BTreeMap::<String, BTreeMap<u64, BTreeSet<u64>>>::new();
     // Decode alternate URI spellings once per file, never per occurrence.
     let mut keys = HashMap::new();
     for row in data.as_array().ok_or("invalid reference list")? {
         let raw = string(row, "uri")?;
-        let uri = keys.entry(raw).or_insert_with(|| uri_key(raw));
+        let Some(uri) = keys.entry(raw).or_insert_with(|| {
+            let uri = uri_key(raw);
+            accepts(&uri).then_some(uri)
+        }) else {
+            continue;
+        };
+        if *uri == src.uri && declaration == Some(&row["range"]) {
+            continue;
+        }
         let (line, col) = coord(&row["range"]["start"]).ok_or("missing reference position")?;
         files
             .entry(uri.clone())
@@ -349,7 +378,7 @@ pub async fn reference_rows(pool: &Pool, src: &Source, data: V, format: &str) ->
         }
         return Ok(result);
     }
-    let usage = format == "usage";
+    let usage = matches!(format, "usage" | "usage_source");
     let mut result = if usage {
         json!({"call_like":{},"other":{}})
     } else {
@@ -358,6 +387,7 @@ pub async fn reference_rows(pool: &Pool, src: &Source, data: V, format: &str) ->
     let mut omitted = 0;
     let mut remaining = 120;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = src.deadline.map_or(deadline, |end| end.min(deadline));
     for (i, (uri, lines)) in files.into_iter().enumerate() {
         let count = lines.len();
         if remaining == 0 || i >= 48 || std::time::Instant::now() >= deadline {
@@ -391,12 +421,16 @@ pub async fn reference_rows(pool: &Pool, src: &Source, data: V, format: &str) ->
             {
                 seen += 1;
                 if usage {
+                    let before = other.len();
                     for byte in bytes {
                         if call_like(&line[byte - 1..]) {
                             calls.push(n + 1);
                         } else {
                             other.push(n + 1);
                         }
+                    }
+                    if format == "usage_source" && before != other.len() {
+                        rows.push(json!([n + 1, line]));
                     }
                 } else {
                     rows.push(json!([n + 1, bytes, line]));
@@ -407,7 +441,8 @@ pub async fn reference_rows(pool: &Pool, src: &Source, data: V, format: &str) ->
         remaining -= seen;
         let path = display_path(&pool.root, &uri);
         if !rows.is_empty() {
-            result["sites"][&path] = V::Array(rows);
+            let key = if usage { "other_sites" } else { "sites" };
+            result[key][&path] = V::Array(rows);
         }
         if !calls.is_empty() {
             result["call_like"][&path] = json!(calls);
