@@ -1,5 +1,111 @@
 # Benchmarks
 
+## Six-repository agent trials
+
+The strongest result was for **impact audits**. With the optional CLI,
+Astra 6.3 returned the same 310 references using 11,226 command and output
+tokens versus 24,388 with shell alone. Across all six repositories, both
+arms passed 11/11 original tasks. Additional type checks caught a problem
+in both Click patches. We have no evidence here of a higher overall solve
+rate.
+
+[Per-run counts](../benchmarks/trials.csv) · [Trial instructions and runner](../benchmarks/README.md) · [Edit graders](../benchmarks/edits/README.md) · [Impact and comprehension keys](../benchmarks/impact/README.md)
+
+| Assignment | Shell | Guided | Guided command used | Original checks passed by both |
+| --- | ---: | ---: | --- | --- |
+| Click choice descriptions | 7,473 | 6,515 | read, check | 12 behavior checks, default suite |
+| chi allowed methods | 10,571 | 10,060 | read | 7 top-level tests, full suite |
+| Zustand abortable subscriptions | 6,118 | 5,140 | none | 18 runtime tests, strict types |
+| Kubernetes ReplicaSet state | 2,781 | 2,347 | read | 14 answers |
+| VS Code stream cancellation | 2,957 | 2,481 | read | 12 answers |
+| Kubernetes scheduler Delete | 4,217 | 748 | refs | 11 calls |
+| VS Code ResourceMap.get | 5,002 | 3,807 | refs | 21 calls |
+| VS Code Range.fromTextSpan | 1,838 | 1,763 | refs | 26 calls and 3 callbacks |
+| VS Code CachedResponse.execute | 2,848 | 523 | refs | 23 calls |
+| apd Set | 4,190 | 980 | refs | 105 calls |
+| apd Cmp | 6,293 | 3,405 | refs | 121 calls |
+| **Total** | **54,288** | **37,769** | **10/11 adopted** | **11/11 tasks** |
+
+### Interpreting the comparison
+
+Each pair used two fresh medium-reasoning agents. The treatment included
+an optional CLI **and** a 67-token guide. No first lookup was required.
+The normal shell, compiler access and response limits were the same.
+Each command and its visible result counts once using `o200k_base`.
+Including the guide for every task gives 38,506 versus 54,288 tokens
+(29.1% less). Removing the shell-only Zustand pair gives 32,629 versus
+48,170 before prompt costs (32.3% less). On just the two edits where
+Astra used the CLI the difference was 18,044 to 16,575 tokens. These small
+differences could be variation between runs.
+
+The guided agents had the standalone executable with a cold broker at the
+start of each run, 240 seconds of reuse within it, and shared host build
+caches. Time inside commands rose from 48.9 to 119.7 seconds, mostly in
+Kubernetes (0.04 to 68.0 seconds across two tasks). Rounds fell from 41
+to 40. Concurrent workloads affected timings. No CPU, RAM, reasoning,
+billing or replay-adjusted savings can be inferred. There was no MCP
+catalog in the prompts. The current native `--agent` catalog and guide add
+1,498 tokens before loading extra schemas. Charging that and the 229-token
+`references` schema once for each of 11 separate sessions would exceed
+the observed savings. Actual MCP clients can cache and present schemas
+differently.
+
+These were development experiments. Tasks, languages and builds were
+selected over time. One pair per task, several tasks within a single
+extension and prior inspection of some cases limit generalization. The
+310 references are expected positions, not 310 independent trials.
+The two agent arms share the same task and output format. For three VS
+Code audits that format matches the CLI's JSON. The earliest five tasks
+ran with the first `read` and `check` implementation. The six impact
+audits used the TypeScript startup fix, before the Go receiver path fix.
+Repeat runs below are separate. No historical run was replaced.
+
+### Adoption and follow-ups
+
+- On the first five tasks the bare command list prompted use on 1/5,
+  versus 4/5 with the decision rule. Listed, guided and shell totals
+  were 30,734, 26,543 and 29,900 tokens before guidance. On the first
+  three edits, a separate pair of commands (`refs`, `calls`) from
+  `fd50e81` went unused in all three trials (24,035 tokens). The same
+  shell controls were reused across these comparisons.
+- All four original Click attempts passed the hidden behavior checks.
+  All four introduced a mypy TypedDict error and reduced Pyright's
+  public type completeness from 100% to 99.6%. File diagnostics missed
+  these project checks. In a separate pair with typing tools installed
+  and those two checks requested, both passed (9,262 → 9,359 tokens).
+  Runtime annotation resolution still failed on the guided patch.
+  Two Pyright 1.1.408 lookups timed out, accounting for about 131 seconds.
+  The fixed headless client now reads both targets with 1.1.408 and
+  1.1.414. This was a tool replay, not a rescore of the agent.
+- An exploratory Zustand probe aborted inside the selector or equality
+  function. Three patches delivered the current update and one suppressed
+  it. All suppressed later updates. The prompt left the in-progress
+  delivery ambiguous. The probe does not alter the original score.
+- Both apd agents first tried `Type/Method` on gopls names such as
+  `(*BigInt).Set`. We added that spelling and repeated both guided tasks.
+  Both stayed exact. The combined count rose from 4,385 to 5,399 tokens
+  as one agent read additional source. The direct errors disappeared.
+
+### Cold reference and diagnostic checks
+
+The original TypeScript auto-routing could answer semantic requests
+from a syntax-only project before the configured project loaded. On
+three cold starts per case, `ResourceMap.get` returned 0/21 and
+`Range.fromTextSpan` returned 3/29, each with a successful exit.
+Disabling the syntax server in the headless default gave exact results
+on all six repeats. A third target, `CachedResponse.execute`, was held
+back from the change. It returned 23/23 positions. A final optimized
+replay also matched all four live audit keys, including Kubernetes.
+An earlier Kubernetes startup timed out at 48 seconds before a retry
+succeeded. A short query can still be expensive on an unindexed project.
+
+`python3 benchmarks/check.py all --passes 2` checks a manual change to
+a return type on an already-warm server. It verifies the error appears
+in the untouched caller, disappears on repair and is reported in either
+file order. All 36 calls passed across gopls, Pyright and TypeScript.
+Median times by phase and order ranged from 4.8–21.8 ms, 13.8–25.9 ms
+and 729–1,200 ms respectively. These small local fixtures exclude startup.
+
 ## Optional reference queries
 
 In seven paired assignments, **Astra 6.3 passed 7/7 either way**. Four
@@ -35,9 +141,10 @@ was added after these seven pairs.
 Each command and its visible output count once with `o200k_base`. Adding
 the 450 tokens of tool-specific instructions across the optional prompts
 leaves **21.6% less** measured text. No MCP catalog was sent to these
-agents. In a native client the initial `--agent` catalog and guide add
-1,409 tokens, and the `references` schema alone takes another 229 when
-loaded. Paying those costs in every fresh task could erase the savings.
+agents. At the time, the native `--agent` catalog and guide added
+1,409 tokens and the `references` schema added 229 when loaded. The
+1,638-token setup cost per fresh session would erase the 5,072-token
+saving across the six adopting runs. Paying those costs in every fresh task could erase the savings.
 No billed usage, reasoning, history replay or cache data was available.
 
 First command to last result summed to **109.4 s → 72.7 s**, excluding
@@ -48,6 +155,10 @@ cannot show that the tool prevents agent mistakes. We discarded pilot
 comparisons after finding that the shell wrapper passed an exhausted
 pipe to commands such as `rg` with no path. All seven pairs above used
 fresh agents and disconnected stdin (`subprocess.DEVNULL`).
+
+The exact historical adapter and complete prompts and keys were not
+archived. The following notes describe the assignments. Use the
+[new trial kit](../benchmarks/README.md) for executable measurements.
 
 ### Repeating the mixed assignments
 
@@ -597,15 +708,30 @@ support for these specific selections. More complex control flow can yield diffe
 
 ### Automatic edit feedback
 
-To test a change that breaks a different file, run
-`python3 benchmarks/feedback.py all --callers --passes 2`. After indexing
-a two-file project, the probe adds a required parameter and checks for a
-new error in the untouched caller, then restores the signature and checks
-that the error clears. Both cycles passed on all five servers. Warm median
-time per edit, including repairs, was 5.8 ms with gopls, 4.1 ms with
-rust-analyzer, 279 ms with Pyright, 949 ms with typescript-language-server
-and 45 ms with clangd. These small fixtures each have one dependent file.
-The [bounded sample](mcp.md#automatic-edit-feedback) can miss other files.
+Run `python3 benchmarks/feedback.py all --callers --passes 2`. For
+each number of dependent files, the probe alternates feedback off and
+on while adding and removing a required parameter. It checks the edited
+file and all sampled callers, requires clean repairs and verifies that a
+third caller is reported as unchecked. All 120 edits passed on the
+optimized build. The table shows warm median milliseconds per edit,
+including repairs.
+
+| Server | 1 caller off / on | 2 callers off / on | 3 callers off / on |
+| --- | ---: | ---: | ---: |
+| gopls | 2.6 / 8.4 | 2.2 / 9.2 | 1.8 / 9.2 |
+| rust-analyzer | 5.8 / 10.4 | 1.9 / 5.8 | 5.4 / 7.2 |
+| Pyright | 1.4 / 274.7 | 1.6 / 272.8 | 2.0 / 277.6 |
+| typescript-language-server | 5.7 / 957.6 | 11.3 / 920.2 | 6.8 / 986.8 |
+| clangd | 8.0 / 31.8 | 15.8 / 64.4 | 9.1 / 42.4 |
+
+The C++ fixture uses C linkage for stable symbol identity. With C++
+linkage, clangd could lose track of the unsampled third caller after
+a signature change. The earlier sequential TypeScript checks could
+lose a complete caller sample on timeout. Separate scripted editor
+tests cover a stale cached report, missing or delayed changes, URI
+aliases and a slow baseline. A late server message without version
+information can still be ambiguous. The [bounded sample](mcp.md#automatic-edit-feedback)
+cannot establish that all callers are correct.
 
 #### Errors inside an edited file
 
@@ -835,10 +961,10 @@ six-second grace period. A repeated query took 0.18 and 0.22 seconds,
 respectively. First queries with existing build artifacts took 40.63 and
 22.86 seconds on this machine.
 
-With contextual reads, batch queries, extraction and shorter field descriptions,
-the 25-tool catalog including edit feedback takes 4,511 tokens. The initial
-agent catalog takes 1,342 (11.8% below v0.3.0). The new initialization instructions add 60
-tokens in static mode or 67 in agent mode, measured separately.
+With batched reads and manual edit checks the full catalog takes 4,604
+tokens and the agent catalog takes 1,435. Initialization instructions
+add 56 and 63 respectively. Before these additions the catalogs took
+4,511 and 1,342 tokens and the guides took 60 and 67.
 
 We also tested a small project per language with two calling files, an
 unrelated symbol of the same name and a string containing the name. After

@@ -187,7 +187,15 @@ or user settings unless overridden. String array entries must be nonempty.
 | `require_marker` | boolean | `false` | Skip the server if no marker matches. Requires a nonempty effective `root_markers` list. |
 | `role` | string | `"primary"` | Choose `"primary"` for navigation and edits or `"auxiliary"` for additional diagnostics and code actions. |
 | `priority` | signed 32-bit integer | `110` | Higher values win within a role. Ties are resolved by server name in ascending order. |
-| `initialization_options` | JSON value | `null` | Replaces the entire LSP `initializationOptions` value. Use `null` to clear it. |
+| `initialization_options` | JSON value | Server default | Replaces the entire LSP `initializationOptions` value. Use `null` to clear it. |
+
+For headless `typescript-language-server`, the default is
+`{"tsserver":{"useSyntaxServer":"never"}}`. This queues semantic queries
+behind project loading. With automatic routing a cold reference request
+can return only the open file's matches. Preserve that option if you
+replace the initialization object. For headless Pyright the broker
+advertises a fixed workspace so older versions can finish initialization.
+Both settings leave editor-provided initialization requests intact.
 
 Extension keys lose leading dots and are lowercased (ASCII). For example,
 `".PSQL"` and `"psql"` match the same files. Give a new server at least one

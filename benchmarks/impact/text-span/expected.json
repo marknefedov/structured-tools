@@ -1,0 +1,71 @@
+{
+  "call_like": {
+    "extensions/typescript-language-features/src/languageFeatures/callHierarchy.ts": [
+      89,
+      90
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/codeLens/baseCodeLensProvider.ts": [
+      89,
+      98
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/codeLens/implementationsCodeLens.ts": [
+      57
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/completions.ts": [
+      381,
+      786
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/definitions.ts": [
+      32
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/documentHighlight.ts": [
+      75
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/documentSymbol.ts": [
+      75,
+      79,
+      95
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/folding.ts": [
+      42
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/hover.ts": [
+      53
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/linkedEditing.ts": [
+      34
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/refactor.ts": [
+      480,
+      488
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/rename.ts": [
+      50,
+      160
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/smartSelect.ts": [
+      43
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/util/copilot.ts": [
+      119
+    ],
+    "extensions/typescript-language-features/src/typeConverters.ts": [
+      73,
+      79,
+      100
+    ],
+    "extensions/typescript-language-features/src/typeScriptServiceClientHost.ts": [
+      248,
+      261
+    ]
+  },
+  "other": {
+    "extensions/typescript-language-features/src/languageFeatures/callHierarchy.ts": [
+      103,
+      110
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/rename.ts": [
+      54
+    ]
+  }
+}

@@ -1,9 +1,10 @@
-// Print the direct calls in the active Go installation's math/big package,
-// including its internal tests. Build the key outside the agent workspace.
+// Print direct calls in math/big or, with -apd Set or -apd Cmp, the
+// current apd checkout. Internal tests count. Keep keys outside agent workspaces.
 package main
 
 import (
 	"encoding/json"
+	"flag"
 	"go/ast"
 	"go/build"
 	"go/importer"
@@ -26,8 +27,22 @@ func check(err error) {
 }
 
 func main() {
-	const path = "math/big"
-	pkg, err := build.Default.Import(path, "", 0)
+	method := flag.String("apd", "", "audit apd Set or Cmp in the working directory")
+	flag.Parse()
+	path := "math/big"
+	receivers, methods := []string{"Int", "Float", "Rat"}, []string{"Mul", "Quo"}
+	var pkg *build.Package
+	var err error
+	if *method == "" {
+		pkg, err = build.Default.Import(path, "", 0)
+	} else {
+		if *method != "Set" && *method != "Cmp" {
+			panic("expected Set or Cmp")
+		}
+		path = "github.com/cockroachdb/apd/v3"
+		pkg, err = build.Default.ImportDir(".", 0)
+		receivers, methods = []string{"BigInt", "Decimal"}, []string{*method}
+	}
 	check(err)
 	fset := token.NewFileSet()
 	var files []*ast.File
@@ -36,12 +51,12 @@ func main() {
 		check(err)
 		files = append(files, f)
 	}
-	data, err := exec.Command("go", "list", "-deps", "-test", "-export", "-f", "{{.ImportPath}} {{.Export}}", path).Output()
+	data, err := exec.Command("go", "list", "-deps", "-test", "-export", "-f", "{{.ImportPath}}\t{{.Export}}", path).Output()
 	check(err)
 	paths := map[string]string{}
 	for _, line := range strings.Split(string(data), "\n") {
-		if fields := strings.Fields(line); len(fields) == 2 {
-			paths[fields[0]] = fields[1]
+		if name, export, ok := strings.Cut(line, "\t"); ok && export != "" {
+			paths[name] = export
 		}
 	}
 	conf := types.Config{Importer: importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) { return os.Open(paths[path]) })}
@@ -49,8 +64,8 @@ func main() {
 	_, err = conf.Check(path, fset, files, &info)
 	check(err)
 	out := map[string]map[string][]int{}
-	for _, typ := range []string{"Int", "Float", "Rat"} {
-		for _, method := range []string{"Mul", "Quo"} {
+	for _, typ := range receivers {
+		for _, method := range methods {
 			out[typ+"."+method] = map[string][]int{}
 		}
 	}
@@ -89,20 +104,22 @@ func main() {
 			sort.Ints(rows)
 		}
 	}
-	if len(os.Args) == 1 {
+	if flag.NArg() == 0 {
 		check(json.NewEncoder(os.Stdout).Encode(out))
 		return
 	}
-	if len(os.Args) != 2 {
+	if flag.NArg() != 1 {
 		panic("expected at most one answer file")
 	}
-	raw, err := os.ReadFile(os.Args[1])
+	raw, err := os.ReadFile(flag.Arg(0))
 	check(err)
 	var answer map[string]map[string][]int
 	check(json.Unmarshal(raw, &answer))
-	for _, m := range answer {
-		for _, rows := range m {
-			sort.Ints(rows)
+	if *method == "" {
+		for _, m := range answer {
+			for _, rows := range m {
+				sort.Ints(rows)
+			}
 		}
 	}
 	if !reflect.DeepEqual(answer, out) {

@@ -1,0 +1,35 @@
+case,condition,used,command_tokens,output_tokens,rounds,command_seconds,guide_tokens
+Click,shell,none,1653,5820,7,7.767,0
+Click,guided,read + check,1826,4689,6,12.215,67
+Click,previous,none,1995,6037,9,14.534,38
+Click,listed,check,1929,7600,8,11.135,75
+chi,shell,none,1370,9201,7,31.879,0
+chi,guided,read,1455,8605,8,28.506,67
+chi,previous,none,1495,10325,8,29.239,38
+chi,listed,none,1660,9412,7,32.419,75
+Zustand,shell,none,2122,3996,6,4.011,0
+Zustand,guided,none,1783,3357,5,2.622,67
+Zustand,previous,none,1846,2337,5,1.679,38
+Zustand,listed,none,1841,3515,5,2.179,75
+Kubernetes state,shell,none,98,2683,2,0.012,0
+Kubernetes state,guided,read,173,2174,3,16.346,67
+Kubernetes state,listed,none,100,2182,2,0.018,75
+VS Code cancellation,shell,none,110,2847,3,0.05,0
+VS Code cancellation,guided,read,118,2363,4,0.813,67
+VS Code cancellation,listed,none,141,2354,4,0.148,75
+Kubernetes Delete,shell,none,93,4124,2,0.031,0
+Kubernetes Delete,guided,refs,89,659,3,51.622,67
+VS Code get,shell,none,200,4802,3,0.117,0
+VS Code get,guided,refs,69,3738,2,1.371,67
+VS Code fromTextSpan,shell,none,76,1762,2,0.026,0
+VS Code fromTextSpan,guided,refs,60,1703,2,2.028,67
+VS Code execute,shell,none,103,2745,3,4.855,0
+VS Code execute,guided,refs,44,479,1,1.345,67
+apd Set,shell,none,353,3837,3,0.086,0
+apd Set,guided,refs,199,781,3,1.423,67
+apd Set,receiver-fix,refs,127,1955,3,0.6,67
+apd Cmp,shell,none,254,6039,3,0.101,0
+apd Cmp,guided,refs,99,3306,3,1.426,67
+apd Cmp,receiver-fix,refs,71,3246,2,0.436,67
+Click typing,shell,none,2020,7242,9,14.627,0
+Click typing,guided,read,1847,7512,8,145.326,67

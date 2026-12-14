@@ -97,10 +97,12 @@ This example finds `Group` and its immediate children in the current repository.
 ```
 
 Read-only name lookups can match `axis` when clangd reports `Box::axis`,
-or `Get` when gopls reports `(Box).Get`. The fallback runs only if the
-normal lookup found nothing and the short name is unique. Use a leading
-slash for an exact name path. Edits and rename previews still require the
-server's spelling.
+or `Get` when gopls reports `(Box).Get`. For Go receivers, `Heap/Delete`
+also matches `(*Heap[T]).Delete`. An exact top-level name takes precedence
+over a qualified fallback. If an interface member and a receiver method
+share a short name, qualify the lookup to avoid selecting the interface
+by accident. A leading slash requires an exact path. Edits and rename
+previews still require the server's spelling.
 
 ### Compact symbol results
 
@@ -113,6 +115,26 @@ text. Full results also include its name, name path, kind and ranges.
 
 ```json
 {"source":"fn total() -> u32 { 42 }"}
+```
+
+To read related definitions from one snapshot, pass an array of 1–16
+distinct names. The response is an array in request order. Each entry
+contains `source` or `error`. `format:"full"` adds the resolved path and
+ranges to successful entries. Use a single name for `context:true`.
+
+```json
+{"name":"read_symbol","arguments":{"path":"src/symbols.rs","name":["resolve_rows","selection"]}}
+```
+
+The shell equivalent prints a one-based line range, resolved name and
+body per match. A failed name sets a nonzero exit status and leaves other
+matches on stdout. Without names, `read` lists up to 80 top-level symbols
+and methods. `--match` searches names case-insensitively, including fields
+and locals. Include a slash to search full paths.
+
+```sh
+structured-tools read src/symbols.rs --match resolve
+structured-tools read src/symbols.rs resolve_rows selection
 ```
 
 `referencing_symbols` returns one string per reference in server order.
@@ -367,7 +389,7 @@ and keep all normal edit safeguards.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `diagnostics` | `path`, optional `name` | Diagnostics for a file or a named symbol. Uses pull diagnostics when advertised, otherwise waits for `publishDiagnostics`. |
+| `diagnostics` | `path`, optional `name`, `fresh`, `changed` | Diagnostics for a file or a named symbol. Uses pull diagnostics when advertised, otherwise waits for `publishDiagnostics`. |
 | `code_actions` | `path`, Target, optional `end_line`, `end_character`, `diagnostics`, `only` | Available actions at a position or range. No commands are executed. Use `only` to filter by action kind. |
 
 Both tools merge primary and auxiliary results unless you specify `server`.
@@ -410,6 +432,31 @@ the `files` array of URIs instead of the count. Both preview forms return
 `documentChanges`. See [reviewing possible omissions](#reviewing-possible-omissions)
 for the optional second block.
 
+### Checking manual edits
+
+```sh
+structured-tools check src/calls.rs src/main.rs
+```
+
+Supply the edited files **and** the callers to check. The CLI groups
+1–16 paths by project and refreshes the supplied dependencies before
+requesting diagnostics. It reports at most 12 errors and warnings per
+file, errors first, with one-based lines and columns. Columns use the
+server encoding for a single server and UTF-16 for merged results.
+Reported errors or failed primary checks produce a nonzero exit status.
+Auxiliary servers are best effort. Warnings alone succeed. Open buffers
+still take precedence over disk. The broker ignores early unversioned
+empty push reports that could be stale. A server sending only such a
+report can time out.
+
+With MCP, pass `fresh:true` for a new report on a temporarily opened file
+and `changed:["lib.ts","app.ts"]` on the first `diagnostics` call after
+external edits. Up to 16 paths within the project can be refreshed.
+Headless servers receive file-change notifications. An idle TypeScript
+server also reloads the supplied dependencies. A warm server can miss a
+change to an omitted file. Diagnostics depend on project settings and
+server capabilities. Run the project's tests and type checks as well.
+
 ### Automatic edit feedback
 
 The six tools that write code compare diagnostics before and after applying
@@ -429,11 +476,12 @@ This is independent of `verify`, which controls a text search for omissions.
 - `check_callers:true` advises a build and caller review when
   `replace_symbol_body` appears to change a signature. This hint compares
   text before the first
-  opening brace in C, C++, Go, Rust, JavaScript and TypeScript, or the
+  opening brace in C, C++, Go, Rust, JavaScript, JSX, TypeScript and TSX, or the
   first line in Python. Complex signatures and decorators can fool it.
 - In that case the server also requests references before the edit and
-  samples up to two other files in URI order, subject to the same time and
-  byte budgets. `feedback.callers` reports their own `checked`, `unchecked`,
+  samples up to two other project files in canonical URI order. It drops
+  aliases of the edited file and duplicate paths before sampling. The same
+  time and byte limits apply. `feedback.callers` reports their own `checked`, `unchecked`,
   `new` and `current` values. This sample includes value uses. It can miss
   dynamic dispatch, inactive code and unindexed references. If the lookup
   times out or finds no other file, the warning remains without a sample.
@@ -447,7 +495,9 @@ This is independent of `verify`, which controls a text search for omissions.
 The broker checks up to four changed files, starting with the target. It
 budgets 4 MiB total using the larger of each file's two sizes. Requests run
 concurrently within each phase, with about 850 ms before the write and
-1.2 s after. Missing feedback never rolls back a successful edit. If
+1.2 s after. Caller checks wait for the edited text to become visible.
+An open caller on a push server needs a report published at or after
+that change. A missing update leaves the caller unchecked. Missing feedback never rolls back a successful edit. If
 `applied` is true, inspect the result before attempting further changes.
 
 The comparison matches by file, severity, source, code and message. A line

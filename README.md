@@ -125,9 +125,9 @@ settings. To check the connection, try this request in your agent.
 > if needed and check which language server handled that file.
 
 For the workflows below, [build from source](#build-from-source) if
-`structured-tools --help` lacks the `refs` command. The initial agent catalog
-takes **1,342 tokens** versus 4,511 for the full list (70% less) in compact
-JSON with `o200k_base`. Clients vary in how they present tools.
+`structured-tools --help` lacks the `read` or `check` command. The initial
+agent catalog takes **1,435 tokens** versus 4,604 for the full list (69%
+less) in compact JSON with `o200k_base`. Clients vary in how they present tools.
 
 `read_symbol`, `referencing_symbols`, `incoming_calls` and applied
 `rename_symbol` results default to compact JSON. Pass `"format":"full"`
@@ -161,8 +161,30 @@ no new error appears.
 For rapid intermediate edits, `"feedback":false` skips the check.
 See [measurements by language](docs/benchmarks.md#automatic-edit-feedback).
 
-For a shell agent, start with the narrowest query that answers the
-question. From a Go toolchain's `src` directory, for example, use the
+For a shell agent, give a short rule for choosing a command. This is the
+[guide we tested](benchmarks/README.md) with `st` referring to the executable.
+
+> After locating a large file prefer `st read FILE NAME...` over broad dumps
+> for related methods (unique names or `Class/method`, `--match TEXT` for
+> outline). For collisions prefer `st refs FILE NAME --usage [--within DIR]`.
+> Use shell on small files. `st check FILE...` if tests leave type errors uncertain.
+
+For example, from this checkout, read two functions together and check
+the definition and a caller after an edit. Adjust the idle time to suit
+the workspace. Standalone commands request **zero extra idle time** by
+default, so successive commands can pay the startup cost each time.
+
+```sh
+export STRUCTURED_TOOLS_KEEP_WARM_SECS=120
+structured-tools read src/symbols.rs resolve_rows selection
+structured-tools check src/symbols.rs src/tools.rs
+```
+
+`check` shows errors and warnings and exits nonzero on errors or failed
+checks. Include changed dependencies alongside their callers. Run project
+tests and type checks as well. See [manual edits](docs/mcp.md#checking-manual-edits).
+
+From a Go toolchain's `src` directory, for example, use the
 first command below to distinguish multiplication on integers from
 multiplication on rational numbers. The second shows source and byte
 columns for edits.
@@ -180,21 +202,39 @@ structured-tools calls src/symbols.rs resolve_rows selection --within src --summ
 
 For short-lived sessions on a memory budget, set
 `STRUCTURED_TOOLS_KEEP_WARM_SECS=0`. Repeated queries can take longer
-if the server has to reindex. The standalone `calls` and `refs` commands request zero extra idle time.
+if the server has to reindex.
 
 ## Benchmarks
 
 ### Does it help a coding agent?
 
-**Astra 6.3 passed all seven tasks with either setup.** With optional
-structured-tools it used **23.2% less command and output text** and
-20 shell rounds instead of 29. The four call audits accounted for most
-of the savings. The Go and TypeScript refactors together used 13.4%
-more text. The agent skipped the tools on the local bug fix.
+**The clearest benefit was finding callers of methods with common names.**
+In [six impact audits](docs/benchmarks.md#six-repository-agent-trials),
+Astra 6.3 found the exact same 310 references using 54% less command and
+output text with the optional CLI. A cold Kubernetes lookup took most of
+the extra time. We saw **no overall accuracy advantage**.
 
-These [paired trials and a separate Go check](docs/benchmarks.md#optional-reference-queries)
-used warm servers and a shell adapter. They show where an agent can save
-context. They do not establish lower billed usage or better accuracy.
+| Astra 6.3, one pair per task | Shell tokens | Guided CLI tokens | Seconds in commands, shell → CLI |
+| --- | ---: | ---: | ---: |
+| 6 impact audits in Kubernetes, VS Code and apd | 24,388 | 11,226 | 5.2 → 59.2 |
+| 2 behavior questions in Kubernetes and VS Code | 5,738 | 4,828 | 0.1 → 17.2 |
+| 3 feature edits in Click, chi and Zustand | 24,162 | 21,715 | 43.7 → 43.3 |
+| **11 pairs** | **54,288** | **37,769** | **48.9 → 119.7** |
+
+Both arms passed all original checks. Extra project typing checks later
+failed on **both** Click patches. Astra chose the tool on 10/11 tasks.
+Excluding the shell-only Zustand pair leaves 32.3% less measured text.
+Including the short guide on all 11 leaves **29.1% less**. These are
+single runs with different builds during development. Token counts exclude
+reasoning, final answers, history replay and caching. Billing was unavailable.
+
+The [earlier warm adapter](docs/benchmarks.md#optional-reference-queries)
+measured 22.5% less text on the six tasks where Astra actually used it.
+That adapter and these CLI trials paid no MCP catalog cost. With native
+`--agent`, the initial tools and instructions now cost 1,498 tokens, plus
+229 to load `references`. Paying that on every fresh task can erase the
+savings. The [trial scripts and prompts](benchmarks/README.md) let you
+measure your own setup.
 
 #### Earlier trials with a required first lookup
 
