@@ -73,7 +73,7 @@ A ranked list alone cannot certify that a refactor covers every use.
 | [Xu, LSP vs grep](https://github.com/agentconnect-md/lsp-vs-grep-token-study) | In a preliminary Claude study, looking up named symbols cost 6% more tokens on Opus and 118% more on Sonnet. In the noisy Hono reference task, the study reported a 0.246 F1 gain and 12% fewer tokens. |
 | [Braintrust, 30 Django tasks](https://www.braintrust.dev/evals/behavior-vs-output-scoring) | Sonnet 4.5 passed target tests on 87% of tasks with normal tools and 70% with vector-only discovery enforced. The restriction also disabled normal search and read tools. Intervals overlapped widely. |
 | [Chen et al., CodeGrep, Table 3](https://aclanthology.org/2026.realm-1.80.pdf) | Across 500 SWE-bench Verified instances, adding Jina retrieval to OpenHands with Qwen3-30B left the solve rate at 25.8%. Mean downstream tokens on each arm's resolved issues fell from 631K to 587K. |
-| [Cursor, optional semantic search](https://cursor.com/blog/semsearch) | Adding semantic search improved internal codebase question answering by 12.5% on average. Its online experiment measured code retention. Neither measures verified bug fixes. |
+| [Cursor, 2025 experiment](https://cursor.com/blog/semsearch) and [July 2026 follow-up](https://forum.cursor.com/t/what-do-you-think-about-cursor-removing-the-codebase-indexing-settings/165899/5) | Cursor initially reported 12.5% better internal Q&A accuracy on average with optional semantic search. It later switched to indexed grep and file reads, saying newer models gained little from separate embeddings. The follow-up gives no paired scores. |
 | [Repo-Premium](https://arxiv.org/abs/2611.20455) | In file ranking, lexical retrieval benefited from adding likely identifiers. It matched dense retrieval in the Python pools after that expansion. This was a retrieval benchmark. |
 
 Keep text search available for unique names, strings and configuration.
@@ -84,6 +84,42 @@ A useful comparison would offer the same shell in every arm, vary optional
 typed and vector search independently, and include both vague questions
 and exact audits. Charge indexing, catalog, model usage and verification
 to each arm separately.
+
+### Rechecking the optional LSP comparison
+
+We recomputed the following results from [Xu's Opus 4.8 logs](https://github.com/agentconnect-md/lsp-vs-grep-token-study/tree/2da85f26f9fb6c8ea0eea99154d9194523413161/harness/runs)
+using [reference_study.py](../benchmarks/reference_study.py). These are
+144 published episodes across 16 targets, three repetitions and three
+tool choices. They used a different harness and language server tools.
+Token deltas compare each choice’s mean reported tokens with grep.
+
+| Repository | Grep F1 | LSP F1 | LSP tokens | Both available F1 | Both available tokens | Used both searches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Requests | 0.706 | 0.778 | +18.5% | 0.706 | +19.1% | 14/15 |
+| Remeda | 0.774 | 0.774 | +16.1% | 0.774 | +6.1% | 12/15 |
+| Hono | 0.451 | 0.697 | −11.6% | 0.483 | +29.2% | 17/18 |
+
+The Hono result changes substantially when grep remains available.
+In 43 of 48 optional episodes the agent used both `search_text` and
+`find_references`. These traces show co-use. They cannot isolate the
+cost of redundant checks from differences in prompts and tool schemas.
+
+Each choice got only 3/48 exact matches against the study's key. Its
+[grader](https://github.com/agentconnect-md/lsp-vs-grep-token-study/blob/2da85f26f9fb6c8ea0eea99154d9194523413161/harness/ref_task.py)
+asks for calls but counts server reference lines after excluding the
+definition line. Imports and callbacks can be references without being
+calls. That makes F1 against this key a limited test of call accuracy.
+The study sums reported input and output tokens. Our local command
+counts use a different metric.
+
+To reproduce, clone the data and run this repository's summarizer. It
+checks the log hashes, model and target counts, and reads only the logs.
+
+```sh
+git clone https://github.com/agentconnect-md/lsp-vs-grep-token-study.git study
+git -C study checkout --detach 2da85f26f9fb6c8ea0eea99154d9194523413161
+python3 benchmarks/reference_study.py study
+```
 
 ## Six-repository agent trials
 

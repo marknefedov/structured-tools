@@ -257,7 +257,12 @@ of tokens of search output. A later prompt explaining what the language
 server verifies had a median of 913 on this same task. The result depends
 on how the agent checks its work.
 
-[When to use shell search, references or embeddings](docs/benchmarks.md#what-retrieval-studies-show)
+The [research comparison](docs/benchmarks.md#what-retrieval-studies-show)
+includes a reanalysis of 144 published Claude episodes. On Hono, LSP
+alone improved reference F1 and used 11.6% fewer reported tokens than
+grep alone. With both available, the agent used both searches in 17/18
+runs and spent 29.2% more tokens than grep alone. Those trials used a
+different tool implementation and scoring method.
 
 #### Earlier trials with a required first lookup
 
