@@ -1,6 +1,6 @@
 # structured-tools
 
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/marknefedov/structured-tools)
+[![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-4f46e5)](https://deepwiki.com/marknefedov/structured-tools)
 [![CI and release](https://github.com/marknefedov/structured-tools/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/marknefedov/structured-tools/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/marknefedov/structured-tools)](https://github.com/marknefedov/structured-tools/releases/latest)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
