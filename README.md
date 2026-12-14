@@ -126,7 +126,7 @@ settings. To check the connection, try this request in your agent.
 
 For the workflows below, [build from source](#build-from-source) if
 `structured-tools --help` lacks the `calls` command. The initial agent catalog
-takes **1,323 tokens** versus 4,295 for the full list (69% less) in compact
+takes **1,323 tokens** versus 4,342 for the full list (70% less) in compact
 JSON with `o200k_base`. Clients vary in how they present tools.
 
 `read_symbol`, `referencing_symbols`, `incoming_calls` and applied
@@ -145,6 +145,7 @@ started directly.
 | --- | --- | --- |
 | Find a literal or inspect a small local change | Shell search and a narrow file read | Expand only if the result is ambiguous |
 | Understand behavior across files | [`read_symbol` with `context:true`](docs/mcp.md#understand-a-function) | Source, caller lines, callees and local diagnostics in one response |
+| Find implementations of an interface | [`implementations` with compact output](docs/mcp.md#compact-implementation-and-reference-locations) | Inspect the relevant methods and tests |
 | Trace several functions | [`incoming_calls` with `names`](docs/mcp.md#batch-callers) per defining file | Inspect flagged discrepancies and gaps in coverage |
 | Move statements into a helper | [`extract_function`](docs/mcp.md#extract-a-function) | Review the preview before applying, then check the diff and run tests |
 | Fix a bug | Write a failing test, inspect the affected function, make the smallest change | Recheck diagnostics and run the test again |

@@ -25,9 +25,9 @@ catalog! {
     read_symbol(path, name): "textDocument/documentSymbol", 0, "Read source. Context adds callers, callees and diagnostics. Full adds metadata.";
     find_symbol(query): "workspace/symbol", 0, "Find symbols in a workspace or file.";
     definition(path): "textDocument/definition", 0, "Locate a definition.";
-    references(path): "textDocument/references", 0, "Find uses including the declaration.";
+    references(path): "textDocument/references", 0, "Uses including the declaration. Compact groups lines by file.";
     referencing_symbols(path): "textDocument/references", 0, "Uses excluding declaration as path:line enclosing/name. Full adds metadata.";
-    implementations(path): "textDocument/implementation", 0, "Locate implementations.";
+    implementations(path): "textDocument/implementation", 0, "Find implementations. Compact groups lines by file.";
     hover(path): "textDocument/hover", 0, "Get types and documentation.";
     type_definition(path): "textDocument/typeDefinition", 0, "Locate a type definition.";
     document_highlights(path): "textDocument/documentHighlight", 0, "Find file-local highlights with optional read/write kinds.";
@@ -124,6 +124,7 @@ fn default_format(name: &str) -> Option<Key> {
         "read_symbol" | "referencing_symbols" | "incoming_calls" | "rename_symbol" => {
             Some("compact")
         }
+        "implementations" | "references" => Some("full"),
         _ => None,
     }
 }
@@ -647,6 +648,8 @@ fn contracts_and_encodings() {
         ) {
             assert_eq!(format["default"], "compact");
             assert_eq!(format["enum"], json!(["compact", "full"]));
+        } else if matches!(name, "implementations" | "references") {
+            assert_eq!(format["default"], "full");
         } else {
             assert!(format.is_null(), "{name}");
         }

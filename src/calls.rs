@@ -233,7 +233,22 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
     ensure!(!names.is_empty(), "{usage}");
     options["names"] = json!(names);
     let params = json!({"name":"incoming_calls","arguments":options});
-    let (data, failed, review) = crate::McpSession::open(false)?.run_tool(&params)?;
+    // Keep the connection alive during a cold rust-analyzer index. Closing
+    // a one-shot client here can discard the index on every invocation.
+    let mut session = crate::McpSession::open(false)?;
+    let deadline = Instant::now() + crate::mux::request_limit();
+    let (data, failed, review) = loop {
+        let reply = session.run_tool(&params)?;
+        if !reply.1 || reply.0 != crate::mux::INDEXING {
+            break reply;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            remaining > std::time::Duration::from_secs(1),
+            "workspace still indexing, try STRUCTURED_TOOLS_TIMEOUT_SECS=90"
+        );
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    };
     if failed {
         return Err(data.as_str().unwrap_or("caller lookup failed").into());
     }

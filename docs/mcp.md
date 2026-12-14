@@ -163,8 +163,8 @@ Where a tool requires a **Target**, choose one way to identify the symbol.
 | --- | --- | --- |
 | `definition` | `path`, Target | Go to definition. |
 | `type_definition` | `path`, Target | Go to type definition. |
-| `implementations` | `path`, Target | Find implementations. |
-| `references` | `path`, Target | Find all references, including the declaration. |
+| `implementations` | `path`, Target, optional `format` | Find implementations. |
+| `references` | `path`, Target, optional `format` | Find all references, including the declaration. |
 | `referencing_symbols` | `path`, Target, optional `format` | Find references (excluding the declaration) and their enclosing symbols. See [compact symbol results](#compact-symbol-results). |
 | `hover` | `path`, Target | Type signature and documentation at target. |
 | `signature_help` | `path`, Target | Parameter signatures at a call site. |
@@ -172,6 +172,22 @@ Where a tool requires a **Target**, choose one way to identify the symbol.
 | `type_hierarchy` | `path`, Target, optional `direction` (`"both"` default \| `"supertypes"` \| `"subtypes"`) | Direct supertypes and/or subtypes. |
 | `incoming_calls` | `path`, Target or `names`, optional `within`, `exclude_tests`, `summary`, `format`, `verify` | [Call lines by file](#call-lines-by-file) by default, or full caller details. |
 | `outgoing_calls` | `path`, Target | Direct callees for each prepared call-hierarchy item. |
+
+### Compact implementation and reference locations
+
+`implementations` and `references` keep the full language-server result
+by default. Use `"format":"compact"` for sorted, distinct one-based lines
+by file. An empty array becomes `{}`. A null result stays null. For
+location links, the line comes from the target selection range. Use full
+results for columns, ranges and multiple hits on the same line.
+
+For example, load `implementations` on demand to find methods satisfying
+an interface. On Go 1.27.5, from the toolchain's `src` directory, query
+`http.Handler.ServeHTTP` with these parameters.
+
+```json
+{"name":"implementations","arguments":{"path":"net/http/server.go","line":89,"character":2,"format":"compact"}}
+```
 
 ### Call lines by file
 
@@ -245,7 +261,10 @@ It prints a JSON object with `results` and optional `review`. Individual
 errors preserve successful rows and set a nonzero exit status. Use
 `--exclude-tests` or `--no-verify` as needed. This command requests no
 extra broker lifetime by default. Set `STRUCTURED_TOOLS_KEEP_WARM_SECS`
-for repeated queries.
+for repeated queries. If rust-analyzer reports ongoing indexing, the
+CLI keeps the connection open and retries that read while the configured
+request timeout permits. For a large cold workspace, try
+`STRUCTURED_TOOLS_TIMEOUT_SECS=90`.
 
 ### Reviewing possible omissions
 

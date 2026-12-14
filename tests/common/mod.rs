@@ -426,6 +426,7 @@ pub fn server() {
                 json!({"contents":tag,"pid":pid,"root":init["rootUri"],
                 "options":init["initializationOptions"],"language":doc["languageId"]})
             }
+            "textDocument/implementation" => json!({"uri":uri,"range":range(3,4)}),
             "textDocument/references" if !exists("hold") => {
                 assert_eq!(p["position"]["character"], 3);
                 let mut refs = vec![json!({"uri":uri,"range":range(3,4)})];

@@ -318,6 +318,15 @@ fn tools(root: &Path) {
     // The test server ignores includeDeclaration=false, as Jedi can do.
     assert_eq!(m.tool("referencing_symbols", args.clone()), json!([]));
     assert_eq!(m.tool("references", args.clone())[0]["range"], range(3, 4));
+    assert_eq!(
+        m.tool("implementations", args.clone())["range"],
+        range(3, 4)
+    );
+    for tool in ["references", "implementations"] {
+        let mut params = args.clone();
+        params["format"] = json!("compact");
+        assert_eq!(m.tool(tool, params), json!({"lib.rs":[1]}));
+    }
     write(root, "inline-use", "");
     let refs = m.tool("referencing_symbols", full.clone());
     assert_eq!(refs[0]["symbol"]["name"], "f");

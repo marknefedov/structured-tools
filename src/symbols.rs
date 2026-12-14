@@ -231,6 +231,30 @@ pub(crate) fn compact_callers(root: &Path, incoming: &V) -> Reply {
     }
     Ok(serde_json::to_value(files)?)
 }
+/// Accept both Location and LocationLink. Keep a null result distinct
+/// from an explicit empty list of locations.
+pub fn compact_locations(root: &Path, data: &V) -> Reply {
+    let rows = match data {
+        V::Null => return Ok(V::Null),
+        V::Object(_) => std::slice::from_ref(data),
+        V::Array(list) => list.as_slice(),
+        _ => return Err("invalid locations".into()),
+    };
+    let mut files = BTreeMap::<String, BTreeSet<u64>>::new();
+    for row in rows {
+        let (uri, range) = if row.get("targetUri").is_some() {
+            (string(row, "targetUri")?, &row["targetSelectionRange"])
+        } else {
+            (string(row, "uri")?, &row["range"])
+        };
+        files
+            .entry(display_path(root, uri))
+            .or_default()
+            .insert(display_line(range)?);
+    }
+    Ok(serde_json::to_value(files)?)
+}
+
 pub fn compact_references(root: &Path, references: &V) -> Reply {
     let rows = references.as_array().ok_or("invalid reference list")?;
     let mut result = Vec::with_capacity(rows.len());
@@ -305,6 +329,13 @@ fn compact_reference_locations() {
     let uri = file_uri(&root.join("src").join("a b.rs")).unwrap();
     let loc =
         |uri: &str, line: u64| json!({"uri":uri,"range":{"start":{"line":line,"character":0}}});
+    let link = json!({"targetUri":uri,"targetSelectionRange":{"start":{"line":2}}});
+    assert_eq!(
+        compact_locations(root, &json!([loc(&uri, 12), link, loc(&uri, 12)])).unwrap(),
+        json!({"src/a b.rs":[3,13]})
+    );
+    assert_eq!(compact_locations(root, &V::Null).unwrap(), V::Null);
+    assert!(compact_locations(root, &json!([{"targetUri":uri}])).is_err());
     let row = json!({"location":loc(&uri, 12),"symbol":{"name_path":"A/f"}});
     let outside = file_uri(&root.with_file_name("other.rs")).unwrap();
     let refs = json!([row, row, {"location":loc(&outside,0),"symbol":null},

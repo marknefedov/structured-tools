@@ -23,6 +23,7 @@ fn limit(key: &str, fallback: u64, max: u64) -> Duration {
     let v = std::env::var(key).ok().and_then(|v| v.parse().ok());
     Duration::from_secs(v.filter(|v| (1..=max).contains(v)).unwrap_or(fallback))
 }
+pub(crate) const INDEXING: &str = "workspace still indexing, retry shortly";
 pub(crate) fn request_limit() -> Duration {
     limit("STRUCTURED_TOOLS_TIMEOUT_SECS", 40, 90)
 }
@@ -923,7 +924,7 @@ impl Group {
             let res = if !ready {
                 Err("language server initialization timed out".into())
             } else if indexing && !outline {
-                Err("workspace still indexing, retry shortly".into())
+                Err(INDEXING.into())
             } else if now >= deadline {
                 Err("language server warmup timed out".into())
             } else if !revisions.valid(src.revision, Some(&src.uri)) {

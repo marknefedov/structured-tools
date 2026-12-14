@@ -276,6 +276,8 @@ impl McpSession {
             if name == "read_symbol" {
                 let symbol = data.as_object_mut().ok_or("invalid symbol reply")?;
                 symbol.retain(|key, _| key == "source" || key == "context");
+            } else if matches!(name, "implementations" | "references") {
+                data = symbols::compact_locations(&target_root, &data)?;
             } else {
                 data = symbols::compact_references(&target_root, &data)?;
             }

@@ -163,6 +163,23 @@ as a value (`validCookiePathByte`). It also surfaced two Django docstring
 examples. These hints help prioritize review. Automatically adding every
 candidate would introduce errors.
 
+### Compact locations for an interface
+
+We compared full and compact replies from the same warm gopls session on
+[Go's `http.Handler.ServeHTTP`](mcp.md#compact-implementation-and-reference-locations).
+Both are existing tools that agents can load on demand.
+
+| Tool | Distinct locations | Files | Full → compact tokens |
+| --- | ---: | ---: | ---: |
+| `implementations` | 28 | 20 | 1,371 → 224 |
+| `references` | 80 | 26 | 4,007 → 405 |
+
+We independently grouped the raw locations by relative path and one-based
+line and checked exact equality against compact output. All nine concrete
+`ServeHTTP` methods in `net/http/server.go` appeared in the implementation
+list. This measures serialization of one target. Absolute URI lengths affect
+the full counts. The language server still performs the same query.
+
 ## Context and resource checks
 
 For each of the five symbols per [pinned project](#language-server-checks),
@@ -410,7 +427,7 @@ respectively. First queries with existing build artifacts took 40.63 and
 22.86 seconds on this machine.
 
 With contextual reads, batch queries, extraction and shorter field descriptions,
-the 25-tool catalog takes 4,295 tokens. The initial agent catalog takes
+the 25-tool catalog takes 4,342 tokens. The initial agent catalog takes
 1,323 (13.1% below v0.3.0). The new initialization instructions add 57
 tokens in static mode or 64 in agent mode, measured separately.
 
