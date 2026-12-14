@@ -1,9 +1,34 @@
 # MCP tools
 
 [Register a stdio server](editors.md#register-the-mcp-server) once per client.
-Run `structured-tools` without arguments. The server returns JSON as MCP text
+Run `structured-tools` or `structured-tools --agent`. Both return JSON as MCP text
 content. Available operations depend on the language server for the file.
 The symbol tools take inspiration from [Serena](https://oraios.github.io/serena/01-about/035_tools.html).
+
+## On-demand tools
+
+With no arguments, `tools/list` always includes all 24 operations. Use
+this mode for clients that cache the initial list.
+
+`structured-tools --agent` starts with `find_symbol`, `read_symbol`,
+`incoming_calls`, `referencing_symbols`, `diagnostics`, `rename_symbol`
+and a loader. Its `tool` argument lists the 18 other names. For example,
+to make `definition` available, send these `tools/call` parameters.
+
+```json
+{"name":"load_tool","arguments":{"tool":"definition"}}
+```
+
+The server advertises `tools.listChanged` and sends
+`notifications/tools/list_changed` when a name becomes available.
+Refresh `tools/list` and call the operation by its own name. The loader
+never executes a tool. Each operation retains its schema and permission
+hints. Calling a hidden tool directly fails. Loaded names last for the
+stdio session and are private to it. Loading a tool takes no project
+arguments and starts no broker.
+
+Agent mode also [keeps the broker warm](sharing.md#broker-lifecycle-and-limits)
+between sessions. This timeout can be configured independently of the tool list.
 
 ## Choose a project and file
 
@@ -20,11 +45,11 @@ to a broker only when a call targets a project.
 - **`root`** selects an explicit project directory for one call. If you also
   supply a path, it must be inside that root. Client workspace folders help
   resolve paths but do not restrict access to other projects.
-- **`server`** selects one language server by name. All tools except `status`
+- **`server`** selects one language server by name. All project tools except `status`
   accept it. Otherwise [server routing](configuration.md#server-selection)
   chooses the server or servers.
 
-All tools accept `root`. All require `path` except `status`, workspace
+All project tools accept `root`. All require `path` except `status`, workspace
 `find_symbol` and `restart_language_server`. If a workspace query is ambiguous,
 pass a path to a file in the intended project.
 
@@ -47,7 +72,9 @@ Look for `broker_pid`, `servers`, `sessions` and any `warnings`. Each session
 reports `pid`, `server`, `executable`, `root`, `editors`, `open_documents`,
 `encoding` and `private`. A positive `editors` count means the session has an
 editor attached. Set `include_available` to `false` to skip discovery of
-additional installed servers.
+additional installed servers. For servers that send `experimental/serverStatus`,
+sessions also report `indexing` and `health` when available. A missing field
+means unknown. Even an idle server may exclude files from the active build.
 
 ## Symbols and search
 
@@ -120,14 +147,65 @@ Where a tool requires a **Target**, choose one way to identify the symbol.
 | `signature_help` | `path`, Target | Parameter signatures at a call site. |
 | `document_highlights` | `path`, Target | File-local occurrences (read/write kinds when provided by the server). |
 | `type_hierarchy` | `path`, Target, optional `direction` (`"both"` default \| `"supertypes"` \| `"subtypes"`) | Direct supertypes and/or subtypes. |
-| `incoming_calls` | `path`, Target | Direct callers for each prepared call-hierarchy item. |
+| `incoming_calls` | `path`, Target, optional `format`, `verify` | [Call lines by file](#call-lines-by-file) by default, or full caller details. |
 | `outgoing_calls` | `path`, Target | Direct callees for each prepared call-hierarchy item. |
 
-This call uses a hierarchical name to find callers of `Group::attach`.
+### Call lines by file
+
+Use `incoming_calls` to see which files and lines
+call a function. For example, to find calls to `Group::attach`, send
 
 ```json
-{"name": "incoming_calls", "arguments": {"path": "src/mux/group.rs", "name": "impl Group/attach"}}
+{"name":"incoming_calls","arguments":{"path":"src/mux/group.rs","name":"impl Group/attach"}}
 ```
+
+On this checkout, rust-analyzer reported six call lines in two files.
+
+```json
+{"src/mux/group.rs":[1105,1144,1172],"src/mux/mod.rs":[263,288,320]}
+```
+
+Each list contains sorted, distinct **one-based** start lines. Two calls on
+one line share an entry. Paths use the same rules as compact references.
+An empty caller list returns `{}`. Passing `"format":"full"` preserves
+caller names, ranges and separate targets. Use it for ambiguous targets or
+if the server supplies callers without ranges.
+
+When a server lacks call hierarchy support, try `referencing_symbols` and
+inspect candidate lines. References can include imports and non-call uses.
+Both tools depend on the active build. If you expect callers behind a Rust
+feature flag, check the [Cargo features](configuration.md#cargo-features)
+and search the source before concluding there are none.
+
+### Reviewing possible omissions
+
+`incoming_calls`, `rename_preview` and `rename_symbol` can return a second
+MCP text block. Parse the primary JSON in `content[0]` independently.
+An example of the second block follows.
+
+```json
+{"review":{"possible_cfg":{"src/extra.rs":[10,20]}}}
+```
+
+- On Rust calls with one target and usable ranges, `possible_cfg` lists
+  call-like text absent from the returned lines near a `cfg(feature)`
+  attribute or inside a module that appears feature-gated.
+- For renames, including dry runs, the scan looks for the old identifier
+  after projecting the validated edits onto the affected buffers. Other files
+  come from disk. `remaining` lists matches outside suspected feature gates.
+  Paths are relative to the project and lines are one-based.
+- A match can be an unrelated symbol, comment or string. These hints never
+  add edits or change the semantic counts. An empty review can still miss uses.
+  Check the build settings and review the diff.
+
+The scan looks at files with the same extension, treating C/C++, JS/TS and
+Python source/stub extensions as families. It skips symlinks, hidden
+directories, `target`, `node_modules`, `vendor`, `build` and `dist`. A scan
+has a three-second budget, 100,000 directory entries, 128 MiB of reads and
+a 4 MiB limit per file. `partial: true` indicates incomplete scanning, for
+example a read error or budget limit. `truncated: true` means there were
+more than 24 matching lines. Pass `"verify":false` to skip the text check
+and keep all normal edit safeguards.
 
 ## Diagnostics and code actions
 
@@ -162,18 +240,27 @@ proposed `WorkspaceEdit` without writing.
 
 | Tool | Arguments | Description |
 | --- | --- | --- |
-| `rename_preview` | `path`, Target, `new_name` | Return the server's proposed workspace rename without modifying files. |
-| `rename_symbol` | `path`, Target, `new_name`, optional `dry_run` | Apply a workspace rename across existing project files. |
+| `rename_preview` | `path`, Target, `new_name`, optional `verify` | Return the server's proposed workspace rename without modifying files. |
+| `rename_symbol` | `path`, Target, `new_name`, optional `dry_run`, `format`, `verify` | Apply a workspace rename across existing project files. |
 | `replace_symbol_body` | `path`, `name`, `content`, optional `dry_run` | Replace the full symbol definition, including its signature. |
 | `insert_before_symbol` | `path`, `name`, `content`, optional `dry_run` | Insert literal `content` immediately before the symbol range (include any newlines/indentation). |
 | `insert_after_symbol` | `path`, `name`, `content`, optional `dry_run` | Insert literal `content` immediately after the symbol range (include any newlines/indentation). |
-| `safe_delete_symbol` | `path`, `name`, optional `dry_run` | Delete a symbol only if it has a `selectionRange`, the server confirms the declaration, and no references exist outside its range. |
+| `safe_delete_symbol` | `path`, `name`, optional `dry_run` | Require `selectionRange`, a confirmed declaration, no outside references and a clean source scan. |
+
+An applied `rename_symbol` returns a summary such as
+`{"applied":true,"via":"disk","file_count":3}`. Pass `"format":"full"` for
+the `files` array of URIs instead of the count. Both preview forms return
+`documentChanges`. See [reviewing possible omissions](#reviewing-possible-omissions)
+for the optional second block.
 
 ### How edits are applied
 
 The broker serializes mutations and checks project containment, snapshots,
 document versions and non-overlapping ranges before writing. It rejects
 file creation, renaming or deletion, annotated edits and unverified versions.
+For a `gopls` rename, a closed secondary `.go` file with version zero must
+have a modification time no later than the query start. Every replacement
+must match the original whole identifier and the exact requested new name.
 
 - **Open files.** If any target is open, the entire edit goes to its editor
   through `workspace/applyEdit`, with versioned `documentChanges` when supported.
@@ -184,8 +271,12 @@ file creation, renaming or deletion, annotated edits and unverified versions.
   each file by atomic rename. Rollback across files is best effort.
 - **Interrupted edits.** Check the editor and disk before retrying. The broker
   never retries mutations automatically.
-- **Deletion.** `safe_delete_symbol` relies on the server's reference index.
-  Dynamic, reflective or unindexed uses can escape detection.
+- **Deletion.** If the language server reports no outside references,
+  `safe_delete_symbol` also checks for the old name after projecting the
+  deletion. It refuses to proceed on a match or an incomplete scan. This
+  conservative check can block deletion because of unrelated names or
+  comments. The [scan limits](#reviewing-possible-omissions) apply. Dynamic
+  uses, excluded paths and other files' unsaved buffers can escape detection.
 
 ## Indexing and concurrency
 
@@ -195,8 +286,9 @@ temporary `didOpen` until the last request finishes.
 
 On headless rust-analyzer, `symbols`, `read_symbol` and file-scoped
 `find_symbol` can run after initialization. Semantic queries and edits wait
-up to 25 seconds from startup while `experimental/serverStatus` reports
-indexing. Retry a read if indexing is still in progress.
+up to 25 seconds from startup or the start of a subsequent indexing period
+reported through `experimental/serverStatus`. Repeated busy notifications
+do not extend that deadline. Retry the query once indexing finishes.
 
 See [broker lifecycle and limits](sharing.md#broker-lifecycle-and-limits)
 and [environment variables](configuration.md#environment-variables) for

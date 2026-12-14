@@ -21,7 +21,8 @@ Editor B ── LSP proxy ──┼── broker per worktree ──┼── go
 Agent    ── MCP server ─┘                         └── clangd, …
 ```
 
-The broker starts on demand and stops when the last client disconnects.
+The broker starts on demand. [Agent mode](docs/mcp.md#on-demand-tools)
+keeps the language server warm for two minutes between sessions.
 Install the language servers you need separately. Only open trusted projects,
 since language servers can run build scripts.
 
@@ -102,14 +103,16 @@ for editors that find servers on `PATH`.
 
 ## Connect an MCP client
 
-Register a local stdio server with command `structured-tools` and **no arguments**.
-One registration can serve multiple languages and worktrees. For clients that
-use `mcpServers`, merge the following entry into your settings.
+Register a local stdio server with command `structured-tools`. One registration
+can serve multiple languages and worktrees. With no arguments the client sees
+all 24 tools. For clients that refresh the tool list, use **`--agent`** to
+[start with six tools and load others on demand](docs/mcp.md#on-demand-tools).
+In a client that uses `mcpServers`, the agent configuration looks like this.
 
 ```json
 {
   "mcpServers": {
-    "structured-tools": { "command": "structured-tools" }
+    "structured-tools": { "command": "structured-tools", "args": ["--agent"] }
   }
 }
 ```
@@ -118,18 +121,59 @@ See [T3 Code](docs/editors.md#t3-code), [VS Code](docs/editors.md#vs-code),
 [Cursor](docs/editors.md#cursor) and [Zed](docs/editors.md#zed) for the exact
 settings. To check the connection, try this request in your agent.
 
-> Use structured-tools to list the symbols in a source file, then call
-> `status` with that file's path and tell me which language server handled it.
+> Use structured-tools to read a function by name. Load the status tool
+> if needed and check which language server handled that file.
 
-`read_symbol` and `referencing_symbols` return [compact JSON](docs/mcp.md#compact-symbol-results)
-by default. Clients that use the previous metadata and ranges can pass
-`"format": "full"` in either tool's arguments.
+If `--agent` is missing from `--help`, [build from source](#build-from-source).
+The initial tool list takes **1,522 tokens instead of 4,769** (68% less)
+in compact JSON with `o200k_base`. Clients vary in how they present tools.
+
+`read_symbol`, `referencing_symbols`, `incoming_calls` and applied
+`rename_symbol` results default to compact JSON. Pass `"format":"full"`
+for metadata. Calls and renames can return a separate [review of possible
+omissions](docs/mcp.md#reviewing-possible-omissions). Inspect those matches
+before counting them or changing code.
 
 To share unsaved changes, [connect the editor through LSP](docs/editors.md#share-a-language-server-across-editors)
 in the same worktree. The broker cannot join a server an editor already
 started directly.
 
 ## Benchmarks
+
+### Does it help a coding agent?
+
+Astra 6.3 used less tool context on the broad Rust tasks. Plain search
+used less on the smaller, directory-scoped questions. Both approaches
+produced the same final edits after verification.
+
+| Task | Shell only | Start with structured-tools, then verify in the shell | Change in command and result tokens |
+| --- | ---: | ---: | ---: |
+| 32 Rust navigation questions | 31/32 and 32/32 | 32/32 | 15,396 → 9,180 (−40.4%) |
+| 8 Rust renames | 224/224 | 224/224 | 10,818 → 7,741 (−28.4%) |
+| 24 Python, Go and TypeScript navigation questions | 24/24 | 24/24 | 3,767 → 5,065 (+34.5%) |
+| 12 Python, Go and TypeScript renames | 83/83 | 83/83 | 5,061 → 5,391 (+6.5%) |
+
+The rename scores count exact identifier changes. Rust shell token counts
+average two runs. The other columns show one run per assignment. Rust navigation
+used four previously identified Bevy features. The Rust runs used an earlier
+build, before automatic text checks. These small samples show no clear
+accuracy gain. Token counts exclude reasoning, prompts and tool definitions.
+
+Use a shell search for a distinctive name in a known directory. Try
+semantic tools when callers span many files or symbols share a name.
+Verify edits against the source, especially across build configurations.
+
+Across seven codebases in Rust, Go, Python, TypeScript and C++, nine
+navigation and rename operations passed **308/315** targeted checks.
+Four more structural edit checks per symbol passed **140/140** after
+fixing a deletion guard. The probe checks specific locations and behaviors.
+It does not prove that the server found every reference.
+
+See [the paired runs](docs/benchmarks.md#astra-with-and-without-structured-tools)
+and [language server checks](docs/benchmarks.md#language-server-checks)
+for per-project results, answer keys and reproduction steps.
+
+### Compact responses
 
 Compact JSON used **79.7% fewer tool-result tokens** than full JSON across
 24 symbols. For each symbol we compared `read_symbol` and `referencing_symbols`
@@ -168,6 +212,15 @@ Bevy's `App::is_plugin_added` behind disabled features. Enabling
 rust-analyzer restored both calls. In a separate Bevy rerun, Astra scored
 8/8 with each JSON format.
 
+### Finding call sites
+
+For file paths and line numbers, try [`incoming_calls` with compact output](docs/mcp.md#call-lines-by-file).
+In a [32-question follow-up](docs/benchmarks.md), grouping calls by file
+used **49.2% fewer evidence tokens** than compact references (4,106 vs.
+8,082). With both formats, Astra scored 28/32 under default Cargo features
+and 32/32 after enabling the features that covered seven missing Bevy calls.
+Use full output when you need caller names or exact ranges.
+
 ## Documentation
 
 | Guide | What it covers |
@@ -175,6 +228,7 @@ rust-analyzer restored both calls. In a separate Bevy rerun, Astra scored
 | [Editor and agent setup](docs/editors.md) | Client settings, mise paths and verification |
 | [Language server sharing](docs/sharing.md) | Session matching, shims, troubleshooting and broker lifecycle |
 | [Configuration](docs/configuration.md) | Server discovery, project trust, custom servers and environment variables |
+| [Benchmarks](docs/benchmarks.md) | Paired agent tasks, language server checks and reproduction steps |
 | [MCP tools](docs/mcp.md) | Arguments, examples, position encodings and edit safeguards |
 | [Contributing](CONTRIBUTING.md) | Local checks, integration tests and releases |
 

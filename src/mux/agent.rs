@@ -249,7 +249,8 @@ impl Pool {
     }
     async fn publish(&self, mut plan: Plan, s: Snapshot) -> Result<Value> {
         let editor = s.0;
-        let (mut plan, payload, staged) = blocking(move || {
+        let root = self.root.clone();
+        let (mut plan, payload, staged, review) = blocking(move || {
             for (uri, text) in s.3 {
                 let path = file_path(&uri).ok_or("invalid file URI")?;
                 let ok = std::fs::read_to_string(path)? == *text
@@ -260,8 +261,9 @@ impl Pool {
                 }
             }
             let payload = plan.validate(&s.1, |uri| s.2.get(uri).copied())?;
+            let review = plan.review(&root)?;
             let staged = if !plan.preview && editor.is_none() { Some(plan.stage()?) } else { None };
-            Ok((plan, payload, staged))
+            Ok((plan, payload, staged, review))
         })
         .await?;
         let out = self
@@ -295,10 +297,14 @@ impl Pool {
                 Ok(Ok(json!({"applied":true,"via":"disk","files":files})))
             })
             .await?;
-        match out {
-            Ok(v) => Ok(v),
-            Err(wait) => receive(wait).await,
+        let mut result = match out {
+            Ok(v) => v,
+            Err(wait) => receive(wait).await?,
+        };
+        if let Some(review) = review {
+            result["review"] = review;
         }
+        Ok(result)
     }
 }
 

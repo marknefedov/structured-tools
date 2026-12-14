@@ -1,0 +1,57 @@
+project,symbol,definition_line,call_lines,call_files,requested_file,lines_in_requested_file
+bevy,set_runner,,5,5,crates/bevy_app/src/app.rs,2003
+bevy,plugins_state,,8,3,crates/bevy_winit/src/state.rs,155 156 784 934
+bevy,sub_apps_mut,,3,3,benches/benches/bevy_render/extract_render_asset.rs,83
+bevy,insert_sub_app,,3,3,crates/bevy_app/src/app.rs,1954
+bevy,remove_sub_app,,1,1,crates/bevy_render/src/pipelined_rendering.rs,166
+bevy,edit_schedule,,2,2,crates/bevy_asset/src/lib.rs,2018
+bevy,should_exit,,5,4,crates/bevy_app/src/schedule_runner.rs,91 105
+bevy,is_plugin_added,,28,16,crates/bevy_app/src/app.rs,1654 1668 1676 2051
+bevy,get_sub_app,,7,4,crates/bevy_pbr/src/lib.rs,272 303 332
+bevy,get_sub_app_mut,,133,105,crates/bevy_extract/src/extract_plugin.rs,234 253 288 439 442 449 470 505 526
+bevy,sub_app_mut,,15,12,crates/bevy_anti_alias/src/dlss/mod.rs,143 173 192
+bevy,sub_app,,2,2,crates/bevy_anti_alias/src/dlss/mod.rs,156
+bevy,get_added_plugins,,4,3,crates/bevy_app/src/app.rs,1669 1677
+bevy,add_boxed_plugin,,2,2,crates/bevy_app/src/plugin.rs,145
+bevy,init_schedule,,3,3,crates/bevy_animation/src/lib.rs,1344
+bevy,set_error_handler,,4,4,crates/bevy_feathers/src/controls/dock.rs,278
+rust-analyzer,ancestors_at_offset,,8,7,crates/ide-completion/src/context/analysis.rs,257 260
+rust-analyzer,skip_whitespace_token,,8,5,crates/ide-assists/src/assist_context.rs,73 75
+rust-analyzer,least_common_ancestor,,2,1,crates/ide/src/extend_selection.rs,144 161
+rust-analyzer,least_common_ancestor_element,,1,1,crates/ide-assists/src/handlers/remove_unused_param.rs,115
+rust-analyzer,neighbor,,3,3,crates/ide-assists/src/handlers/merge_imports.rs,38
+rust-analyzer,previous_non_trivia_token,,10,4,crates/ide-completion/src/context/analysis.rs,509 736 760 775 979 2101
+rust-analyzer,next_non_trivia_token,,5,3,crates/ide-assists/src/handlers/convert_named_struct_to_tuple_struct.rs,271 277
+rust-analyzer,non_trivia_sibling,,17,7,crates/ide-completion/src/context/analysis.rs,1103 1121 1137 1537 1735
+rust-analyzer,pick_best_token,,12,12,crates/ide/src/call_hierarchy.rs,107
+rust-analyzer,pick_token,,0,0,crates/ide-db/src/helpers.rs,
+rust-analyzer,mod_path_to_ast,,5,3,crates/ide-assists/src/handlers/auto_import.rs,131 151
+rust-analyzer,mod_path_to_ast_with_factory,,17,13,crates/ide-db/src/path_transform.rs,401 459 513 594
+rust-analyzer,visit_file_defs,,2,2,crates/ide/src/annotations.rs,87
+rust-analyzer,lint_eq_or_in_group,,2,1,crates/rust-analyzer/src/diagnostics/flycheck_to_proto.rs,31 39
+rust-analyzer,is_editable_crate,,5,4,crates/ide-assists/src/handlers/generate_function.rs,76 154
+rust-analyzer,get_definition,,1,1,crates/ide/src/view_memory_layout.rs,93
+django,_strip_once,206,1,1,,
+django,smart_urlquote,244,3,2,,
+django,escapejs,89,1,1,,
+django,avoid_wrapping,509,5,2,,
+django,strip_spaces_between_tags,239,1,1,,
+django,conditional_escape,121,13,8,,
+django,strip_tags,217,1,1,,
+django,json_script,101,1,1,,
+typescript,isRootedDiskPath,60,12,8,,
+typescript,isDiskPathRoot,69,2,1,,
+typescript,reducePathComponents,538,7,1,,
+typescript,getNormalizedPathComponents,622,3,3,,
+typescript,ensurePathIsNonModuleName,828,6,4,,
+typescript,comparePathsCaseSensitive,925,0,0,,
+typescript,getNormalizedAbsolutePathWithoutRoot,757,2,1,,
+typescript,getPathWithoutRoot,751,1,1,,
+go,validMethod,857,5,4,,
+go,parseBasicAuth,1006,1,1,,
+go,parsePostForm,1289,1,1,,
+go,validCookieDomain,417,2,1,,
+go,validCookiePathByte,527,1,1,,
+go,isToken,140,6,2,,
+go,cleanPath,2669,3,3,,
+go,stringContainsCTLByte,146,1,1,,

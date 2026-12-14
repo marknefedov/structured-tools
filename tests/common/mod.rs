@@ -429,6 +429,9 @@ pub fn server() {
             "textDocument/references" if !exists("hold") => {
                 assert_eq!(p["position"]["character"], 3);
                 let mut refs = vec![json!({"uri":uri,"range":range(3,4)})];
+                if exists("inline-use") {
+                    refs.push(json!({"uri":uri,"range":range(7,8)}))
+                }
                 if exists("used") {
                     refs.push(json!({"uri":uri,"range":range(10,11)}))
                 }
@@ -493,7 +496,11 @@ pub fn server() {
                 let edit = if exists("changes") {
                     json!({"changes":{(target.unwrap()):edits}})
                 } else {
-                    let version = target.is_none().then(|| &doc["version"]);
+                    let version = if exists("version-zero") {
+                        Some(json!(0))
+                    } else {
+                        target.is_none().then(|| doc["version"].clone())
+                    };
                     json!({"documentChanges":[{"textDocument":{"uri":target.as_deref().unwrap_or(uri),"version":version},"edits":edits}]})
                 };
                 if p["newName"] == "delayed" {
@@ -514,9 +521,12 @@ pub fn server() {
             "textDocument/prepareCallHierarchy" | "textDocument/prepareTypeHierarchy" => {
                 json!([{"name":"f","data":"opaque"}])
             }
+            "callHierarchy/incomingCalls" => {
+                assert_eq!(p["item"]["data"], "opaque");
+                json!([{"from":{"uri":uri,"name":"caller"},"fromRanges":[range(3,4),range(7,8)]}])
+            }
             "typeHierarchy/supertypes"
             | "typeHierarchy/subtypes"
-            | "callHierarchy/incomingCalls"
             | "callHierarchy/outgoingCalls" => {
                 assert_eq!(p["item"]["data"], "opaque");
                 json!([method])

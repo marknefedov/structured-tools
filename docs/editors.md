@@ -98,6 +98,9 @@ and [when edits split a session](sharing.md#what-happens-to-unsaved-changes).
 
 Register `structured-tools` as a stdio server with no arguments in each
 agent client you use. For Zed's agent, see [`context_servers` above](#zed).
+If the client refreshes `tools/list` when notified, you can pass `--agent`
+as the sole argument for [on-demand tools](mcp.md#on-demand-tools).
+In that mode load `symbols` and `status` before the verification below.
 If your client can't find the command, use the [absolute shim path](#mise-paths).
 
 ### T3 Code

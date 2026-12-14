@@ -30,7 +30,8 @@ file in place of the platform default.
 | Windows | `%APPDATA%\structured-tools\config.json`, falling back to `%USERPROFILE%\.config\structured-tools\config.json` if absent |
 | Linux and macOS | `$XDG_CONFIG_HOME/structured-tools/config.json` when `XDG_CONFIG_HOME` is absolute, otherwise `~/.config/structured-tools/config.json` |
 
-Disconnect all clients after editing either file. The next connection starts
+Disconnect all clients after editing either file and wait for the [broker grace
+period](sharing.md#broker-lifecycle-and-limits) to expire. The next connection starts
 a fresh broker with the new settings. To inspect discovery through MCP,
 call [`status`](mcp.md#sessions) with a file path.
 
@@ -68,7 +69,7 @@ backslash in JSON strings.
   "extra_paths": ["/opt/lsp/bin"],
   "servers": {
     "rust-analyzer": {
-      "initialization_options": { "cargo": { "features": "all" } }
+      "initialization_options": { "cargo": { "features": [] } }
     },
     "my-sql": {
       "command": ["postgres-language-server", "lsp-proxy"],
@@ -80,6 +81,33 @@ backslash in JSON strings.
   }
 }
 ```
+
+### Cargo features
+
+rust-analyzer can miss calls in modules excluded by the current build.
+For headless MCP, set `cargo.features` in the rust-analyzer entry above.
+Choose the features for the project you are inspecting. For example, the
+[Bevy benchmark](benchmarks.md) used the following initialization options.
+
+```json
+{
+  "cargo": {
+    "features": [
+      "bevy_dev_tools/bevy_ci_testing",
+      "bevy_dev_tools/screenrecording",
+      "bevy_pbr/meshlet",
+      "bevy_anti_alias/dlss"
+    ]
+  }
+}
+```
+
+Use a project-specific user config via `STRUCTURED_TOOLS_CONFIG` to avoid
+applying these names to unrelated workspaces. Reconnect all clients to
+reload it. If an editor starts the server, configure the features there.
+The [rust-analyzer setting](https://rust-analyzer.github.io/book/configuration.html#rust-analyzercargofeatures)
+also accepts `"all"`. Some features conflict. In the tested Bevy revision,
+enabling `force_disable_dlss` alongside `dlss` excludes the DLSS module.
 
 ## Top-level fields
 
@@ -186,6 +214,8 @@ The first client to start a broker supplies its environment.
 | `STRUCTURED_TOOLS_SHIM_DIR` | Override the PATH shim directory with an absolute path. Defaults to `%LOCALAPPDATA%\structured-tools\shims` on Windows or `$XDG_DATA_HOME/structured-tools/shims` / `~/.local/share/structured-tools/shims` on Unix. |
 | `STRUCTURED_TOOLS_PASSTHROUGH` | When set to a nonempty value other than `0`, `false` or `no`, bypasses shim multiplexing and forwards directly to the real executable. |
 | `STRUCTURED_TOOLS_NO_TOOL_DIRS` | When set, disables discovery in common user tool directories. |
-| `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout in seconds before the MCP client drops an unused project broker connection (default `600`). Set to `0` to disable idle eviction. Dropping the connection shuts down the broker if that agent was its last client. |
+| `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout in seconds before the MCP client drops an unused project broker connection (default `600`). Set to `0` to disable idle eviction. |
+| `STRUCTURED_TOOLS_KEEP_WARM_SECS` | Per-client broker reuse after disconnect, capped at `3600` seconds. Defaults to `120` for `--agent`, `0` otherwise. Set to `0` for no grace period. |
+| `STRUCTURED_TOOLS_LSP_IDLE_SECS` | Idle timeout for individual headless language servers inside the broker (default `600` seconds). |
 | `STRUCTURED_TOOLS_MAX_PROJECTS` | Maximum project connections per MCP client (default `8`, minimum `1`). The least recently used connection is evicted first. |
 | `STRUCTURED_TOOLS_TIMEOUT_SECS` | Per-request timeout in seconds for MCP queries (`1`–`90`, default `40`). |
