@@ -1,0 +1,10 @@
+{
+  "project": "chi",
+  "files": [
+    "middleware/compress.go"
+  ],
+  "prompt": "A client sending two Accept-Encoding fields, “gzip” followed by “gzip;q=0, deflate”, still gets gzip. Restore encoder selection across all field lines. Any valid zero weight vetoes that coding, including duplicates. A valid canonical entry overrides the x-gzip or x-compress alias in either direction. Ignore malformed weights including more than three fractional digits, require explicit coding names and use registration precedence among positive candidates. Preserve pooled and custom encoders. On compression remove Content-Length, preserve existing Vary values and add Accept-Encoding. Keep responses unchanged for disallowed content types and previously encoded bodies.",
+  "why": "Repeated fields, alias vetoes, malformed weights, custom registration, header propagation and the actual compressed bytes are checked through the public middleware.",
+  "task": "repair",
+  "start_tree": "3cf4864533cf81027642850c5ec0333f09280c91"
+}

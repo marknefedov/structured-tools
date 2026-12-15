@@ -6,7 +6,7 @@
 [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Share a language server and its index across compatible editor windows, coding
-agents, or both. One Rust binary provides both interfaces.
+agents, or both. One Rust binary provides three interfaces.
 
 - **LSP multiplexer** — run your editor's language server through the proxy.
   Compatible sessions reuse the same process. Conflicting edits get a separate
@@ -14,6 +14,8 @@ agents, or both. One Rust binary provides both interfaces.
 - **MCP server** — give agents tools for symbol search, navigation, diagnostics
   and edits. It works with no editor open. With a connected editor, agents can
   read unsaved buffers and send changes through the editor's undo stack.
+- **[Command line](#short-commands-for-agents)** — read declarations on disk,
+  preview a cross-file rename or summarize a test run from a shell.
 
 ```text
 Editor A ── LSP proxy ──┐                         ┌── rust-analyzer
@@ -75,7 +77,8 @@ gh attestation verify structured-tools-windows-x64.zip --repo marknefedov/struct
 
 ### Build from source
 
-From the repository root with stable Rust, run `cargo install --path . --locked`.
+Install stable Rust and a C compiler for the bundled Tree-sitter grammars.
+From the repository root, run `cargo install --path . --locked`.
 To build without installing, run `cargo build --release --locked` and use
 `target/release/structured-tools` (`structured-tools.exe` on Windows).
 
@@ -139,6 +142,43 @@ To share unsaved changes, [connect the editor through LSP](docs/editors.md#share
 in the same worktree. The broker cannot join a server an editor already
 started directly.
 
+## Short commands for agents
+
+If `structured-tools peek --help` is unavailable, [build from source](#build-from-source).
+For a quick read or a noisy test, these examples work from this checkout.
+
+```sh
+structured-tools peek src/symbols.rs --match resolve
+structured-tools peek src/symbols.rs resolve_rows selection
+structured-tools verify -- cargo test --locked
+```
+
+- **Read a saved file.** `peek` uses local syntax for Go, Python, Rust,
+  JavaScript and TypeScript, including JSX and TSX. With no names it lists
+  declarations and one-based line numbers. Give up to 16 names or paths
+  such as `Client/send`. Bodies share 6 KiB by default. Use `--full` for
+  the omitted text. A partial outline can miss declarations. For unsaved
+  editor buffers and other languages, use `read`.
+- **Check an edit.** `verify --` runs the trusted command you supply. It
+  reports exit status, samples warnings and skips on success, and shows
+  likely errors and the end of the log on failure. Run the command directly
+  for the full context. It inherits your environment and has no sandbox or
+  runtime limit.
+- **Rename across files.** Use the language server to preview changes.
+  Add `--full` to see the plan. Only `--apply` requests a fresh rename and
+  writes changes. Check the diff, comment warnings and tests afterwards.
+  For instance, in a disposable checkout of holiman/uint256 with gopls installed,
+  use the qualified receiver to distinguish `Int.Add` from `big.Int.Add`.
+
+```sh
+structured-tools rename uint256.go Int/Add Sum
+structured-tools rename uint256.go Int/Add Sum --apply
+git diff
+structured-tools verify -- go test ./...
+```
+
+See [command limits and review hints](docs/mcp.md#shell-commands).
+
 ## Choosing a workflow
 
 | Task | Start with | What to check |
@@ -171,7 +211,7 @@ For a shell agent, give a short rule for choosing a command. This is the
 
 For example, from this checkout, read two functions together and check
 the definition and a caller after an edit. Adjust the idle time to suit
-the workspace. The `read`, `check`, `impact`, `refs` and `calls` commands keep
+the workspace. The `read`, `check`, `impact`, `refs`, `rename` and `calls` commands keep
 the server available for another **60 seconds** by default.
 
 ```sh
@@ -233,7 +273,13 @@ if the server has to reindex.
 ### Does it help a coding agent?
 
 **For frontier agents like Astra 6.3, keep the tool optional.** In
-[50 behavioral reviews](docs/benchmarks.md#voluntary-tool-use), Astra
+[72 coding runs](docs/benchmarks.md#coding-with-a-text-budget) on 12 tasks,
+every arm passed all focused checks. Offering the revised commands with a
+short guide used 4.0% less command, output and guide text than shell at
+a 3,200-token limit and 2.1% more at 1,600. We have no evidence of a
+general accuracy gain or lower model billing.
+
+In [50 behavioral reviews](docs/benchmarks.md#voluntary-tool-use), Astra
 correctly judged every change with the shell alone. It never chose the
 CLI in ten batches when listed by name. Automatic reports added 20.1%
 more command and output text. On five exact reference audits it chose

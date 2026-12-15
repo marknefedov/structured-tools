@@ -1,0 +1,18 @@
+{
+  "project": "apd",
+  "files": [
+    "bigint.go",
+    "bigint_test.go",
+    "context.go",
+    "decimal.go",
+    "decimal_test.go",
+    "gda_test.go",
+    "loop.go",
+    "round.go",
+    "table.go"
+  ],
+  "prompt": "Migrate three methods in the root Go package. Rename (*BigInt).Sign to Polarity, (*Decimal).Sign to Signum and (*BigInt).QuoRem to DivideRem. Change declarations and all typed uses in the current build, including internal tests. Keep all other bytes unchanged, including math/big uses, string literals, formatting and test labels. You may rename the leading method name in each declaration’s doc comment. No aliases or wrappers.",
+  "why": "Distinct receiver types use the same methods as math/big. Expected patches come from go/types object identity. Only the first identifier of the associated documentation is optional.",
+  "task": "migration",
+  "start_tree": "36387badfebff91f80f6ec3afbb7c026fe6b9b43"
+}

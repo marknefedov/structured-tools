@@ -1,0 +1,34 @@
+{
+  "apd": {
+    "url": "https://github.com/cockroachdb/apd.git",
+    "commit": "e9c7a71a857984d501506a2ab1c5e6cc65be937d"
+  },
+  "chi": {
+    "url": "https://github.com/go-chi/chi.git",
+    "commit": "7a71d40988a63728d8a700c0667325ed29fd3933"
+  },
+  "httpx": {
+    "url": "https://github.com/encode/httpx.git",
+    "commit": "e347fb5e93b91f7cf63a575f595f33db8d90fe20"
+  },
+  "click": {
+    "url": "https://github.com/pallets/click.git",
+    "commit": "656c391b60c93f2cb052967f7e9c66a8d678900d"
+  },
+  "uint256": {
+    "url": "https://github.com/holiman/uint256.git",
+    "commit": "b4d534fafc44da3a1286794cab6c08b5b30c5977"
+  },
+  "zustand": {
+    "url": "https://github.com/pmndrs/zustand.git",
+    "commit": "e76346b36c1e29e4de747996748fda3b22cda6d9"
+  },
+  "reselect": {
+    "url": "https://github.com/reduxjs/reselect.git",
+    "commit": "8911ef76eece985ba425c3234ac0bdc903b9b0e5"
+  },
+  "vscode": {
+    "url": "https://github.com/microsoft/vscode.git",
+    "commit": "03c265b1adee71ac88f833e065f7bb956b60550a"
+  }
+}

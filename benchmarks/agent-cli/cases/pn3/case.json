@@ -1,0 +1,10 @@
+{
+  "task": "extraction",
+  "project": "httpx",
+  "files": [
+    "httpx/_client.py"
+  ],
+  "prompt": "Extract shared send preparation from Client.send and AsyncClient.send into one synchronous, type-annotated BaseClient._prepare_send(self, request, auth, follow_redirects) accepting those arguments positionally and returning (resolved_auth, resolved_follow_redirects). Each send must delegate to this method on self exactly once, passing the original arguments through unchanged and using both returned values for dispatch. Move the entire closed-client check, opening transition, redirect default resolution, timeout setup and auth resolution into the shared method in their current order. Leave no duplicate preparation in either send. Keep public signatures, client and per-call override semantics, exception cleanup, streaming behavior and sync/async dispatch unchanged. Do not change any unrelated APIs.",
+  "why": "Both front ends share state transitions, options, timeout and auth. Checks intercept the helper, substitute return values, inspect both send methods, and exercise transport failures and closure.",
+  "start_tree": "c04fdda69409a87e8218fbd46d01477f0806f13c"
+}

@@ -1,0 +1,10 @@
+{
+  "task": "repair",
+  "project": "click",
+  "files": [
+    "src/click/core.py"
+  ],
+  "prompt": "Our forwarding CLI corrupts argument order. With --triple/-t taking three values, a variadic sources argument and a two-value target, parsing ['--triple=A','B','C','a','b','--','-z','dst','out'] must give triple ('A','B','C'), sources ('a','b','-z') and target ('dst','out'). Repair Click's parser for arbitrary option widths, including repeatable options, attached short values, empty strings and values starting with a dash. Preserve unknown short flags in encounter order when ignore_unknown_options is enabled, bundling the unmatched characters in each cluster under its original prefix. Keep tokens after the option terminator literal and ordered. Variadic arguments must leave room for every following fixed-width argument, filling from the right when optional tails are short. Preserve conversion, missing-value errors, counting flags and caller-owned input lists.",
+  "why": "Four independent ordering mistakes affect stacked option values, unknown cluster residue, the terminator and variable-length argument reservation. Fixed-width option tails and positional arguments need different treatment.",
+  "start_tree": "5e92d674c9dbe92f3402a618f7a02b58b1bda3af"
+}

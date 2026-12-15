@@ -1,0 +1,10 @@
+{
+  "project": "uint256",
+  "files": [
+    "decimal.go"
+  ],
+  "prompt": "Dec and PrettyDec duplicate the base-10 conversion loop. Extract that loop into one private method named decimalDigits on *Int. Each public method must call it directly for large values. Keep the direct IsUint64 and strconv.FormatUint fast path in Dec. Use one direct call site to udivrem in the shared method for 19-digit blocks. Neither public method may contain a loop or extra division call. Preserve both APIs, receiver immutability, exact 256-bit output, padding across block boundaries, and every separator byte including zero. Keep the fixed-width approach without math/big.",
+  "why": "A Go AST check enforces an actual shared implementation. Independent math/big and manual byte grouping provide the runtime oracle across block boundaries and random inputs.",
+  "task": "extraction",
+  "start_tree": "e45fdae0e4370ea70e6a6a22fa6051a0669e6f2f"
+}

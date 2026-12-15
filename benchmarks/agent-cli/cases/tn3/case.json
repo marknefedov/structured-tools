@@ -1,0 +1,10 @@
+{
+  "project": "reselect",
+  "files": [
+    "src/lruMemoize.ts"
+  ],
+  "prompt": "Repair a regression in lruMemoize. Reusing an older result after a cache hit sometimes picks a less recent object, and clearing the cache inside resultEqualityCheck can lose an existing match or corrupt resultsCount. For maxSize > 1 a key hit must promote its entry to most recent. On a miss, search cached results most recent first, calling resultEqualityCheck(cached, fresh) and reusing the first match. If that callback calls clearCache(), finish searching the entries present when the search began and cache the actual returned object under the new key. Keep resultsCount nonnegative and respect resets inside the callback, including singleton mode. Preserve bounded eviction, key arity, cached undefined, exception handling and public types. Keep the existing in-place cache design without copying the entry array on ordinary lookups.",
+  "why": "Seeded interacting regressions affect recency promotion, result search under reentrant clearing and unconditional counter decrement. Hidden traces compare order, identity and counts.",
+  "task": "repair",
+  "start_tree": "5d7baed94f50a8e4fb755ea0872248ce77523813"
+}
