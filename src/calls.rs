@@ -118,7 +118,7 @@ impl Options {
     }
 }
 
-fn test_path(path: &str) -> bool {
+pub(crate) fn test_path(path: &str) -> bool {
     let mut parts = path.rsplit('/');
     let file = parts.next().unwrap_or_default();
     if file.ends_with(".go") {

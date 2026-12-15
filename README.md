@@ -125,9 +125,9 @@ settings. To check the connection, try this request in your agent.
 > if needed and check which language server handled that file.
 
 For the workflows below, [build from source](#build-from-source) if
-`structured-tools refs --help` lacks `--usage-source`. The initial
-agent catalog takes **1,563 tokens** versus 4,680 for the full list (67%
-less) in compact JSON with `o200k_base`. Clients vary in how they present tools.
+`structured-tools impact --help` is unavailable. The initial
+agent catalog takes **1,573 tokens** versus 4,690 for the full list (66%
+less) including the `tools/list` wrapper in compact JSON with `o200k_base`. Clients vary in how they present tools.
 
 `read_symbol`, `referencing_symbols`, `incoming_calls` and applied
 `rename_symbol` results default to compact JSON. Pass `"format":"full"`
@@ -171,7 +171,7 @@ For a shell agent, give a short rule for choosing a command. This is the
 
 For example, from this checkout, read two functions together and check
 the definition and a caller after an edit. Adjust the idle time to suit
-the workspace. The `read`, `check`, `refs` and `calls` commands keep
+the workspace. The `read`, `check`, `impact`, `refs` and `calls` commands keep
 the server available for another **60 seconds** by default.
 
 ```sh
@@ -187,6 +187,13 @@ changed a signature and don't know the callers, use, for example,
 It checks the definition and up to 15 files with references in the active
 build. Run project tests and type checks as well.
 See [manual edits](docs/mcp.md#checking-manual-edits).
+
+To inspect who might depend on a change, save the file and run
+`structured-tools impact src/symbols.rs` on its unstaged Git diff.
+Or give it specific names, for example `structured-tools impact uint256.go Int.Add`
+in holiman/uint256. It samples up to three uses and two test references
+per symbol. [A sample](docs/mcp.md#sampling-the-impact-of-an-edit) can miss
+indirect calls and files outside the active build.
 
 From a Go toolchain's `src` directory, for example, use the
 first command below to distinguish multiplication on integers from
@@ -225,7 +232,20 @@ if the server has to reindex.
 
 ### Does it help a coding agent?
 
-**The clearest benefit was finding callers of methods with common names.**
+**For frontier agents like Astra 6.3, keep the tool optional.** In
+[50 behavioral reviews](docs/benchmarks.md#voluntary-tool-use), Astra
+correctly judged every change with the shell alone. It never chose the
+CLI in ten batches when listed by name. Automatic reports added 20.1%
+more command and output text. On five exact reference audits it chose
+the CLI once when listed and twice with a guide.
+
+**Smaller models can benefit on precise edits.** In an earlier
+[Qwen3 4B pilot](benchmarks/qwen/README.md), offering a semantic rename
+raised correct Rust edits from 7/20 to 15/20 at 3% more model tokens.
+Python renames stayed at 2/8. The models faced different tasks, so
+these experiments cannot establish a cutoff by model size.
+
+**Astra saved the most text on methods with common names.**
 In [six impact audits](docs/benchmarks.md#six-repository-agent-trials),
 Astra 6.3 found the exact same 310 references using 54% less command and
 output text with the optional CLI. A cold Kubernetes lookup took most of
@@ -254,7 +274,7 @@ the project's own checks.
 The [earlier warm adapter](docs/benchmarks.md#optional-reference-queries)
 measured 22.5% less text on the six tasks where Astra actually used it.
 That adapter and these CLI trials paid no MCP catalog cost. With native
-`--agent`, the initial tools and instructions now cost 1,628 tokens
+`--agent`, the initial tools and instructions now cost 1,638 tokens
 including `references`. Paying that on every fresh task can erase the
 savings. The [trial scripts and prompts](benchmarks/README.md) let you
 measure your own setup.

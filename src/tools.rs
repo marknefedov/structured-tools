@@ -25,7 +25,7 @@ catalog! {
     read_symbol(path, name): "textDocument/documentSymbol", 0, "Read source. Context adds callers, callees and diagnostics. Full adds metadata.";
     find_symbol(query): "workspace/symbol", 0, "Find symbols in a workspace or file.";
     definition(path): "textDocument/definition", 0, "Locate a definition.";
-    references(path): "textDocument/references", 0, "Active-build references. Occurrences repeat lines per start. Sites add byte columns and text. Usage omits declarations and splits call-like syntax. usage_source adds other_sites for non-call lines.";
+    references(path): "textDocument/references", 0, "Active-build references. Occurrences repeat lines per start. Sites add byte columns and text. Usage omits declarations and splits call-like syntax. usage_source adds other_sites for non-call lines. Impact samples uses and tests.";
     referencing_symbols(path): "textDocument/references", 0, "Uses excluding declaration as path:line enclosing/name. Full adds metadata.";
     implementations(path): "textDocument/implementation", 0, "Find implementations. Compact groups lines by file.";
     hover(path): "textDocument/hover", 0, "Get types and documentation.";
@@ -134,12 +134,15 @@ fn reference_format(args: &V) -> Result<&str> {
         return Ok(if batch { "occurrences" } else { "full" });
     };
     match format.as_str() {
-        Some(f @ ("sites" | "occurrences" | "usage" | "usage_source")) => Ok(f),
+        Some(f @ ("sites" | "occurrences" | "usage" | "usage_source" | "impact")) => Ok(f),
         Some(f @ ("compact" | "full")) if !batch => Ok(f),
-        _ if batch => {
-            Err("reference batches require occurrences, sites, usage or usage_source".into())
-        }
-        _ => Err("expected format compact, full, occurrences, sites, usage or usage_source".into()),
+        _ if batch => Err(
+            "reference batches require occurrences, sites, usage, usage_source or impact".into(),
+        ),
+        _ => Err(
+            "expected format compact, full, occurrences, sites, usage, usage_source or impact"
+                .into(),
+        ),
     }
 }
 pub fn compact_output(name: &str, args: &V) -> Result<bool> {
@@ -232,7 +235,8 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
             "occurrences",
             "sites",
             "usage",
-            "usage_source"
+            "usage_source",
+            "impact"
         ]});
         p["coverage"] = json!({"type":"boolean","description":"Wrap results with server, root and reported indexing state."});
         p["names"]["description"] =
@@ -447,6 +451,16 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
         vec![pool.source(&file, server, outline).await?]
     };
     let src = &sources[0];
+    // Git hunks refer to disk lines. An attached editor may have different
+    // text, and the file can also change between outline and references.
+    if matches!(name, "symbols" | "references")
+        && let Some(expected) = a["_snapshot"].as_str()
+    {
+        ensure!(
+            crate::impact::digest(src.text.as_bytes()) == expected,
+            "source differs from the Git snapshot, save editor changes and retry"
+        );
+    }
     if name == "incoming_calls" && a.get("names").is_some() {
         return crate::calls::batch(pool, src, a).await;
     }
@@ -638,7 +652,7 @@ async fn references(
     format: &str,
     scope: Option<&crate::calls::Options>,
 ) -> Reply {
-    let usage = matches!(format, "usage" | "usage_source");
+    let usage = matches!(format, "usage" | "usage_source" | "impact");
     let params = json!({"textDocument":{"uri":src.uri},"position":start,
         "context":{"includeDeclaration":!usage}});
     let data = src.request(pool, "textDocument/references", params).await?;
@@ -847,6 +861,7 @@ fn reference_formats() {
         "occurrences",
         "usage",
         "usage_source",
+        "impact",
     ] {
         let single = json!({"name":"f","format":format});
         let batch = json!({"names":["f"],"format":format});

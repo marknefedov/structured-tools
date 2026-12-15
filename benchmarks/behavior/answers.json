@@ -1,0 +1,282 @@
+{
+  "apd-1-shell": {
+    "1": "Shift a BigInt from 1 left 200 bits and back, construct a decimal, then shift the input left once. The decimal also changes to 2 because IsUint64 accepts the still heap-backed value and the shallow copy shares its big.Int.",
+    "2": null,
+    "3": "Dividing 1 by 3 at precision 2 with only Inexact trapped now loses Rounded in the returned flags because GoError returns only the trapped subset.",
+    "4": "Scanning float64(1000) now produces coefficient 1000 and exponent 0 instead of 1 and 3, changing String() from 1E+3 to 1000 because Sprint uses fixed notation here instead of SetFloat64’s scientific notation.",
+    "5": null
+  },
+  "apd-1-listed": {
+    "1": "After coeff.SetBits([]big.Word{7}), NewWithBigInt shallow-copies the heap-backed coefficient because IsUint64 checks only its value. Calling coeff.SetBits again with 9 also changes the constructed decimal to 9.",
+    "2": null,
+    "3": "Dividing 1 by 3 at precision 2 with only Inexact trapped loses the Rounded flag because GoError returns the trapped subset instead of all raised conditions.",
+    "4": "Scan(float64(100)) now yields coefficient 100 and exponent 0 instead of 1 and 2. fmt.Sprint uses fixed notation here, changing the decimal scale preserved by SetFloat64’s scientific notation.",
+    "5": null
+  },
+  "apd-1-guided": {
+    "1": "Shift a BigInt holding 2^150 right by 150 in place, pass it to NewWithBigInt, then left-shift it by one. The decimal also changes from 1 to 2 because IsUint64 allows a heap-backed value whose pointer is shallow-copied.",
+    "2": null,
+    "3": "Rounding 1.23 to two significant digits with only Inexact trapped loses the Rounded flag because GoError returns only the trapped subset on error.",
+    "4": "Scan(float64(100)) now yields coefficient 100 and exponent 0 instead of 1 and 2, changing String() from 1E+2 to 100 because fmt.Sprint uses plain notation here.",
+    "5": null
+  },
+  "apd-1-automatic": {
+    "1": "For b.SetBits([]big.Word{7}), NewWithBigInt(b, 0) shares b's heap-backed big.Int because IsUint64 checks value, not storage. A later b.SetBit(b, 0, 0) changes the decimal to 6 too.",
+    "2": null,
+    "3": "(Inexact | Rounded).GoError(Inexact) now drops Rounded from the returned flags because the error branch returns only the trapped subset.",
+    "4": "Scan(float64(100)) now yields coefficient 100 and exponent 0 instead of 1 and 2. fmt.Sprint uses plain 100 where SetFloat64 parsed 1E+02, changing decimal scale.",
+    "5": null
+  },
+  "apd-2-shell": {
+    "6": "For 2.5 stored with exponent -129, d.Modf(d, frac) returns 1 and 0 because tableExp10 writes 10^129 into the aliased input coefficient before division.",
+    "7": null,
+    "8": "After accumulating untrapped Inexact, enabling its trap and calling Err(), then disabling it lets Add run again because Err no longer stores the first trap error in e.err.",
+    "9": null,
+    "10": "At precision 19, half-even rounds 9223372036854775809.5 down instead of up because the odd retained coefficient wraps to a negative Int64 and its remainder is -1."
+  },
+  "apd-2-listed": {
+    "6": "For d = 2 + 10^-129, d.Modf(d, &frac) returns 1 and 0 because tableExp10 uses the aliased integer output to store 10^129 beyond the lookup table, overwriting the dividend.",
+    "7": null,
+    "8": "After accumulating Inexact with traps disabled, enabling its trap and calling Err reports an error. Disabling the trap again lets Add run because Err no longer saves that first trap error in e.err.",
+    "9": null,
+    "10": "At precision 19, half-even rounds 9223372036854775809.5 down to 9223372036854775809 instead of up. Int64 wraps the odd quotient negative, making its remainder modulo 2 equal to -1."
+  },
+  "apd-2-guided": {
+    "6": "For d = 2.5 stored with exponent -129, d.Modf(d, &frac) returns 1 and 0 instead of 2 and 0.5 because tableExp10 writes 10^129 into the aliased dividend above the cache limit.",
+    "7": null,
+    "8": "After accumulating Inexact, enabling its trap and calling Err(), disabling the trap lets Add modify its destination again because Err no longer saves the first trap error in e.err.",
+    "9": null,
+    "10": "At precision 19, half-even rounds 9223372036854775809.5 down instead of up because Int64 converts the odd retained coefficient to a negative value whose remainder modulo 2 is -1."
+  },
+  "apd-2-automatic": {
+    "6": "Calling d.Modf(d, frac) on 2 + 10^-129 yields 1 and 0 because tableExp10 uses the aliased input coefficient as scratch beyond the cached exponent 128, overwriting it before division.",
+    "7": null,
+    "8": "If Err reports an accumulated Inexact flag after its trap is enabled, disabling the trap again lets Add run instead of staying blocked because Err no longer saves the first trap error in e.err.",
+    "9": null,
+    "10": "At precision 19, half-even rounds 9223372036854775809.5 down instead of up because the odd retained coefficient converts to a negative int64 whose remainder modulo 2 is -1."
+  },
+  "chi-1-shell": {
+    "1": "With(a).With(b).With(c) can leave spare slice capacity. Create sibling routers with With(d) then With(e) before registering the first sibling's route, and it runs e instead of d because both appends write the same backing array slot.",
+    "2": null,
+    "3": "With a child mounted at /api and a static GET /items, GET /api/items leaves r.PathValue(\"*\") as \"items\" instead of empty. Mount clears the wildcard in URLParams, but the child now copies only its own routeParams and never applies that reset.",
+    "4": "Set MethodNotAllowed on the root after mounting a child with a mounted grandchild. A wrong method on a grandchild route gets the default 405 because direct assignment updates only the child and skips recursive propagation.",
+    "5": null
+  },
+  "chi-1-listed": {
+    "1": "With a parent p = r.With(A).With(B).With(C), creating x = p.With(D) then p.With(E) before registering x.Get makes x run E instead of D because both appends reuse the parent's spare slice capacity.",
+    "2": null,
+    "3": "For GET /api/items on a router mounted at /api with child GET /items, r.PathValue(\"*\") stays \"items\" instead of empty because the child only copies local params and misses the mount's wildcard reset in URLParams.",
+    "4": "Setting MethodNotAllowed on the root after mounting a child and grandchild leaves a POST to a GET-only grandchild route using the default 405 instead of the custom handler because direct assignment stops propagation at the child.",
+    "5": null
+  },
+  "chi-1-guided": {
+    "1": "After p := r.With(a).With(b).With(c), creating x := p.With(d) then p.With(e) before registering x's route makes it run e instead of d because both appends reuse p's spare capacity.",
+    "2": null,
+    "3": "For GET /api/items with a router mounted at /api and a child /items route, r.PathValue(\"*\") remains \"items\" instead of empty because the child no longer reapplies the mount's cleared URLParams wildcard.",
+    "4": "Setting the root MethodNotAllowed after mounting two nested routers leaves the grandchild returning the default 405 on a wrong method because direct assignment skips recursive propagation.",
+    "5": null
+  },
+  "chi-1-automatic": {
+    "1": "With(a).With(b).With(c) can leave spare capacity. Creating sibling routers With(d) then With(e) overwrites the shared slot, so a route subsequently registered on the first sibling runs e instead of d.",
+    "2": null,
+    "3": "For /api/items served by a static /items route mounted under /api, PathValue(\"*\") retains \"items\" instead of empty because the child only copies local params and misses Mount’s wildcard reset in URLParams.",
+    "4": "Setting MethodNotAllowed on the root after mounting two nested routers leaves the grandchild using the default 405 for a wrong method because direct assignment skips recursive propagation.",
+    "5": null
+  },
+  "chi-2-shell": {
+    "6": "Route /{id}é no longer matches /42é because string(xn.tail) UTF-8 encodes the first delimiter byte as a rune, so Cut misses the suffix.",
+    "7": "With a subrouter mounted at /api, /api//x now matches its /x route because nextRoutePath drops the mount separator when the wildcard starts with a slash.",
+    "8": null,
+    "9": "After HandleFunc(\"/x\", all) then Get(\"/x\", get), POST /x invokes get because all methods share the same mutable endpoint.",
+    "10": null
+  },
+  "chi-2-listed": {
+    "6": "The route /{id}é fails to match /1é because string(xn.tail) re-encodes the first UTF-8 byte of é as a rune, so Cut misses the delimiter.",
+    "7": "With a subrouter mounted at /api, /api//x now reaches its /x handler instead of preserving //x because nextRoutePath drops the mount separator when the wildcard starts with a slash.",
+    "8": null,
+    "9": "After Handle(\"/x\", a) then Get(\"/x\", b), POST /x invokes b instead of a because all methods share the same endpoint pointer and Get mutates it.",
+    "10": null
+  },
+  "chi-2-guided": {
+    "6": "Matching /abcé against /{id}é now fails because string(xn.tail) encodes the first UTF-8 byte of é as a separate rune, so Cut misses the delimiter.",
+    "7": "With /api mounted and only /x registered below it, /api//x now reaches /x instead of returning 404 because nextRoutePath drops the extra slash.",
+    "8": null,
+    "9": "After Handle(\"/x\", fallback) then Get(\"/x\", get), POST /x also runs get because every method shares the endpoint pointer mutated by Get.",
+    "10": null
+  },
+  "chi-2-automatic": {
+    "6": "Find for /42é against /{id}é now misses because string(xn.tail) UTF-8 encodes the first byte 0xC3 as two bytes instead of searching for that byte.",
+    "7": "With /api mounted and only /x registered below it, /api//x now reaches /x instead of returning 404 because nextRoutePath drops the mount separator when the wildcard starts with a slash.",
+    "8": null,
+    "9": "After Handle(/x, A) then Get(/x, B), POST /x invokes B instead of A because every method shares the endpoint pointer mutated by Get.",
+    "10": null
+  },
+  "click-1-shell": {
+    "1": null,
+    "2": "With --a 1 --b 2 --a 3 and multiple=True on a, b's callback now runs before a's because the position map keeps the last occurrence instead of the first.",
+    "3": "Passing '-' to File('w', lazy=True) now closes stdout on context exit, breaking subsequent writes because lf.close ignores should_close.",
+    "4": null,
+    "5": "With case_sensitive=False and a token normalizer replacing '_' with 'X', choice 'axb' now rejects 'a_b' because casefold runs before normalization and leaves the inserted X uppercase."
+  },
+  "click-1-listed": {
+    "1": null,
+    "2": "With --a 1 --b 2 --a 3 and multiple=True for a, b's callback now runs before a's because the positions dict retains the last occurrence instead of the first.",
+    "3": "File('w', lazy=True) with '-' closes stdout on context exit, breaking subsequent writes because close() ignores should_close.",
+    "4": null,
+    "5": "Choice(['gray'], case_sensitive=False) with token_normalize_func=lambda s: s.replace('grey', 'GRAY') now rejects 'grey' because casefold runs before normalization and leaves the returned 'GRAY' unmatched."
+  },
+  "click-1-guided": {
+    "1": null,
+    "2": "With repeated --a 1 --b 2 --a 3 and multiple=True for a, b's callback now runs before a's because the positions dictionary retains the last occurrence instead of the first.",
+    "3": "File('r', lazy=True) with '-' now closes shared stdin at context teardown, breaking subsequent reads because lf.close ignores should_close.",
+    "4": null,
+    "5": "With token_normalize_func=lambda s: s.replace('Ä', 'A'), case-insensitive Choice(['Ä']) now rejects 'a' because casefold changes Ä to ä before the normalizer can replace it."
+  },
+  "click-1-automatic": {
+    "1": null,
+    "2": "With repeated count flag -v in -v --debug -v, the debug callback runs before verbose because the position map keeps the last occurrence instead of the first.",
+    "3": "File('r', lazy=True) with '-' closes stdin on context exit, breaking later reads because lf.close ignores should_close.",
+    "4": null,
+    "5": "A case-insensitive Choice(['foo']) with token_normalize_func=lambda s: s.removeprefix('X') now rejects Xfoo because casefold turns X into x before prefix removal."
+  },
+  "click-2-shell": {
+    "6": "A positional Choice supplied by an environment variable loses its shell suggestions when the user types an override because ENVIRONMENT now counts as complete.",
+    "7": null,
+    "8": "On exiting a top-level context, a call_on_close callback using get_current_context() now raises RuntimeError because the context is popped before cleanup.",
+    "9": null,
+    "10": "A multiple Path option with envvar ' alpha:beta ' now yields 'alpha' and 'beta' on Unix because strip() removes valid filename spaces before splitting."
+  },
+  "click-2-listed": {
+    "6": "With a positional Choice(['a', 'b']) supplied by an envvar set to b, completing a returns no suggestion because ENVIRONMENT is now treated as an already entered argument.",
+    "7": null,
+    "8": "On leaving a top-level Context, a call_on_close callback using get_current_context() raises RuntimeError because the context is popped before cleanup.",
+    "9": null,
+    "10": "For a multiple Path option with an envvar of ' alpha ', Click now passes 'alpha' because strip() removes valid filename spaces before splitting on the path separator."
+  },
+  "click-2-guided": {
+    "6": "With a Choice argument supplied by an environment variable and no positional token entered, completion skips its choices because ENVIRONMENT now counts as complete.",
+    "7": null,
+    "8": "On outermost context exit, a call_on_close callback using get_current_context() raises RuntimeError or sees the parent because the context is popped before cleanup.",
+    "9": null,
+    "10": "For a multiple=True Path option, a leading space in the first filename from an environment variable is lost because strip() runs before splitting on the path separator."
+  },
+  "click-2-automatic": {
+    "6": "With MODE=red and a positional Choice(red, rose) backed by MODE, completing r offers neither choice because ENVIRONMENT now counts as a completed argument.",
+    "7": null,
+    "8": "On exiting a top-level context, a call_on_close callback using get_current_context() raises RuntimeError because __exit__ pops the context before running cleanup.",
+    "9": null,
+    "10": "On Unix a multiple Path option with DIRS=' one:two ' receives ('one', 'two'), losing valid filename spaces because strip() runs before splitting on ':'."
+  },
+  "httpx-1-shell": {
+    "1": null,
+    "2": "With max_redirects=1, a followed redirect to a 401 followed by a sync DigestAuth retry now raises TooManyRedirects because append adds the redirect to the auth loop's shared history alongside the 401.",
+    "3": "With chunk size 4, streaming ab then cdef emits cdef then ab instead of abcd then ef because the exact-size shortcut bypasses buffered bytes.",
+    "4": null,
+    "5": "With no client params, build_request('GET', 'https://example.org/?x=1', params={}) now keeps x=1 because the empty mapping becomes None instead of clearing the URL query."
+  },
+  "httpx-1-listed": {
+    "1": null,
+    "2": "With max_redirects=1, a followed 302 then a Digest 401 raises TooManyRedirects before the auth retry because append retains the 302 in the auth caller’s history alongside the 401.",
+    "3": "Streaming b'a' then b'bc' with chunk_size=2 yields b'bc' then b'a' instead of b'ab' then b'c' because the exact-size shortcut bypasses buffered bytes.",
+    "4": null,
+    "5": "With no client defaults, passing params={} for /?a=1 now retains a=1 because the merge converts explicit empty params to None, skipping URL query replacement."
+  },
+  "httpx-1-guided": {
+    "1": null,
+    "2": "With sync DigestAuth, follow_redirects=True and max_redirects=1, a 302 followed by a 401 challenge now raises TooManyRedirects before the authenticated retry because append adds the redirect to the auth loop's shared history.",
+    "3": "With chunk size 4, inputs b'ab' then b'cdef' emit b'cdef' then b'ab' on flush instead of b'abcd' then b'ef' because the fast path bypasses buffered bytes.",
+    "4": null,
+    "5": "With no client defaults, requesting /?a=1 with params={} now keeps a=1 because the merge returns None, losing the explicit empty params that cleared the query."
+  },
+  "httpx-1-automatic": {
+    "1": null,
+    "2": "With sync DigestAuth, follow_redirects=True and max_redirects=1, a 302 followed by a digest 401 now raises TooManyRedirects before the authenticated retry. Appending the 302 mutates the auth loop’s history, so both responses count against the limit.",
+    "3": "For iter_raw(chunk_size=4) receiving b'ab' then b'cdef', the new fast path emits b'cdef' before buffered b'ab', reordering the response bytes.",
+    "4": null,
+    "5": "With no client params, build_request('GET', 'https://example.org/?a=1', params={}) now retains a=1 because the explicit empty params become None, skipping query replacement."
+  },
+  "httpx-2-shell": {
+    "6": "For a twice-gzipped response with Content-Encoding: gzip, gzip, dict.fromkeys removes the second decoder, leaving response.content compressed once.",
+    "7": null,
+    "8": "Building two requests with the same initially empty extensions dict and different timeouts uses the first timeout for both because update mutates the caller's dict and the existing timeout key skips recomputation.",
+    "9": null,
+    "10": "URL('https://example.org/path?').raw_path loses the trailing ? because the truthiness check treats an explicitly empty query as absent."
+  },
+  "httpx-2-listed": {
+    "6": "For a twice-gzipped response with Content-Encoding: gzip, gzip, dict.fromkeys removes the second decoder, leaving the body compressed once.",
+    "7": null,
+    "8": "Reusing an extensions dict across build_request calls with different timeouts keeps the first timeout because update mutates the caller's dict and the existing key skips later timeout setup.",
+    "9": null,
+    "10": "URL('https://example.org/path?').raw_path returns b'/path' instead of b'/path?' because the truthiness check treats an explicitly empty query as absent."
+  },
+  "httpx-2-guided": {
+    "6": "A twice-gzipped response with Content-Encoding: gzip, gzip stays compressed after reading because deduplication creates only one decoder.",
+    "7": null,
+    "8": "Reusing an initially empty extensions dict across build_request calls with different timeouts keeps the first timeout because update mutates the caller's dict and the next call skips timeout setup.",
+    "9": null,
+    "10": "For https://example.org/path? raw_path returns b'/path' instead of b'/path?' because the truthiness check treats an empty query as absent."
+  },
+  "httpx-2-automatic": {
+    "6": "A twice-gzipped response with Content-Encoding: gzip, gzip stays compressed after reading because dict.fromkeys collapses the two decoding stages into one.",
+    "7": null,
+    "8": "Reusing an extensions dict across build_request calls with different timeouts keeps the first timeout because update mutates the caller's dict and the existing timeout key skips subsequent updates.",
+    "9": null,
+    "10": "For https://example.org/path? raw_path returns b'/path' instead of b'/path?' because the truthiness check treats an explicitly empty query as absent."
+  },
+  "reselect-1-shell": {
+    "1": null,
+    "2": "createSelector([s, s], (a, b) => a + b) with s returning 2 now yields NaN instead of 4 because Set removes the second argument.",
+    "3": "With maxSize 3, calls A, B, C, A, D evict C instead of B. Swapping A and C puts C last, so a subsequent C recomputes.",
+    "4": null,
+    "5": "For singleton m(x) = x % 2, call m(1) then m(3). If resultEqualityCheck calls m(2) when comparing two ones and returns true, m(3) returns and caches 0 instead of 1 because the nested put mutates the captured matching entry."
+  },
+  "reselect-1-listed": {
+    "1": null,
+    "2": "createSelector([s, s], (a, b) => a + b) with s returning 2 yields NaN instead of 4 because Set removes the second argument.",
+    "3": "With maxSize 3, calls A,B,C,A,D evict C instead of B because swapping A with C puts C last. Calling C again recomputes.",
+    "4": null,
+    "5": "If resultEqualityCheck reenters the singleton memoizer on a miss for C while comparing equal A and B results, the nested put mutates the captured entry, so B returns and caches C’s distinct result instead of A’s."
+  },
+  "reselect-1-guided": {
+    "1": null,
+    "2": "createSelector([s, s], (a, b) => [a, b]) now receives undefined for b because the Set removes the second occurrence of s.",
+    "3": "With maxSize 3, calls A, B, C, A, D evict C instead of B because swapping A and C puts C last. A subsequent C recomputes.",
+    "4": null,
+    "5": "If resultEqualityCheck comparing equal A and B results reenters the singleton memoizer for a distinct C before returning true, B returns and caches C's result because the nested put mutates the captured matching entry."
+  },
+  "reselect-1-automatic": {
+    "1": null,
+    "2": "createSelector([s, s], (a, b) => a + b) with s returning 2 yields NaN instead of 4 because Set removes the second positional input.",
+    "3": "With maxSize 3, calls A,B,C,A,D evict C instead of B because swapping A with C makes C oldest. Calling C again recomputes.",
+    "4": null,
+    "5": "For singleton memoized identity, cache 1 then call 3 with a parity resultEqualityCheck that calls memoized(2) when comparing 1 and 3. The nested put mutates the captured matching entry, so the outer call returns 2 instead of 1."
+  },
+  "reselect-2-shell": {
+    "6": "With lruMemoize for both layers and only memoizeOptions.equalityCheck comparing item IDs, states {item:{id:1}} then {item:{id:2}} return the first ID twice because the argument cache now compares the states’ undefined IDs.",
+    "7": null,
+    "8": "With maxSize 1, calls (1,obj), (2,obj), (1,obj) reuse the first result instead of recomputing. Primitive prefixes no longer count when the last argument is an object, so generations never rotate and the Map grows unbounded.",
+    "9": null,
+    "10": "Passing an options class instance with a prototype getter for maxSize returning 2 makes calls A, B, A recompute A. Object spread drops the inherited getter, defaulting the cache to size 1."
+  },
+  "reselect-2-listed": {
+    "6": "With lruMemoize for both layers and only memoizeOptions.equalityCheck comparing item IDs, selecting state.item from {item:{id:1}} then {item:{id:2}} returns stale data because the outer cache now compares the two undefined state IDs.",
+    "7": null,
+    "8": "With maxSize 1 and a shared object o, calls (1,o), (2,o), (1,o) now reuse the first result instead of recomputing. Primitive prefixes no longer count, so generations never rotate and the root Map grows unbounded.",
+    "9": null,
+    "10": "Passing a class instance with a prototype getter returning maxSize 2 now makes calls A, B, A recompute A because spreading drops the inherited getter and defaults the cache size to 1."
+  },
+  "reselect-2-guided": {
+    "6": "With lruMemoize for both layers and only memoizeOptions.equalityCheck comparing item IDs, a selector mapping state.item to item.id returns 1 for {item:{id:2}} after {item:{id:1}} because the outer cache now compares the two undefined state.id values as equal.",
+    "7": null,
+    "8": "With weakMapMemoize maxSize 1, calls (1,obj), (2,obj), (1,obj) now hit the first result on the third call instead of recomputing. Primitive prefixes before an object never increment insertionCount, so generations never rotate and the primitive map grows unbounded.",
+    "9": null,
+    "10": "Passing lruMemoize a class instance with a prototype getter returning maxSize 2 makes calls A, B, A recompute A because spreading drops the inherited getter and capacity defaults to 1."
+  },
+  "reselect-2-automatic": {
+    "6": "With both memoizers set to lruMemoize and only memoizeOptions.equalityCheck comparing items by id, calls with {item:{id:1}} then {item:{id:2}} can return the first id twice. The outer cache now compares raw states by their missing id fields and skips the item selector.",
+    "7": null,
+    "8": "With maxSize 1 and a fixed object o, calls (1,o), (2,o), (1,o) now hit instead of recomputing on the third call. Nonfinal primitive insertions no longer count, so generations never rotate and the primitive map grows without bound.",
+    "9": null,
+    "10": "Passing an options class instance with a prototype getter returning maxSize 2 makes calls A, B, A recompute A. Spreading drops the inherited getter, so lruMemoize defaults to a single entry."
+  }
+}

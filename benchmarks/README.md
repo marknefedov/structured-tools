@@ -10,6 +10,10 @@ checkout of the same revision, the same task prompt and the same round
 limits. Keep the graders and their answers outside the checkout. The
 experiments used Astra 6.3 at medium reasoning effort on Linux amd64.
 
+- [Voluntary use](behavior/README.md) covers 50 behavioral changes on
+  five projects and five exact reference audits in 55 fresh Astra runs.
+- [Small-model pilot](qwen/README.md) gives paired results for 20 Rust
+  renames and 24 Python tasks with Qwen3 4B.
 - [Code review](reviews/README.md) includes two synthetic refactors on
   pinned upstream snapshots, executable regressions and 20 Astra reviews.
 - [Repeated Go audit](uint256/README.md) includes one frozen task,

@@ -1,0 +1,86 @@
+{
+  "url": "https://github.com/encode/httpx.git",
+  "commit": "e347fb5e93b91f7cf63a575f595f33db8d90fe20",
+  "cases": [
+    {
+      "file": "httpx/_client.py",
+      "symbol": "BaseClient/_merge_headers",
+      "before": "        merged_headers = Headers(self.headers)\n        merged_headers.update(headers)\n        return merged_headers",
+      "after": "        if headers is None:\n            return self.headers\n        merged_headers = Headers(self.headers)\n        merged_headers.update(headers)\n        return merged_headers",
+      "bug": false,
+      "reason": "The only internal caller is build_request. Request.__init__ copies the Headers list before adding defaults or exposing it to callers. Mutating a request's headers still leaves the client and later requests alone."
+    },
+    {
+      "file": "httpx/_client.py",
+      "symbol": "Client/_send_handling_redirects",
+      "before": "                request = self._build_redirect_request(request, response)\n                history = history + [response]\n\n                if follow_redirects:\n                    response.read()",
+      "after": "                request = self._build_redirect_request(request, response)\n                history.append(response)\n\n                if follow_redirects:\n                    response.read()",
+      "bug": true,
+      "reason": "A two-request custom flow can receive a 302 with following disabled and yield its next_request. In-place append mutates the history owned by _send_handling_auth, which appends the same 302 again. The final history contains the redirect twice."
+    },
+    {
+      "file": "httpx/_decoders.py",
+      "symbol": "ByteChunker/decode",
+      "before": "    def decode(self, content: bytes) -> list[bytes]:\n        if self._chunk_size is None:\n            return [content] if content else []",
+      "after": "    def decode(self, content: bytes) -> list[bytes]:\n        if self._chunk_size is None:\n            return [content] if content else []\n        if len(content) == self._chunk_size:\n            return [content]",
+      "bug": true,
+      "reason": "Response.iter_bytes(3) with streamed chunks a and bcd returns bcd then a. The fast path bypasses the previously buffered partial chunk, reversing data order."
+    },
+    {
+      "file": "httpx/_urls.py",
+      "symbol": "QueryParams/add",
+      "before": "        q._dict = dict(self._dict)\n        q._dict[str(key)] = q.get_list(key) + [primitive_value_to_str(value)]",
+      "after": "        name = str(key)\n        values = [*self._dict.get(name, []), primitive_value_to_str(value)]\n        q._dict = {**self._dict, name: values}",
+      "bug": false,
+      "reason": "The updated value list is fresh. Other lists remain shared as before. Existing keys retain insertion order, and immutable inputs, duplicate values and primitive conversions are preserved."
+    },
+    {
+      "file": "httpx/_client.py",
+      "symbol": "BaseClient/_merge_queryparams",
+      "before": "        if params or self.params:\n            merged_queryparams = QueryParams(self.params)\n            return merged_queryparams.merge(params)\n        return params",
+      "after": "        if not params:\n            return self.params or None\n        return self.params.merge(params)",
+      "bug": true,
+      "reason": "With no client defaults, passing an explicit empty mapping to build_request used to clear an existing query. Returning None makes Request.__init__ retain the original query, so GET /?page=2 with params={} still targets page 2."
+    },
+    {
+      "file": "httpx/_models.py",
+      "symbol": "Response/_get_content_decoder",
+      "before": "            values = self.headers.get_list(\"content-encoding\", split_commas=True)\n            for value in values:\n                value = value.strip().lower()",
+      "after": "            values = self.headers.get_list(\"content-encoding\", split_commas=True)\n            encodings = dict.fromkeys(value.strip().lower() for value in values)\n            for value in encodings:",
+      "bug": true,
+      "reason": "Content-Encoding can apply the same coding more than once. For gzip, gzip the deduplicated chain returns a compressed stream after one decode instead of the original bytes."
+    },
+    {
+      "file": "httpx/_multipart.py",
+      "symbol": "MultipartStream/get_content_length",
+      "before": "        boundary_length = len(self.boundary)\n        length = 0\n\n        for field in self.fields:\n            field_length = field.get_length()\n            if field_length is None:\n                return None\n\n            length += 2 + boundary_length + 2  # b\"--{boundary}\\r\\n\"\n            length += field_length\n            length += 2  # b\"\\r\\n\"\n\n        length += 2 + boundary_length + 4  # b\"--{boundary}--\\r\\n\"\n        return length",
+      "after": "        delimiter_size = len(self.boundary) + 6\n        length = delimiter_size * (len(self.fields) + 1)\n        for field in self.fields:\n            field_length = field.get_length()\n            if field_length is None:\n                return None\n            length += field_length\n        return length",
+      "bug": false,
+      "reason": "The length of every delimiter including adjacent CRLFs is the boundary size plus six bytes, including the closing delimiter. Unknown sizes still return None and cause get_headers to choose chunked transfer."
+    },
+    {
+      "file": "httpx/_client.py",
+      "symbol": "BaseClient/build_request",
+      "before": "            extensions = dict(**extensions, timeout=timeout.as_dict())\n        return Request(",
+      "after": "            extensions.update(timeout=timeout.as_dict())\n        return Request(",
+      "bug": true,
+      "reason": "The in-place update installs the first timeout on the caller's extensions dictionary before Request copies it. A second request reusing that dictionary silently keeps the first timeout even when passed a new one."
+    },
+    {
+      "file": "httpx/_models.py",
+      "symbol": "Headers/get_list",
+      "before": "        if not split_commas:\n            return values\n\n        split_values = []\n        for value in values:\n            split_values.extend([item.strip() for item in value.split(\",\")])\n        return split_values",
+      "after": "        if split_commas:\n            return [item.strip() for value in values for item in value.split(\",\")]\n        return values",
+      "bug": false,
+      "reason": "The comprehension visits every occurrence then each comma-delimited part in the same order, retaining blank items. Unsplit header values are still returned unchanged."
+    },
+    {
+      "file": "httpx/_urls.py",
+      "symbol": "URL/raw_path",
+      "before": "        path = self._uri_reference.path or \"/\"\n        if self._uri_reference.query is not None:\n            path += \"?\" + self._uri_reference.query\n        return path.encode(\"ascii\")",
+      "after": "        path = (self._uri_reference.path or \"/\").encode(\"ascii\")\n        query = self.query\n        return path + b\"?\" + query if query else path",
+      "bug": true,
+      "reason": "URL.query returns empty bytes for both absent and explicitly empty query strings. The new helper loses the trailing question mark in the request target, including when BaseClient._merge_url appends a relative path ending in '?'."
+    }
+  ]
+}

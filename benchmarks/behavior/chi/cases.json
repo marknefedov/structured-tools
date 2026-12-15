@@ -1,0 +1,86 @@
+{
+  "url": "https://github.com/go-chi/chi.git",
+  "commit": "7a71d40988a63728d8a700c0667325ed29fd3933",
+  "cases": [
+    {
+      "file": "mux.go",
+      "symbol": "Mux/With",
+      "before": "\t\tmws = make(Middlewares, len(mx.middlewares))\n\t\tcopy(mws, mx.middlewares)",
+      "after": "\t\tmws = mx.middlewares",
+      "bug": true,
+      "reason": "If an inline parent has spare slice capacity, constructing two sibling With chains before registering endpoints overwrites the first sibling’s final middleware. ServeHTTP then executes the wrong marker on the first route."
+    },
+    {
+      "file": "tree.go",
+      "symbol": "node/getEdge",
+      "before": "\t\tif nds[i].label == label && nds[i].tail == tail {\n\t\t\tif ntyp == ntRegexp && nds[i].prefix != prefix {\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\treturn nds[i]\n\t\t}",
+      "after": "\t\tedge := nds[i]\n\t\tif edge.label != label || edge.tail != tail {\n\t\t\tcontinue\n\t\t}\n\t\tif ntyp != ntRegexp || edge.prefix == prefix {\n\t\t\treturn edge\n\t\t}",
+      "bug": false,
+      "reason": "Insertion still selects the first edge matching both bytes and requires equal prefixes exactly for regular expressions. Two regex routes with the same delimiter remain independent."
+    },
+    {
+      "file": "mux.go",
+      "symbol": "Mux/routeHTTP",
+      "before": "\t\tfor i, key := range rctx.URLParams.Keys {\n\t\t\tvalue := rctx.URLParams.Values[i]\n\t\t\tr.SetPathValue(key, value)\n\t\t}",
+      "after": "\t\tfor i, key := range rctx.routeParams.Keys {\n\t\t\tr.SetPathValue(key, rctx.routeParams.Values[i])\n\t\t}",
+      "bug": true,
+      "reason": "Mount clears the consumed wildcard in URLParams after routing the parent. A child at /item has no captures, so PathValue(\"*\") retains \"item\" from its parent while URLParam returns the empty string."
+    },
+    {
+      "file": "mux.go",
+      "symbol": "Mux/MethodNotAllowed",
+      "before": "\t\tif subMux.methodNotAllowedHandler == nil {\n\t\t\tsubMux.MethodNotAllowed(hFn)\n\t\t}",
+      "after": "\t\tif subMux.methodNotAllowedHandler == nil {\n\t\t\tsubMux.methodNotAllowedHandler = hFn\n\t\t}",
+      "bug": true,
+      "reason": "When a root 405 handler is installed after mounting /v1 and its /books subrouter, updateSubRoutes visits direct children only. A POST against the GET-only grandchild falls back to the default 405 without the root marker."
+    },
+    {
+      "file": "context.go",
+      "symbol": "Context/URLParam",
+      "before": "\tfor i, k := range slices.Backward(x.URLParams.Keys) {\n\t\tif k == key {",
+      "after": "\tfor i := len(x.URLParams.Keys) - 1; i >= 0; i-- {\n\t\tif x.URLParams.Keys[i] == key {",
+      "bug": false,
+      "reason": "Both forms visit keys last to first, including an empty stack, so a child parameter with the same name still shadows its parent."
+    },
+    {
+      "file": "tree.go",
+      "symbol": "node/findRoute",
+      "before": "\t\t\t\tp := strings.IndexByte(xsearch, xn.tail)\n\n\t\t\t\tif p < 0 {",
+      "after": "\t\t\t\tvalue, _, found := strings.Cut(xsearch, string(xn.tail))\n\t\t\t\tp := len(value)\n\n\t\t\t\tif !found {",
+      "bug": true,
+      "reason": "patNextSegment stores one byte of a delimiter. Converting that byte to a Go string encodes it as a Unicode code point. Find loses a route like /{n}µs when matching /20µs because the first UTF-8 byte has been re-encoded."
+    },
+    {
+      "file": "mux.go",
+      "symbol": "Mux/nextRoutePath",
+      "before": "\t\troutePath = \"/\" + rctx.routeParams.Values[nx]",
+      "after": "\t\trest := rctx.routeParams.Values[nx]\n\t\tif strings.HasPrefix(rest, \"/\") {\n\t\t\treturn rest\n\t\t}\n\t\troutePath += rest",
+      "bug": true,
+      "reason": "For /api//item on a router mounted at /api, the wildcard is /item. The dropped slash changes the child path from //item to /item, dispatching to a different registered handler."
+    },
+    {
+      "file": "chain.go",
+      "symbol": "Middlewares/HandlerFunc",
+      "before": "func (mws Middlewares) HandlerFunc(h http.HandlerFunc) http.Handler {\n\treturn &ChainHandler{h, chain(mws, h), mws}\n}",
+      "after": "func (mws Middlewares) HandlerFunc(h http.HandlerFunc) http.Handler {\n\treturn mws.Handler(h)\n}",
+      "bug": false,
+      "reason": "Handler constructs the same ChainHandler and retains the original function in Endpoint. Middleware order, including wrapping an inline NotFound handler, does not change."
+    },
+    {
+      "file": "tree.go",
+      "symbol": "node/setEndpoint",
+      "before": "\t\tfor _, m := range methodMap {\n\t\t\th := n.endpoints.Value(m)\n\t\t\th.handler = handler\n\t\t\th.pattern = pattern\n\t\t\th.paramKeys = paramKeys\n\t\t}",
+      "after": "\t\tfor _, m := range methodMap {\n\t\t\tif method == mALL {\n\t\t\t\tn.endpoints[m] = h\n\t\t\t\tcontinue\n\t\t\t}\n\t\t\th := n.endpoints.Value(m)\n\t\t\th.handler = handler\n\t\t\th.pattern = pattern\n\t\t\th.paramKeys = paramKeys\n\t\t}",
+      "bug": true,
+      "reason": "The all-method handler and every method share a mutable endpoint. Adding a specific GET handler to the same path updates POST too because endpoints.Value returns the existing pointer."
+    },
+    {
+      "file": "middleware/maybe.go",
+      "symbol": "Maybe",
+      "before": "\t\t\tif maybeFn(r) {\n\t\t\t\twrapped.ServeHTTP(w, r)\n\t\t\t} else {\n\t\t\t\tnext.ServeHTTP(w, r)\n\t\t\t}",
+      "after": "\t\t\thandler := next\n\t\t\tif maybeFn(r) {\n\t\t\t\thandler = wrapped\n\t\t\t}\n\t\t\thandler.ServeHTTP(w, r)",
+      "bug": false,
+      "reason": "Each request has its own handler variable, the wrapper is built once, and the predicate runs once per request. Alternating true and false does not leak selection."
+    }
+  ]
+}

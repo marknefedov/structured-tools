@@ -1,0 +1,86 @@
+{
+  "url": "https://github.com/cockroachdb/apd.git",
+  "commit": "e9c7a71a857984d501506a2ab1c5e6cc65be937d",
+  "cases": [
+    {
+      "file": "decimal.go",
+      "symbol": "NewWithBigInt",
+      "before": "d := new(Decimal)\n\td.Coeff.Set(coeff)",
+      "after": "if coeff.IsUint64() {\n\t\treturn &Decimal{Coeff: *coeff, Exponent: exponent}\n\t}\n\td := new(Decimal)\n\td.Coeff.Set(coeff)",
+      "bug": true,
+      "reason": "After a coefficient grows past 128 bits and shrinks again, BigInt.updateInner can retain heap storage. NewWithBigInt now aliases it through a shallow copy. An in-place shift of the original BigInt changes the decimal as well."
+    },
+    {
+      "file": "round.go",
+      "symbol": "round05Up",
+      "before": "z.Rem(result, bigFive)\n\tif z.Sign() == 0 {\n\t\treturn true\n\t}\n\tz.Rem(result, bigTen)\n\treturn z.Sign() == 0",
+      "after": "return z.Rem(result, bigFive).Sign() == 0",
+      "bug": false,
+      "reason": "Every multiple of ten is already a multiple of five. Keeping the arbitrary-precision remainder preserves the decision even on long coefficients."
+    },
+    {
+      "file": "condition.go",
+      "symbol": "Condition/GoError",
+      "before": "var err error\n\tif r&systemErrors != 0 {\n\t\terr = errors.New(errExponentOutOfRangeStr)\n\t} else if t := r & traps; t != 0 {\n\t\terr = errors.New(t.String())\n\t}\n\treturn r, err",
+      "after": "if r&systemErrors != 0 {\n\t\treturn r, errors.New(errExponentOutOfRangeStr)\n\t}\n\tif trapped := r & traps; trapped != 0 {\n\t\treturn trapped, errors.New(trapped.String())\n\t}\n\treturn r, nil",
+      "bug": true,
+      "reason": "Rounding 1.23 at precision 2 with only Inexact trapped should retain both Rounded and Inexact. The early trap return strips Rounded from Context.Round and the flags accumulated by ErrDecimal."
+    },
+    {
+      "file": "decimal.go",
+      "symbol": "Decimal/Scan",
+      "before": "case int64:\n\t\td.SetInt64(src)\n\t\treturn nil\n\tcase float64:\n\t\t_, err := d.SetFloat64(src)\n\t\treturn err",
+      "after": "case int64, float64:\n\t\t_, _, err := d.SetString(fmt.Sprint(src))\n\t\treturn err",
+      "bug": true,
+      "reason": "Scanning float64(1000) now stores coefficient 1000 at exponent 0. SetFloat64 previously parsed scientific notation preserving coefficient 1 at exponent 3. Value and CmpTotal observe different representations."
+    },
+    {
+      "file": "decimal.go",
+      "symbol": "Decimal/setSlow",
+      "before": "d.Form = x.Form\n\td.Negative = x.Negative\n\td.Exponent = x.Exponent\n\td.Coeff.Set(&x.Coeff)",
+      "after": "if x.Coeff.isInline() {\n\t\t*d = *x\n\t\treturn d\n\t}\n\td.Form = x.Form\n\td.Negative = x.Negative\n\td.Exponent = x.Exponent\n\td.Coeff.Set(&x.Coeff)",
+      "bug": false,
+      "reason": "BigInt.Set already copies inline storage by value. Heap-backed coefficients still use the original deep copy even after shrinking. The only possible pointer in inline mode is the shared negative sentinel."
+    },
+    {
+      "file": "decimal.go",
+      "symbol": "Decimal/Modf",
+      "before": "var tmpE BigInt\n\te := tableExp10(exp, &tmpE)\n\n\tvar icoeff *BigInt\n\tif integ != nil {\n\t\ticoeff = &integ.Coeff\n\t} else {\n\t\t// This is the integ == nil branch, and we already checked if both integ and\n\t\t// frac were nil above, so frac can never be nil in this branch.\n\t\ticoeff = new(BigInt)\n\t}\n\n\tif frac != nil {",
+      "after": "var icoeff *BigInt\n\tif integ != nil {\n\t\ticoeff = &integ.Coeff\n\t} else {\n\t\t// This is the integ == nil branch, and we already checked if both integ and\n\t\t// frac were nil above, so frac can never be nil in this branch.\n\t\ticoeff = new(BigInt)\n\t}\n\te := tableExp10(exp, icoeff)\n\n\tif frac != nil {",
+      "bug": true,
+      "reason": "Decimal.Modf permits integ == d. For a scale above 128, tableExp10 writes its result into icoeff, destroying the dividend before QuoRem. Splitting 2 plus 10^-129 in place then gives 1 and 0."
+    },
+    {
+      "file": "decimal.go",
+      "symbol": "Decimal/IsZero",
+      "before": "func (d *Decimal) IsZero() bool {\n\treturn d.Sign() == 0\n}",
+      "after": "func (d *Decimal) IsZero() bool {\n\treturn d.Form == Finite && d.Coeff.Sign() == 0\n}",
+      "bug": false,
+      "reason": "Decimal.Sign returns zero exactly for this condition. Negative zero passes, and nonfinite numbers with zero coefficient still do not count as zero."
+    },
+    {
+      "file": "error.go",
+      "symbol": "ErrDecimal/Err",
+      "before": "_, e.err = e.Ctx.goError(e.Flags)\n\t\treturn e.err",
+      "after": "_, err := e.Ctx.goError(e.Flags)\n\t\treturn err",
+      "bug": true,
+      "reason": "An accumulated flag can become trapped after changing the context. Once Err reports that error it must remain latched, even if the trap is disabled again. Otherwise the next Add unexpectedly modifies the destination."
+    },
+    {
+      "file": "bigint.go",
+      "symbol": "BigInt/SetInt64",
+      "before": "neg := false\n\tif x < 0 {\n\t\tneg = true\n\t\tx = -x\n\t}\n\tz.updateInnerFromUint64(uint64(x), neg)",
+      "after": "mag := uint64(x)\n\tif x < 0 {\n\t\tmag = -mag\n\t}\n\tz.updateInnerFromUint64(mag, x < 0)",
+      "bug": false,
+      "reason": "Unsigned negation is modulo 2^64. Even the minimum int64 yields magnitude 2^63, with the original negative sign carried separately."
+    },
+    {
+      "file": "round.go",
+      "symbol": "roundHalfEven",
+      "before": "if half > 0 {\n\t\treturn true\n\t}\n\tif half < 0 {\n\t\treturn false\n\t}\n\treturn result.Bit(0) == 1",
+      "after": "return half > 0 || (half == 0 && result.Int64()%2 == 1)",
+      "bug": true,
+      "reason": "When the retained odd coefficient exceeds MaxInt64, conversion can produce a negative int64. Its remainder is -1. Rounding the tie 9223372036854775809.5 to 19 digits must increment to 9223372036854775810."
+    }
+  ]
+}

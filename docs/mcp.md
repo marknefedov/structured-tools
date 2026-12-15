@@ -98,7 +98,7 @@ This example finds `Group` and its immediate children in the current repository.
 
 Read-only name lookups can match `axis` when clangd reports `Box::axis`,
 or `Get` when gopls reports `(Box).Get`. For Go receivers, `Heap/Delete`
-also matches `(*Heap[T]).Delete`. An exact top-level name takes precedence
+and `Heap.Delete` both match `(*Heap[T]).Delete`. An exact top-level name takes precedence
 over a qualified fallback. If an interface member and a receiver method
 share a short name, qualify the lookup to avoid selecting the interface
 by accident. A leading slash requires an exact path. Edits and rename
@@ -217,6 +217,35 @@ an interface. On Go 1.27.5, from the toolchain's `src` directory, query
 {"name":"implementations","arguments":{"path":"net/http/server.go","line":89,"character":2,"format":"compact"}}
 ```
 
+### Sampling the impact of an edit
+
+```sh
+structured-tools impact uint256.go
+structured-tools impact uint256.go Int.Add Int.Mul
+```
+
+The first command maps unstaged Git hunks to the file's outer functions,
+methods, constructors, variables and constants. It needs a tracked file
+and saved editor changes. For an untracked or staged file, pass names as
+in the second command. You can also request the same sample by name in MCP.
+
+```json
+{"name":"references","arguments":{"path":"uint256.go","names":["Int.Add","Int.Mul"],"format":"impact"}}
+```
+
+Each result favors distinct files and simple assignments with a nearby
+use of the result. A suffix such as `+3 normalize(v)` means the name
+appears three lines later, within an eight-line search. It is a spelling
+hint. Control flow and aliasing are unchecked. Test classification uses
+the path. `omitted` counts additional reference lines, including any
+`unavailable` lines the tool could not inspect.
+
+The CLI exits nonzero for failed lookups, unavailable lines, unmapped
+hunks or more than 16 changed symbols. Normal sampling alone is successful.
+A successful lookup can return zero uses even with real callers. Check text
+matches, indirect dispatch and the active build. Use [reference views](#reference-views)
+for a fuller list and run the relevant tests.
+
 ### Reference views
 
 Use `references` when a value can be passed around or several types share
@@ -239,11 +268,12 @@ structured-tools refs math/big/rat.go '(*Rat).Mul' --root . --within math/big --
 | `--source` | `sites` | `sites` maps each file to rows of `[line, byte columns, text]`. Columns count UTF-8 bytes from one on the untrimmed line, including indentation. |
 | `--usage` | `usage` | Requests references without the declaration. `call_like` groups identifiers followed by an opening parenthesis on that line. `other` preserves the remaining occurrences, including callbacks. |
 | `--usage-source` | `usage_source` | Same split, plus `other_sites` with one `[line, text]` per line with other uses. The `other` arrays still count every occurrence. |
+| Separate `impact` command | `impact` | Sample up to three `uses` and two `tests` with paths, line numbers and excerpts. |
 
 For a batch, supply 1–16 distinct `names` from a single file instead of
 a name or coordinates. MCP returns a map keyed by the supplied names.
 The default batch format is `occurrences`. Batches also accept `sites`,
-`usage` and `usage_source`. One document outline serves the batch, with
+`usage`, `usage_source` and `impact`. One document outline serves the batch, with
 two requests in flight at most. A failed symbol gets an `error` entry
 alongside successful results. The CLI uses the map for multiple names
 and keeps the original unwrapped result for a single name.

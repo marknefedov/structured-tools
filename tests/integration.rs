@@ -29,7 +29,7 @@ fn main() {
         mixed, editors, proxy, tools, sharing, snapshot, safety, revisions,
         trust, discovery, adopt, warnings, recovery, contention, initializing,
         disconnect, agent_first, custom, agent_catalog, keep_warm, review, go_versions, batches, extraction, inspect,
-        feedback, feedback_push, feedback_editor, feedback_rename, check_files, check_push, check_uses, read_batch, reference_aliases, reference_batch,
+        feedback, feedback_push, feedback_editor, feedback_rename, check_files, check_push, check_uses, impact, read_batch, reference_aliases, reference_batch,
         caller_aliases, caller_partial, caller_push, caller_delayed
     };
     let total = cases.len();
@@ -1667,4 +1667,39 @@ fn passthrough(root: &Path) {
     assert_eq!(err["error"]["code"], -32603);
     assert_eq!(err["error"]["data"]["retry"], false);
     assert!(!e.0.wait().unwrap().success())
+}
+
+fn impact(root: &Path) {
+    write(root, "consumer.rs", "v= f();\nuse_value(v);");
+    write(root, "consumer_test.rs", "   f();");
+    let paths = ["consumer.rs", "consumer_test.rs"].map(|p| file_uri(&root.join(p)));
+    write(root, "reference-targets", paths.join("\n"));
+    let mut m = Agent::new(root);
+    for name in ["symbols", "references"] {
+        m.error(
+            name,
+            json!({"path":LIB, "_snapshot":"stale"}),
+            "save editor changes and retry",
+        );
+    }
+    let params = json!({"path":LIB, "name":"f","format":"impact"});
+    let row = m.tool("references", params.clone());
+    assert_eq!(
+        row,
+        json!({
+            "uses":["consumer.rs:1 v= f();  +1 use_value(v);"],
+            "tests":["consumer_test.rs:1 f();"]
+        })
+    );
+    let mut excluded = params;
+    excluded["exclude_tests"] = json!(true);
+    assert_eq!(m.tool("references", excluded)["tests"], json!([]));
+    let out = output(command(root).args(["impact", LIB, "f"]), true);
+    assert!(
+        out.contains("consumer.rs:1 v= f();  +1 use_value(v);"),
+        "{out}"
+    );
+    assert!(out.contains("test consumer_test.rs:1 f();"), "{out}");
+    let failed = output(command(root).args(["impact", LIB, "missing"]), false);
+    assert!(failed.contains("missing"), "{failed}");
 }

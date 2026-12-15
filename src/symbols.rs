@@ -77,6 +77,22 @@ pub(crate) fn resolve_rows(list: &[V], target: &str, allow_short: bool) -> Reply
                 .take(10 - hits.len()),
         );
     }
+    // Accept Type.Method only as a fallback for a gopls receiver. Preserve
+    // literal dotted names and check the same conflicts as Type/Method.
+    if allow_short
+        && hits.is_empty()
+        && !target.contains('/')
+        && let Some((owner, method)) = target.rsplit_once('.')
+    {
+        let path = format!("{owner}/{method}");
+        if list.iter().any(|row| {
+            row["name"]
+                .as_str()
+                .is_some_and(|name| receiver_method(name, &path))
+        }) {
+            return resolve_rows(list, &path, true);
+        }
+    }
     if hits.len() > 1 {
         let path = |s: &&V| format!("/{}", s["name_path"].as_str().unwrap());
         let names = hits.iter().map(path).collect::<Vec<_>>().join(", ");
@@ -384,6 +400,7 @@ pub async fn reference_rows(
     } else {
         json!({"sites":{}})
     };
+    let mut sample = crate::impact::Sample::default();
     let mut omitted = 0;
     let mut remaining = 120;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -412,7 +429,9 @@ pub async fn reference_rows(
         let mut rows = vec![];
         let (mut calls, mut other) = (vec![], vec![]);
         let mut seen = 0;
-        for (n, line) in source.text.lines().enumerate() {
+        let path = display_path(&pool.root, &uri);
+        let mut iter = source.text.lines().enumerate();
+        while let Some((n, line)) = iter.next() {
             if seen == remaining || seen == count {
                 break;
             }
@@ -420,7 +439,15 @@ pub async fn reference_rows(
                 && let Some(bytes) = site_columns(line, src.encoding, cols)
             {
                 seen += 1;
-                if usage {
+                if format == "impact" {
+                    sample.add(
+                        &path,
+                        n + 1,
+                        line,
+                        bytes[0],
+                        iter.clone().map(|(_, line)| line),
+                    );
+                } else if usage {
                     let before = other.len();
                     for byte in bytes {
                         if call_like(&line[byte - 1..]) {
@@ -439,7 +466,6 @@ pub async fn reference_rows(
         }
         omitted += count - seen;
         remaining -= seen;
-        let path = display_path(&pool.root, &uri);
         if !rows.is_empty() {
             let key = if usage { "other_sites" } else { "sites" };
             result[key][&path] = V::Array(rows);
@@ -450,6 +476,9 @@ pub async fn reference_rows(
         if !other.is_empty() {
             result["other"][&path] = json!(other);
         }
+    }
+    if format == "impact" {
+        return Ok(sample.finish(omitted));
     }
     if omitted != 0 {
         result["omitted"] = json!(omitted);
@@ -624,7 +653,12 @@ fn paths_kinds_and_ranges() {
 #[test]
 fn receiver_paths_are_read_only() {
     let list = rows(&json!([{"name":"(*Heap[T]).Delete"},{"name":"(Queue).Delete"}]));
-    for query in ["Heap/Delete", "Heap[T]/Delete"] {
+    for query in [
+        "Heap/Delete",
+        "Heap[T]/Delete",
+        "Heap.Delete",
+        "Heap[T].Delete",
+    ] {
         assert_eq!(
             resolve_rows(&list, query, true).unwrap()["name"],
             "(*Heap[T]).Delete"
@@ -632,6 +666,7 @@ fn receiver_paths_are_read_only() {
         assert!(resolve_rows(&list, query, false).is_err());
     }
     assert!(resolve_rows(&list, "/Heap/Delete", true).is_err());
+    assert!(resolve_rows(&list, "/Heap.Delete", true).is_err());
     assert_eq!(
         resolve_rows(&list, "Queue/Delete", true).unwrap()["name"],
         "(Queue).Delete"
@@ -640,7 +675,24 @@ fn receiver_paths_are_read_only() {
     let both =
         rows(&json!([{"name":"Heap","children":[{"name":"Delete"}]},{"name":"(*Heap[T]).Delete"}]));
     assert!(resolve_rows(&both, "Heap/Delete", true).is_err());
+    assert!(resolve_rows(&both, "Heap.Delete", true).is_err());
     assert!(resolve_rows(&both, "/Heap/Delete", true).is_ok());
+}
+
+#[test]
+fn dotted_receiver_preserves_literal_names() {
+    let list = rows(&json!([{"name":"(Int).Add"},{"name":"Int.Add"}]));
+    assert_eq!(
+        resolve_rows(&list[..1], "Int.Add", true).unwrap()["name"],
+        "(Int).Add"
+    );
+    for name in ["Int.Add", "/Int.Add"] {
+        for read in [true, false] {
+            assert_eq!(resolve_rows(&list, name, read).unwrap()["name"], "Int.Add");
+        }
+    }
+    let nested = rows(&json!([{"name":"Int","children":[{"name":"Add"}]}]));
+    assert!(resolve_rows(&nested, "Int.Add", true).is_err());
 }
 
 #[test]

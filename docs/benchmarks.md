@@ -1,5 +1,77 @@
 # Benchmarks
 
+## Voluntary tool use
+
+We would keep structured-tools optional for frontier agents like Astra
+6.3. On this set of small refactors the shell baseline left no room to
+raise accuracy. Supplying extra context on every review increased the
+amount of text and time in commands. On exact reference audits the
+benefit varied by task.
+
+[55 new trials](../benchmarks/behavior/README.md) used fresh Astra 6.3
+agents at medium effort. Each review condition covered the same 30
+seeded behavioral regressions and 20 safe controls across apd, chi,
+Click, HTTPX and Reselect. A reviewer judged five diffs. The separate
+audits used the same five questions from VS Code, Kubernetes and uint256
+once per condition, with exact grading over 171 reference positions.
+
+| Workload and condition | Correct | Chose CLI | Command + output tokens | Additional instructions | Seconds in commands |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Review, shell | 50/50 | — | 33,613 | 0 | 0.81 |
+| Review, name only | 50/50 | 0/10 | 33,389 | 60 | 1.02 |
+| Review, short guide | 50/50 | 0/10 | 33,325 | 410 | 0.55 |
+| Review, automatic sample | 50/50 | 0/10 | 40,385 | 540 | 63.72 |
+| Audit, shell | 5/5 | — | 21,461 | 0 | 0.42 |
+| Audit, name only | 5/5 | 1/5 | 18,935 | 30 | 3.56 |
+| Audit, short guide | 5/5 | 2/5 | 10,149 | 250 | 6.76 |
+
+The closest measure of organic adoption here is the **name only**
+condition. Agents saw `st (structured-tools)` in a list of installed
+commands. No example or instruction recommended it. We counted a run
+with at least one manual command, including an attempted lookup. We
+excluded help and all 50 automatically generated calls. These counts
+measure behavior in a constrained CLI benchmark. Actual installations
+and native MCP clients may behave differently.
+
+Every review condition found all 30 bugs with no false positives.
+Independent graders checked the [explanations](../benchmarks/behavior/answers.json)
+against the hidden probes. Automatic samples added **20.1%** more text
+before instructions. The small differences in the other review totals
+came entirely from shell use. The [earlier reviews](#reviewing-proposed-changes)
+included type errors and saw guided adoption of 6/10, so task mix matters.
+
+The only unprompted audit user tried `Int.Add` in uint256, then retried
+with `Add`. A guided agent used `refs` for the same task and another
+for VS Code's `ResourceMap.get`. The first audit took 8,342 shell
+tokens vs 517 guided tokens. The second took 4,085 vs 4,338. Other
+audits varied despite no CLI use. Keep all [individual runs](../benchmarks/behavior/trials.csv)
+in the comparison. One run per audit and condition cannot isolate a
+typical saving. We counted commands and displayed output once with
+`o200k_base`. Reasoning, history replay, final answers and billing are
+unknown. Command timings include cold starts under concurrent load.
+
+### What the samples missed
+
+Eight automatic reports explicitly signaled incomplete results in the
+agent experiment. We then changed how the CLI maps deletions and nested
+symbols. In a separate cold replay, 41/50 diffs produced examples, eight
+Python changes returned no uses and a TypeScript overload stopped with
+an ambiguity error. Click's `_split_opt` had callers despite the empty
+result. A sample is a starting point for inspection. We also added Go
+`Type.Method` lookup and verified all 87 uint256 positions directly.
+These replays do not change the original agent outcomes.
+
+### Smaller models
+
+The [Qwen3 4B Instruct 2507 pilot](../benchmarks/qwen/README.md) showed
+a narrower accuracy gain. On 20 one-action Rust renames, correct edits
+rose from 7 to 15 with `rename_symbol` available. On seven names with
+unrelated call matches the result was 0 vs 6. Total model tokens rose 3%.
+On Python tasks tokens rose 54% and the extra two successes came from
+ordinary reads. The pilot used v0.2.0 and different tasks and budgets.
+It supports trying semantic renames on ambiguous names. We have no
+matched cross-model estimate of how the benefit changes with model size.
+
 ## Reviewing proposed changes
 
 We gave Astra 6.3 two proposed refactors to review. Each introduced a
@@ -232,7 +304,7 @@ Kubernetes (0.04 to 68.0 seconds across two tasks). Rounds fell from 41
 to 40. Concurrent workloads affected timings. No CPU, RAM, reasoning,
 billing or replay-adjusted savings can be inferred. There was no MCP
 catalog in the prompts. The current native `--agent` catalog and guide add
-1,628 tokens, including `references`. Charging that once for each of 11
+1,638 tokens, including `references`. Charging that once for each of 11
 separate sessions would exceed the observed savings. Actual MCP clients can cache and present schemas
 differently.
 
@@ -1147,11 +1219,11 @@ six-second grace period. A repeated query took 0.18 and 0.22 seconds,
 respectively. First queries with existing build artifacts took 40.63 and
 22.86 seconds on this machine.
 
-With batched references, the full and agent catalogs take 4,680 and
-1,563 tokens respectively, plus 58 and 65 for instructions. Before
+With `impact`, the full and agent catalogs take 4,690 and 1,573 tokens
+including the `tools/list` wrapper, plus 58 and 65 for instructions. Before
 promoting `references`, they took 4,604 and 1,435 plus 56 and 63.
-This trades 130 extra tokens at agent startup for immediate access to
-the reference query without a loader call or catalog refresh.
+The current catalog costs 140 extra tokens at agent startup. It includes
+the sample format and exposes references without a loader call.
 
 We also tested a small project per language with two calling files, an
 unrelated symbol of the same name and a string containing the name. After
