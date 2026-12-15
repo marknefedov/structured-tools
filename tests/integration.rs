@@ -29,7 +29,7 @@ fn main() {
         mixed, editors, proxy, tools, sharing, snapshot, safety, revisions,
         trust, discovery, adopt, warnings, recovery, contention, initializing,
         disconnect, agent_first, custom, agent_catalog, keep_warm, review, go_versions, batches, extraction, inspect,
-        feedback, feedback_push, feedback_editor, feedback_rename, check_files, check_push, check_uses, impact, read_batch, reference_aliases, reference_batch,
+        feedback, feedback_push, feedback_editor, feedback_rename, check_files, check_push, check_uses, impact, read_batch, local_commands, rename_cli, reference_aliases, reference_batch,
         caller_aliases, caller_partial, caller_push, caller_delayed
     };
     let total = cases.len();
@@ -1702,4 +1702,68 @@ fn impact(root: &Path) {
     assert!(out.contains("test consumer_test.rs:1 f();"), "{out}");
     let failed = output(command(root).args(["impact", LIB, "missing"]), false);
     assert!(failed.contains("missing"), "{failed}");
+}
+
+fn local_commands(root: &Path) {
+    // No broker or language server should be needed to read a disk file.
+    let read = |args: &[&str], ok| output(command(root).args(["peek", LIB]).args(args), ok);
+    assert_eq!(read(&["f"], true), "1-1 f\nfn f() {}\n");
+    assert!(read(&["f", "f"], false).contains("usage:"));
+    assert!(read(&["--match", "missing"], false).contains("no matching"));
+    write(root, LIB, format!("fn f() {{ /*{}*/ }}", "x".repeat(9000)));
+    assert!(read(&["f"], true).contains("bytes omitted"));
+    assert!(read(&["f", "--full"], true).contains(&"x".repeat(9000)));
+    let verify = |arg| {
+        command(root)
+            .args(["verify", "--"])
+            .arg(binary())
+            .arg(arg)
+            .output()
+            .unwrap()
+    };
+    let ok = verify("--version");
+    assert!(ok.status.success());
+    assert_eq!(
+        String::from_utf8(ok.stdout).unwrap().trim(),
+        "exit 0 (1 line omitted)"
+    );
+    let bad = verify("--invalid");
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        String::from_utf8(bad.stdout)
+            .unwrap()
+            .contains("unknown argument")
+    );
+    assert!(!state(root).exists());
+}
+
+fn rename_cli(root: &Path) {
+    let rename = |args: &[&str]| -> Value {
+        let s = output(
+            command(root)
+                .args(["rename", LIB, "Outer/f", "g"])
+                .args(args),
+            true,
+        );
+        serde_json::from_str(&s).unwrap()
+    };
+    let preview = rename(&[]);
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["file_count"], 1);
+    assert_eq!(preview["sites"][LIB][0], 1);
+    fs::create_dir(root.join("sub")).unwrap();
+    let nested = output(
+        command(root)
+            .current_dir(root.join("sub"))
+            .args(["rename", "../lib.rs", "Outer/f", "g"]),
+        true,
+    );
+    let nested: Value = serde_json::from_str(&nested).unwrap();
+    assert_eq!(nested["sites"], preview["sites"]);
+    assert_eq!(fs::read_to_string(root.join(LIB)).unwrap(), BODY);
+    assert!(rename(&["--full"])["documentChanges"].is_array());
+    let reply = rename(&["--apply"]);
+    assert_eq!(reply["applied"], true);
+    assert_eq!(reply["file_count"], 1);
+    assert_eq!(fs::read_to_string(root.join(LIB)).unwrap(), "fn g() {}");
 }

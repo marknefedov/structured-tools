@@ -34,7 +34,60 @@ pub fn edits(root: &Path, plan: &Plan, name: &str) -> Option<Value> {
         .iter()
         .map(|c| (c.path.as_path(), c.after.as_str()))
         .collect();
-    scan(root, &path, name, overlay, None)
+    let mut review = scan(root, &path, name, overlay, None);
+    if matches!(plan.kind, crate::edits::Kind::Rename(_)) {
+        let (sites, more) = comment_edits(root, &plan.changes, plan.source.encoding);
+        if !sites.is_empty() {
+            let info = review.get_or_insert_with(|| json!({}));
+            info["possible_comment_edits"] = json!(sites);
+            if more {
+                info["more_comment_edits"] = json!(true);
+            }
+        }
+    }
+    review
+}
+
+// A server may also rename an unrelated method in a documentation example.
+// Sample edited qualified names on comment lines, in the pre-edit buffer.
+// This is a hint only. Never remove edits from the server's validated plan.
+fn comment_edits(
+    root: &Path,
+    changes: &[crate::edits::Change],
+    enc: PositionEncoding,
+) -> (Vec<String>, bool) {
+    let mut sites = vec![];
+    for change in changes {
+        let mut positions = HashMap::<_, Vec<_>>::new();
+        for edit in crate::tools::items(&change.edits) {
+            if let Some((line, col)) = symbols::coord(&edit["range"]["start"]) {
+                positions.entry(line).or_default().push(col);
+            }
+        }
+        for (i, line) in change.before.lines().enumerate() {
+            let Some(cols) = positions.get(&(i as u64)) else {
+                continue;
+            };
+            let s = line.trim_start();
+            if !["//", "/*", "#"].iter().any(|prefix| s.starts_with(prefix)) {
+                continue;
+            }
+            if cols.iter().any(|col| {
+                enc.offset(line, &json!({"line":0,"character":col}))
+                    .is_some_and(|offset| {
+                        let prefix = line[..offset].trim_end();
+                        prefix.ends_with('.') || prefix.ends_with("::") || prefix.ends_with("->")
+                    })
+            }) {
+                if sites.len() == 4 {
+                    return (sites, true);
+                }
+                let path = symbols::display_path(root, &change.uri);
+                sites.push(format!("{path}:{}", i + 1));
+            }
+        }
+    }
+    (sites, false)
 }
 
 pub fn calls(
@@ -599,6 +652,37 @@ pub fn batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn comment_examples_are_qualified_and_sampled() {
+        let root = std::env::current_dir().unwrap();
+        let uri = file_uri(&root.join("int.go")).unwrap();
+        let before =
+            "// Set uses big.Int.Set\r\n// 🦀 new(big.Int).Set(x)\r\nz.Set(x)\r\n".repeat(6);
+        for enc in [
+            PositionEncoding::Utf8,
+            PositionEncoding::Utf16,
+            PositionEncoding::Utf32,
+        ] {
+            let edits: Vec<_> = before
+                .match_indices("Set")
+                .filter(|(index, _)| {
+                    // In the first line only the declaration name is being changed.
+                    !before[..*index].ends_with("Int.")
+                })
+                .map(|(index, _)| json!({"range":{"start":enc.position(&before,index)}}))
+                .collect();
+            let change = crate::edits::Change {
+                uri: uri.clone(),
+                edits: json!(edits),
+                before: before.clone(),
+                ..Default::default()
+            };
+            let (sites, more) = comment_edits(&root, &[change], enc);
+            assert!(more);
+            assert_eq!(sites, ["int.go:2", "int.go:5", "int.go:8", "int.go:11"]);
+        }
+    }
+
     #[test]
     fn check_calls_and_aliases() {
         let source = "from a import escape as quote\nuse a::escape as encode;\n";
