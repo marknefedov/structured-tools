@@ -782,6 +782,8 @@ mod tests {
         assert_eq!(reg.servers["kotlin-language-server"].root_markers, reg.servers["jdtls"].root_markers);
         assert_eq!(reg.servers["taplo"].language_id_for(Path::new("Cargo.lock")), Some("toml"));
         assert_eq!(reg.canonical_name("TSserver"), Some("typescript-language-server"));
+        assert_eq!(reg.servers["typescript-language-server"].initialization_options.as_ref().unwrap()
+            ["tsserver"]["useSyntaxServer"], "never");
         let ada = ["ada_language_server".into(), "--language-gpr".into()];
         assert_eq!(reg.spec_by_command(&ada).unwrap().name, "ada-gpr-language-server");
     }

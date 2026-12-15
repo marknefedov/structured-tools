@@ -187,7 +187,15 @@ or user settings unless overridden. String array entries must be nonempty.
 | `require_marker` | boolean | `false` | Skip the server if no marker matches. Requires a nonempty effective `root_markers` list. |
 | `role` | string | `"primary"` | Choose `"primary"` for navigation and edits or `"auxiliary"` for additional diagnostics and code actions. |
 | `priority` | signed 32-bit integer | `110` | Higher values win within a role. Ties are resolved by server name in ascending order. |
-| `initialization_options` | JSON value | `null` | Replaces the entire LSP `initializationOptions` value. Use `null` to clear it. |
+| `initialization_options` | JSON value | Server default | Replaces the entire LSP `initializationOptions` value. Use `null` to clear it. |
+
+For headless `typescript-language-server`, the default is
+`{"tsserver":{"useSyntaxServer":"never"}}`. This queues semantic queries
+behind project loading. With automatic routing a cold reference request
+can return only the open file's matches. Preserve that option if you
+replace the initialization object. For headless Pyright the broker
+advertises a fixed workspace so older versions can finish initialization.
+Both settings leave editor-provided initialization requests intact.
 
 Extension keys lose leading dots and are lowercased (ASCII). For example,
 `".PSQL"` and `"psql"` match the same files. Give a new server at least one
@@ -215,7 +223,7 @@ The first client to start a broker supplies its environment.
 | `STRUCTURED_TOOLS_PASSTHROUGH` | When set to a nonempty value other than `0`, `false` or `no`, bypasses shim multiplexing and forwards directly to the real executable. |
 | `STRUCTURED_TOOLS_NO_TOOL_DIRS` | When set, disables discovery in common user tool directories. |
 | `STRUCTURED_TOOLS_IDLE_SECS` | Idle timeout in seconds before the MCP client drops an unused project broker connection (default `600`). Set to `0` to disable idle eviction. |
-| `STRUCTURED_TOOLS_KEEP_WARM_SECS` | Per-client broker reuse after disconnect, capped at `3600` seconds. Defaults to `120` for `--agent`, `0` otherwise. Set to `0` for no grace period. |
+| `STRUCTURED_TOOLS_KEEP_WARM_SECS` | Per-client broker reuse after disconnect, capped at `3600` seconds. Defaults to `120` for `--agent`, `60` for `read`, `check`, `refs` and `calls`, and `0` for standard MCP. Set to `0` for no grace period. |
 | `STRUCTURED_TOOLS_LSP_IDLE_SECS` | Idle timeout for individual headless language servers inside the broker (default `600` seconds). |
 | `STRUCTURED_TOOLS_MAX_PROJECTS` | Maximum project connections per MCP client (default `8`, minimum `1`). The least recently used connection is evicted first. |
 | `STRUCTURED_TOOLS_TIMEOUT_SECS` | Per-request timeout in seconds for MCP queries (`1`–`90`, default `40`). |

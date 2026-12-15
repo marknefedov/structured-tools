@@ -1,6 +1,12 @@
 //! A bounded comparison on the editing server. No workspace scan, extra
 //! server startup or mutation is needed to collect feedback.
-use crate::{edits::Plan, lsp::*, mux::Pool, symbols::display_path, tools::Source};
+use crate::{
+    edits::{Kind, Plan},
+    lsp::*,
+    mux::Pool,
+    symbols::display_path,
+    tools::Source,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +22,9 @@ pub struct Feedback {
     group: u64,
     files: Vec<Target>,
     total: usize,
+    sampled_changes: usize,
+    signature: bool,
+    dependents: usize,
 }
 
 struct Target {
@@ -61,44 +70,90 @@ fn issues(data: &Value) -> Option<Vec<Issue>> {
     Some(list)
 }
 
-async fn diagnostics(pool: &Pool, src: &Source, budget: Duration) -> Option<Vec<Issue>> {
+async fn diagnostics(
+    pool: &Pool,
+    src: &Source,
+    deadline: Instant,
+    since: Option<u64>,
+) -> Option<Vec<Issue>> {
     let params = json!({"textDocument":{"uri":src.uri}});
+    let budget = deadline.checked_duration_since(Instant::now())?;
     let mut query = src.query("textDocument/diagnostic", params, Some(budget));
     query.fresh_diagnostics = true;
+    query.diagnostics_since = since;
+    // Let the broker cancel and close temporary documents before returning.
     let (data, _) = pool.request(query).await.ok()?;
     issues(&data)
 }
 
-enum Phase {
-    Before,
-    After,
-}
-
-// Use the original group even for secondary files. An editor can acknowledge
-// applyEdit before didChange, so give the expected text one chance to arrive.
-async fn snapshot(
+// The editor may acknowledge applyEdit before its didChange arrives.
+async fn expected_source(
     pool: &Pool,
     group: u64,
     path: &Path,
     expected: &str,
-    phase: Phase,
-) -> Option<Vec<Issue>> {
-    let budget = match phase {
-        Phase::Before => BEFORE,
-        Phase::After => AFTER,
-    };
-    let start = Instant::now();
+    deadline: Instant,
+    wait_for_change: bool,
+) -> Option<Source> {
     let read = async {
-        let mut src = pool.source_in_group(path, group).await.ok()?;
-        if *src.text != expected && matches!(phase, Phase::After) {
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            src = pool.source_in_group(path, group).await.ok()?;
+        loop {
+            let src = pool.source_in_group(path, group).await.ok()?;
+            if *src.text == expected {
+                return Some(src);
+            }
+            if !wait_for_change {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
-        (*src.text == expected).then_some(src)
     };
-    let src = tokio::time::timeout(budget, read).await.ok()??;
-    // Let the broker cancel and close the temporary document before returning.
-    diagnostics(pool, &src, budget.checked_sub(start.elapsed())?).await
+    tokio::time::timeout_at(deadline.into(), read).await.ok()?
+}
+
+// Ask before the edit, while even a method about to be renamed still resolves.
+// References include bound values, which call hierarchy alone can miss.
+async fn dependents(
+    pool: &Pool,
+    source: &Source,
+    position: &Value,
+    deadline: Instant,
+) -> Vec<PathBuf> {
+    let params = json!({"textDocument":{"uri":source.uri},"position":position,
+        "context":{"includeDeclaration":false}});
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let Ok(data) = source
+        .request_with_timeout(pool, "textDocument/references", params, Some(remaining))
+        .await
+    else {
+        return vec![];
+    };
+    // Canonicalize aliases before counting and limiting the sample. Keep
+    // filesystem work for large reference sets off the broker event loop.
+    let (root, edited) = (pool.root.clone(), source.uri.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut paths = std::collections::BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for row in crate::tools::items(&data) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Some(raw) = row["uri"].as_str() else {
+                continue;
+            };
+            if !seen.insert(raw) {
+                continue;
+            }
+            let uri = uri_key(raw);
+            if uri != edited
+                && let Ok(path) = uri_path(&root, &uri)
+            {
+                paths.insert(uri, path);
+            }
+        }
+        paths.into_values().collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 impl Feedback {
@@ -106,6 +161,7 @@ impl Feedback {
         let mut files = vec![];
         let mut tasks = JoinSet::new();
         let mut budget = MAX_SOURCE_BYTES as usize;
+        let deadline = Instant::now() + BEFORE;
         let primary = |c: &&crate::edits::Change| c.uri == plan.source.uri;
         let changes = plan
             .changes
@@ -128,16 +184,47 @@ impl Feedback {
             let pool = pool.clone();
             if c.uri == plan.source.uri {
                 let src = plan.source.clone();
-                tasks.spawn(async move { (index, diagnostics(&pool, &src, BEFORE).await) });
+                tasks.spawn(async move { (index, diagnostics(&pool, &src, deadline, None).await) });
             } else {
                 let (group, path, before) = (plan.source.group, c.path.clone(), c.before.clone());
                 tasks.spawn(async move {
-                    (
-                        index,
-                        snapshot(&pool, group, &path, &before, Phase::Before).await,
-                    )
+                    let src = expected_source(&pool, group, &path, &before, deadline, false).await;
+                    let result = match src {
+                        Some(src) => diagnostics(&pool, &src, deadline, None).await,
+                        None => None,
+                    };
+                    (index, result)
                 });
             }
+        }
+        let sampled_changes = files.len();
+        let signature = matches!(&plan.kind, Kind::Signature(_));
+        let callers = if let Kind::Signature(Some(position)) = &plan.kind {
+            dependents(pool, &plan.source, position, deadline).await
+        } else {
+            vec![]
+        };
+        let dependents = callers.len();
+        // Keep a target even if its own baseline times out. All diagnostics
+        // run concurrently under the original pre-edit deadline.
+        for path in callers.into_iter().take(2) {
+            let read = pool.source_in_group(&path, plan.source.group);
+            let Ok(Ok(src)) = tokio::time::timeout_at(deadline.into(), read).await else {
+                continue;
+            };
+            if src.text.len() > budget {
+                continue;
+            }
+            budget -= src.text.len();
+            let index = files.len();
+            files.push(Target {
+                path,
+                label: display_path(&pool.root, &src.uri),
+                expected: (*src.text).clone(),
+                baseline: None,
+            });
+            let pool = pool.clone();
+            tasks.spawn(async move { (index, diagnostics(&pool, &src, deadline, None).await) });
         }
         while let Some(task) = tasks.join_next().await {
             if let Ok((i, baseline)) = task {
@@ -145,6 +232,9 @@ impl Feedback {
             }
         }
         Self {
+            sampled_changes,
+            signature,
+            dependents,
             group: plan.source.group,
             files,
             total: plan.changes.len(),
@@ -153,18 +243,39 @@ impl Feedback {
 
     pub async fn finish(mut self, pool: &Pool) -> Value {
         let mut tasks = JoinSet::new();
-        let mut results = Vec::new();
+        let mut results: Vec<_> = self.files.iter().map(|_| None).collect();
+        let deadline = Instant::now() + AFTER;
+        let split = self.sampled_changes;
+        let mut observed = None;
         for (i, file) in self.files.iter_mut().enumerate() {
-            results.push(None);
             let pool = pool.clone();
             let group = self.group;
             let path = std::mem::take(&mut file.path);
             let expected = std::mem::take(&mut file.expected);
+            // Only signature replacements have callers. Their sole edit must
+            // be visible before checking even a closed, unchanged caller.
+            if i == 0 && self.signature && self.dependents > 0 {
+                if split == 0 {
+                    break;
+                }
+                let Some(src) =
+                    expected_source(&pool, group, &path, &expected, deadline, true).await
+                else {
+                    break;
+                };
+                observed = Some(src.revision);
+                tasks.spawn(async move { (i, diagnostics(&pool, &src, deadline, None).await) });
+                continue;
+            }
+            let changed = i < split;
+            let since = if changed { None } else { observed };
             tasks.spawn(async move {
-                (
-                    i,
-                    snapshot(&pool, group, &path, &expected, Phase::After).await,
-                )
+                let src = expected_source(&pool, group, &path, &expected, deadline, changed).await;
+                let result = match src {
+                    Some(src) => diagnostics(&pool, &src, deadline, since).await,
+                    None => None,
+                };
+                (i, result)
             });
         }
         while let Some(task) = tasks.join_next().await {
@@ -172,7 +283,16 @@ impl Feedback {
                 results[i] = current;
             }
         }
-        report(self.total, self.files, results)
+        let other_files = self.files.split_off(split);
+        let other_results = results.split_off(split);
+        let mut info = report(self.total, self.files, results);
+        if self.signature {
+            info["check_callers"] = json!(true);
+            if self.dependents > 0 {
+                info["callers"] = report(self.dependents, other_files, other_results);
+            }
+        }
+        info
     }
 }
 

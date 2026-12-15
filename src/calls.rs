@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-pub const GUIDE: &str = "Paths absolute or relative to project root. Results use one-based lines. Use shell for simple local work. For behavior use read_symbol(context=true). For batch callers inspect review.possible omissions and review.check suspect hits. Search gaps in partial scans. After edits inspect feedback, check diffs and run tests.";
+pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Use shell locally. Batch related methods with read_symbol(name=[...]). For collisions try references(names,format=usage). Batch incoming_calls(names), inspect multiple for repeats. Check index gaps. Review feedback, run project tests and type checks.";
 
 pub struct Options {
     pub batch: bool,
@@ -93,6 +93,12 @@ impl Options {
             if let Some(calls) = row.get_mut("calls") {
                 self.filter(calls);
             }
+            if let Some(multiple) = row.get_mut("multiple") {
+                self.filter(multiple);
+                if multiple.as_object().is_some_and(|files| files.is_empty()) {
+                    row.as_object_mut().unwrap().remove("multiple");
+                }
+            }
         }
         let report = if verify {
             review::batch(root, path, rows, self)
@@ -112,9 +118,12 @@ impl Options {
     }
 }
 
-fn test_path(path: &str) -> bool {
+pub(crate) fn test_path(path: &str) -> bool {
     let mut parts = path.rsplit('/');
     let file = parts.next().unwrap_or_default();
+    if file.ends_with(".go") {
+        return file.ends_with("_test.go") || parts.any(|dir| dir == "testdata");
+    }
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
     parts.any(|dir| matches!(dir, "test" | "tests" | "__tests__" | "testdata"))
         || file.starts_with("test_")
@@ -149,35 +158,14 @@ pub async fn batch(pool: &Pool, source: &Source, a: &Value) -> Reply {
     // Bound the entire batch even if the server stalls on each individual name.
     src.deadline = Some(Instant::now() + crate::mux::request_limit());
     let outline = symbols::rows(&src.outline(pool).await?);
-    let mut rows = serde_json::Map::new();
-    let mut size = 0;
-    let mut insert = |name: &str, result: Reply| -> Result<()> {
-        let row = result.unwrap_or_else(|err| json!({"error":err.to_string()}));
-        size += name.len() + row.to_string().len() + 4;
-        ensure!(
-            size < MAX_FRAME_BYTES - 1024,
-            "caller batch too large, request fewer names"
-        );
-        rows.insert(name.to_owned(), row);
-        Ok(())
-    };
-    // Two in flight amortize LSP latency without flooding the server with 32 requests.
-    for pair in items(&a["names"]).chunks(2) {
-        let first = pair[0].as_str().unwrap();
-        let query = lookup(pool, &src, &outline, first);
-        if let Some(second) = pair.get(1).and_then(Value::as_str) {
-            let (a, b) = tokio::join!(query, lookup(pool, &src, &outline, second));
-            insert(first, a)?;
-            insert(second, b)?;
-        } else {
-            insert(first, query.await)?;
-        }
-    }
-    Ok(Value::Object(rows))
+    crate::tools::batch_rows(items(&a["names"]), |name| {
+        lookup(pool, &src, &outline, name)
+    })
+    .await
 }
 
 async fn lookup(pool: &Pool, src: &Source, outline: &[Value], name: &str) -> Reply {
-    let symbol = symbols::resolve_rows(outline, name)?;
+    let symbol = symbols::resolve_rows(outline, name, true)?;
     if let Some(uri) = symbol["uri"].as_str() {
         ensure!(uri_key(uri) == src.uri, "symbol belongs to another file");
     }
@@ -194,12 +182,16 @@ async fn lookup(pool: &Pool, src: &Source, outline: &[Value], name: &str) -> Rep
     let incoming = src
         .request(pool, "callHierarchy/incomingCalls", json!({"item":item}))
         .await?;
-    let lines = symbols::compact_callers(&pool.root, &incoming)?;
+    let (lines, multiple) = symbols::compact_callers(&pool.root, &incoming)?;
     let declaration = position["line"]
         .as_u64()
         .and_then(|n| n.checked_add(1))
         .ok_or("invalid declaration")?;
-    Ok(json!({"declaration":declaration,"calls":lines}))
+    let mut row = json!({"declaration":declaration,"calls":lines});
+    if multiple.as_object().is_some_and(|files| !files.is_empty()) {
+        row["multiple"] = multiple;
+    }
+    Ok(row)
 }
 
 /// The same read-only operation for agents with a shell but no MCP client.
@@ -233,12 +225,99 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
     ensure!(!names.is_empty(), "{usage}");
     options["names"] = json!(names);
     let params = json!({"name":"incoming_calls","arguments":options});
+    let (data, review) = query_cli(&params)?;
+    let errors = data
+        .as_object()
+        .is_some_and(|rows| rows.values().any(|r| r.get("error").is_some()));
+    let mut out = json!({"results":data});
+    if let Some(report) = review {
+        out["review"] = report;
+    }
+    crate::write_json(&mut std::io::stdout().lock(), &out)?;
+    ensure!(!errors, "one or more lookups failed, see per-name errors");
+    Ok(())
+}
+
+pub fn refs_cli(args: &[std::ffi::OsString]) -> Result<()> {
+    let usage = "usage: structured-tools refs FILE NAME... [--root DIR] [--within DIR] [--exclude-tests] [--coverage] [--source | --usage | --usage-source]";
+    let mut args = args
+        .iter()
+        .map(|arg| arg.to_str().ok_or("expected UTF-8 argument"));
+    let path = args.next().ok_or(usage)??;
+    if matches!(path, "-h" | "--help") {
+        println!(
+            "{usage}\nOne-based occurrences for 1 to 16 symbols in one file. Multiple names return a map keyed by name. --source shows [line, byte columns, text]. --usage requests no declaration and separates call-like syntax from other references. --usage-source also shows [line, text] for other uses.\nReferences come from the language server for the active build. --coverage wraps results with server, root and indexing state (null if unavailable). An idle index can still miss uses."
+        );
+        return Ok(());
+    }
+    ensure!(!path.starts_with('-'), "{usage}");
+    let mut names = vec![];
+    let mut options = json!({"path":path});
+    let mut format = "occurrences";
+    while let Some(arg) = args.next() {
+        match arg? {
+            "--source" if format == "occurrences" => format = "sites",
+            "--usage" if format == "occurrences" => format = "usage",
+            "--usage-source" if format == "occurrences" => format = "usage_source",
+            "--coverage" if options.get("coverage").is_none() => options["coverage"] = json!(true),
+            "--exclude-tests" if options.get("exclude_tests").is_none() => {
+                options["exclude_tests"] = json!(true)
+            }
+            "--root" if options.get("root").is_none() => {
+                options["root"] = json!(args.next().ok_or(usage)??)
+            }
+            "--within" if options.get("within").is_none() => {
+                options["within"] = json!(args.next().ok_or(usage)??)
+            }
+            name if !name.starts_with('-') => names.push(name),
+            _ => return Err(usage.into()),
+        }
+    }
+    ensure!((1..=16).contains(&names.len()), "{usage}");
+    let batch = names.len() > 1;
+    if batch {
+        options["names"] = json!(names);
+    } else {
+        options["name"] = json!(names[0]);
+    }
+    options["format"] = json!(format);
+    let params = json!({"name":"references","arguments":options});
+    let (data, _) = query_cli(&params)?;
+    crate::write_json(&mut std::io::stdout().lock(), &data)?;
+    let data = if params["arguments"]["coverage"] == true {
+        &data["results"]
+    } else {
+        &data
+    };
+    ensure!(!data.is_null(), "no reference data");
+    let incomplete =
+        |row: &Value| row.is_null() || row["error"].is_string() || row["omitted"].is_number();
+    let partial = if batch {
+        names.iter().any(|name| incomplete(&data[*name]))
+    } else {
+        incomplete(data)
+    };
+    ensure!(
+        !partial,
+        "partial reference results, check errors and omitted lines"
+    );
+    Ok(())
+}
+
+pub(crate) fn query_cli(params: &Value) -> Result<(Value, Option<Value>)> {
     // Keep the connection alive during a cold rust-analyzer index. Closing
     // a one-shot client here can discard the index on every invocation.
-    let mut session = crate::McpSession::open(false)?;
+    let mut session = crate::McpSession::cli()?;
+    query_session(&mut session, params)
+}
+
+pub(crate) fn query_session(
+    session: &mut crate::McpSession,
+    params: &Value,
+) -> Result<(Value, Option<Value>)> {
     let deadline = Instant::now() + crate::mux::request_limit();
     let (data, failed, review) = loop {
-        let reply = session.run_tool(&params)?;
+        let reply = session.run_tool(params)?;
         if !reply.1 || reply.0 != crate::mux::INDEXING {
             break reply;
         }
@@ -250,18 +329,9 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(1));
     };
     if failed {
-        return Err(data.as_str().unwrap_or("caller lookup failed").into());
+        return Err(data.as_str().unwrap_or("symbol lookup failed").into());
     }
-    let errors = data
-        .as_object()
-        .is_some_and(|rows| rows.values().any(|r| r.get("error").is_some()));
-    let mut out = json!({"results":data});
-    if let Some(report) = review {
-        out["review"] = report;
-    }
-    crate::write_json(&mut std::io::stdout().lock(), &out)?;
-    ensure!(!errors, "one or more lookups failed, see per-name errors");
-    Ok(())
+    Ok((data, review))
 }
 
 // One outline, one hierarchy preparation and one server. Context is opt-in:
@@ -390,6 +460,30 @@ fn connections(root: &Path, uri: &str, data: Reply, key: &str) -> Value {
 }
 
 #[test]
+fn filter_multiple_positions_with_callers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let options = Options::parse(
+        root,
+        &json!({"names":["f","g"],"within":"src","exclude_tests":true}),
+        true,
+    )
+    .unwrap();
+    let mut data = json!({
+        "f":{"calls":{"src/lib.rs":[7],"src/test_lib.rs":[9],"examples/use.rs":[1]},
+             "multiple":{"src/lib.rs":{"7":3},"src/test_lib.rs":{"9":2},"examples/use.rs":{"1":4}}},
+        "g":{"calls":{"src/test_lib.rs":[8]},"multiple":{"src/test_lib.rs":{"8":2}}}
+    });
+    options
+        .finish(root, Path::new("src/lib.rs"), &mut data, false)
+        .unwrap();
+    assert_eq!(
+        data["f"],
+        json!({"calls":{"src/lib.rs":[7]},"multiple":{"src/lib.rs":{"7":3}}})
+    );
+    assert_eq!(data["g"], json!({"calls":{}}));
+}
+
+#[test]
 fn test_file_conventions() {
     for name in [
         "pkg/api_test.go",
@@ -403,6 +497,8 @@ fn test_file_conventions() {
     }
     for name in [
         "testimony.go",
+        "test_service.go",
+        "tests/handler.go",
         "latest/src/lib.rs",
         "src/contest.py",
         "pkg/tests_impl.rs",

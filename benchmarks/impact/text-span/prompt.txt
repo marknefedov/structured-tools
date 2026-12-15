@@ -1,0 +1,3 @@
+Before a signature change, audit every use of Range.fromTextSpan declared at extensions/typescript-language-features/src/typeConverters.ts:16. Search all TypeScript files under extensions/typescript-language-features/src. Exclude declarations and unrelated symbols with the same spelling. Make no edits.
+
+Return only a JSON object with two keys, "call_like" for direct calls and "other" for non-call uses such as passing a callback. Each value must map repository-relative paths to sorted one-based line numbers of the referenced identifier. Repeat a number for each occurrence on the same line. Omit empty file entries and use {} for an empty category.

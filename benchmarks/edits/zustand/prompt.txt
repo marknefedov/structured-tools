@@ -1,0 +1,6 @@
+Add AbortSignal support to Zustand store subscriptions. Support subscribe(listener, { signal }) on both plain stores and stores using subscribeWithSelector, and accept signal alongside equalityFn and fireImmediately in subscribe(selector, listener, options). Keep options and signal optional. Preserve existing behavior without a signal, including whole-state and slice inference, previous values, and the unsubscribe function.
+
+If a signal has already aborted, return a harmless unsubscribe without running the selector or listener, even for fireImmediately. Aborting must synchronously cancel every active subscription using that signal, without affecting other registrations. Each signaled registration has its own lifetime, even when callbacks are reused. Aborting inside an immediate callback must leave no active subscription. Manual unsubscribe and abort must be safe in either order, repeatable, and release the abort event listener.
+
+Limit changes to production TypeScript under src/. Work offline. To check the relevant modules run:
+tsc --strict --skipLibCheck --noEmit --target es2022 --module esnext --moduleResolution bundler --allowImportingTsExtensions --exactOptionalPropertyTypes --noUncheckedIndexedAccess --declaration --isolatedDeclarations src/vanilla.ts src/middleware/subscribeWithSelector.ts src/middleware/persist.ts

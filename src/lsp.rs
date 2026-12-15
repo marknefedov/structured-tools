@@ -251,7 +251,12 @@ pub fn uri_path(root: &Path, uri: &str) -> Result<PathBuf> {
     let p = file_path(uri).ok_or_else(|| format!("expected local file URI, got {uri:?}"))?;
     project_file(root, &p)
 }
-pub fn discover_project_root(p: &Path, ws: &[PathBuf], home: Option<&Path>) -> Result<PathBuf> {
+pub fn discover_project_root(
+    p: &Path,
+    ws: &[PathBuf],
+    home: Option<&Path>,
+    fallback: Option<&Path>,
+) -> Result<PathBuf> {
     let c = canon(
         p.is_file().then(|| p.parent()).flatten().unwrap_or(p),
         "resolving",
@@ -273,7 +278,12 @@ pub fn discover_project_root(p: &Path, ws: &[PathBuf], home: Option<&Path>) -> R
     let client = || ws_hit.max_by_key(|r| r.components().count()).cloned();
     let found = find(".git", false)
         .or_else(client)
-        .or_else(|| find(".structured-tools.json", true));
+        .or_else(|| find(".structured-tools.json", true))
+        .or_else(|| {
+            fallback
+                .filter(|root| path_starts_with(&c, root))
+                .map(Path::to_path_buf)
+        });
     Ok(found.unwrap_or(c))
 }
 pub fn initialize(root: &Path, init_options: Option<&Value>) -> Result<Value> {

@@ -1,0 +1,21 @@
+{
+  "repo": "https://github.com/reduxjs/reselect.git",
+  "commit": "8911ef76eece985ba425c3234ac0bdc903b9b0e5",
+  "findings": [
+    {
+      "id": "args",
+      "file": "src/utils.ts",
+      "line": 6,
+      "other_valid_locations": [["src/utils.ts",108],["src/devModeChecks/inputStabilityCheck.ts",62]],
+      "evidence": "src/createSelectorCreator.ts passes arguments to collectInputSelectorResults at 477 and runInputStabilityCheck at 483. Either caller or matching TS2345 is sufficient.",
+      "reason": "The shared alias narrowed the parameter to readonly unknown[], excluding the array-like IArguments passed by dependenciesChecker. This breaks type checking. Count this as one defect even if both diagnostics are reported."
+    },
+    {
+      "id": "options",
+      "file": "src/devModeChecks/inputStabilityCheck.ts",
+      "line": 67,
+      "evidence": "For lruMemoize with a custom equalityCheck, two distinct but equal input objects spuriously warn in development. See test/inputStabilityCheck.spec.ts at 158-174. Equivalent concrete examples such as a custom memoizer receiving the wrong positional options also count.",
+      "reason": "The memoizer now receives a single array instead of spread positional options. The probe ignores a requested argument comparator and can disagree with the real selector. The new helper itself still strips resultEqualityCheck correctly."
+    }
+  ]
+}

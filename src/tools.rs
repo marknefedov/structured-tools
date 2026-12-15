@@ -25,7 +25,7 @@ catalog! {
     read_symbol(path, name): "textDocument/documentSymbol", 0, "Read source. Context adds callers, callees and diagnostics. Full adds metadata.";
     find_symbol(query): "workspace/symbol", 0, "Find symbols in a workspace or file.";
     definition(path): "textDocument/definition", 0, "Locate a definition.";
-    references(path): "textDocument/references", 0, "Uses including the declaration. Compact groups lines by file.";
+    references(path): "textDocument/references", 0, "Active-build references. Occurrences repeat lines per start. Sites add byte columns and text. Usage omits declarations and splits call-like syntax. usage_source adds other_sites for non-call lines. Impact samples uses and tests.";
     referencing_symbols(path): "textDocument/references", 0, "Uses excluding declaration as path:line enclosing/name. Full adds metadata.";
     implementations(path): "textDocument/implementation", 0, "Find implementations. Compact groups lines by file.";
     hover(path): "textDocument/hover", 0, "Get types and documentation.";
@@ -67,7 +67,7 @@ const CORE: &[Key] = &[
     "find_symbol",
     "read_symbol",
     "incoming_calls",
-    "referencing_symbols",
+    "references",
     "diagnostics",
     "rename_symbol",
 ];
@@ -124,11 +124,31 @@ fn default_format(name: &str) -> Option<Key> {
         "read_symbol" | "referencing_symbols" | "incoming_calls" | "rename_symbol" => {
             Some("compact")
         }
-        "implementations" | "references" => Some("full"),
+        "implementations" => Some("full"),
         _ => None,
     }
 }
+fn reference_format(args: &V) -> Result<&str> {
+    let batch = args.get("names").is_some();
+    let Some(format) = args.get("format") else {
+        return Ok(if batch { "occurrences" } else { "full" });
+    };
+    match format.as_str() {
+        Some(f @ ("sites" | "occurrences" | "usage" | "usage_source" | "impact")) => Ok(f),
+        Some(f @ ("compact" | "full")) if !batch => Ok(f),
+        _ if batch => Err(
+            "reference batches require occurrences, sites, usage, usage_source or impact".into(),
+        ),
+        _ => Err(
+            "expected format compact, full, occurrences, sites, usage, usage_source or impact"
+                .into(),
+        ),
+    }
+}
 pub fn compact_output(name: &str, args: &V) -> Result<bool> {
+    if name == "references" {
+        return Ok(reference_format(args)? == "compact");
+    }
     let Some(format) = args.get("format") else {
         return Ok(default_format(name) == Some("compact"));
     };
@@ -173,9 +193,13 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
         }),
         "symbols" => json!({}),
         "diagnostics" => json!({
-            "name":text("Filter by symbol name or path.")}),
+            "name":text("Filter by symbol name or path."),
+            "changed":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1},"description":"Edited files relative to the project root."},
+            "fresh":{"type":"boolean","description":"Wait for new push diagnostics after disk edits."}}),
         "read_symbol" => json!({
-            "name":text("Unique name or parent/child path."),
+            "name":{"description":"Name or parent/child path. Batch in order without context.",
+            "oneOf":[{"type":"string","minLength":1},{"type":"array","minItems":1,"maxItems":16,"uniqueItems":true,
+                "items":{"type":"string","minLength":1}}]},
             "context":{"type":"boolean"}}),
         _ if req.contains(&"name") => json!({
             "name":text("Unique symbol name or parent/child path (prefix / for full path).")}),
@@ -195,11 +219,30 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
     if let Some(default) = default_format(name) {
         p["format"] = json!({"type":"string","enum":["compact","full"],"default":default});
     }
-    if name == "incoming_calls" {
-        p["names"] = json!({"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,
+    if matches!(name, "references" | "incoming_calls") {
+        let limit = if name == "references" { 16 } else { 32 };
+        p["names"] = json!({"type":"array","minItems":1,"maxItems":limit,"uniqueItems":true,
             "items":{"type":"string","minLength":1},"description":"Replaces name or coordinates."});
-        p["within"] = text("Caller directory relative to root, recursive.");
+        p["within"] = text("Directory relative to root, recursive.");
         p["exclude_tests"] = json!({"type":"boolean"});
+    }
+    if name == "references" {
+        // The default depends on whether the caller supplied a batch.
+        // A single schema default can make clients send full for names.
+        p["format"] = json!({"type":"string","enum":[
+            "compact",
+            "full",
+            "occurrences",
+            "sites",
+            "usage",
+            "usage_source",
+            "impact"
+        ]});
+        p["coverage"] = json!({"type":"boolean","description":"Wrap results with server, root and reported indexing state."});
+        p["names"]["description"] =
+            json!("Instead of name or coordinates. Defaults to occurrences. No full or compact.");
+    }
+    if name == "incoming_calls" {
         p["summary"] =
             json!({"type":"boolean","description":"With names, count distinct lines and files."});
     }
@@ -249,6 +292,7 @@ pub struct Query {
     pub source: Source,
     pub timeout: Timeout,
     pub fresh_diagnostics: bool,
+    pub diagnostics_since: Option<u64>,
 }
 impl Source {
     #[cfg(test)]
@@ -279,6 +323,7 @@ impl Source {
             params,
             timeout: timeout.into_iter().chain(left).min(),
             fresh_diagnostics: false,
+            diagnostics_since: None,
         }
     }
     pub async fn outline(&self, pool: &Pool) -> Reply {
@@ -371,8 +416,26 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     let (diag, action) = (name == "diagnostics", name == "code_actions");
     let coords = a.get("line").is_some() || a.get("character").is_some();
     let end = a.get("end_line").is_some() || a.get("end_character").is_some();
+    if let Some(value) = a.get("fresh") {
+        ensure!(
+            diag && value.is_boolean(),
+            "expected boolean fresh for diagnostics"
+        );
+    }
     if diag && coords {
         return Err("diagnostics accepts optional 'name', not line/character".into());
+    }
+    if let Some(changed) = a.get("changed") {
+        let files = changed.as_array().ok_or("expected changed file paths")?;
+        ensure!(
+            diag && files.len() <= 16,
+            "expected up to 16 changed files for diagnostics"
+        );
+        let paths = files
+            .iter()
+            .map(|f| path(&pool.root, &json!({"path":f})))
+            .collect::<Result<_>>()?;
+        pool.refresh_files(&file, paths).await?;
     }
     let inspect = match (name, a.get("context")) {
         ("read_symbol", Some(v)) => v.as_bool().ok_or("expected boolean context")?,
@@ -388,8 +451,53 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
         vec![pool.source(&file, server, outline).await?]
     };
     let src = &sources[0];
+    // Git hunks refer to disk lines. An attached editor may have different
+    // text, and the file can also change between outline and references.
+    if matches!(name, "symbols" | "references")
+        && let Some(expected) = a["_snapshot"].as_str()
+    {
+        ensure!(
+            crate::impact::digest(src.text.as_bytes()) == expected,
+            "source differs from the Git snapshot, save editor changes and retry"
+        );
+    }
     if name == "incoming_calls" && a.get("names").is_some() {
         return crate::calls::batch(pool, src, a).await;
+    }
+    let coverage = match (name, a.get("coverage")) {
+        ("references", Some(v)) => v.as_bool().ok_or("coverage must be a boolean")?,
+        _ => false,
+    };
+    if name == "references" && a.get("names").is_some() {
+        let names = items(&a["names"]);
+        ensure!((1..=16).contains(&names.len()), "expected 1 to 16 names");
+        let scope = crate::calls::Options::parse(&pool.root, a, true)?;
+        let format = reference_format(a)?;
+        let mut src = src.clone();
+        src.deadline = Some(Instant::now() + crate::mux::request_limit());
+        let outline = symbols::rows(&src.outline(pool).await?);
+        let (src, outline, scope) = (&src, &outline, &scope);
+        let rows = batch_rows(names, |name| async move {
+            let symbol = symbols::resolve_rows(outline, name, true)?;
+            if let Some(uri) = symbol["uri"].as_str() {
+                ensure!(uri_key(uri) == src.uri, "symbol belongs to another file");
+            }
+            let start = symbols::selection(&symbol)?;
+            let result = references(pool, src, start, Some(&symbol), format, Some(scope)).await?;
+            ensure!(!result.is_null(), "no reference data");
+            Ok(result)
+        })
+        .await?;
+        return reference_reply(pool, src, rows, coverage).await;
+    }
+    if name == "read_symbol"
+        && let Some(names) = a["name"].as_array()
+    {
+        ensure!(
+            !coords && !inspect,
+            "batch reads do not support coordinates or context"
+        );
+        return crate::read::batch(src, &src.outline(pool).await?, names);
     }
     if name == "symbols" {
         return src.outline(pool).await;
@@ -400,7 +508,13 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     let symbol = if a.get("name").is_some() {
         ensure!(!(coords || action && end), "use name or coordinates");
         let outline = src.outline(pool).await?;
-        Some(symbols::resolve(&outline, string(a, "name")?)?)
+        // Keep edits and previews on exact server names.
+        let allow_short = flags & MUT == 0 && name != "rename_preview";
+        Some(symbols::resolve_rows(
+            &symbols::rows(&outline),
+            string(a, "name")?,
+            allow_short,
+        )?)
     } else {
         None
     };
@@ -419,8 +533,8 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
         let filter = symbol.as_ref().map(|s| &s["range"]);
         return fan_out(pool, method, sources, a, filter).await;
     }
-    let start = match symbol {
-        Some(s) => symbols::selection(&s)?,
+    let start = match &symbol {
+        Some(s) => symbols::selection(s)?,
         None => convert(src, &position(a, "")?)?,
     };
     if action {
@@ -434,9 +548,26 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
         let range = json!({"start":start,"end":stop});
         return fan_out(pool, method, sources, a, Some(&range)).await;
     }
+    if name == "references" {
+        let scope = if a.get("within").is_some() || a.get("exclude_tests").is_some() {
+            Some(crate::calls::Options::parse(&pool.root, a, true)?)
+        } else {
+            None
+        };
+        let rows = references(
+            pool,
+            src,
+            start,
+            symbol.as_ref(),
+            reference_format(a)?,
+            scope.as_ref(),
+        )
+        .await?;
+        return reference_reply(pool, src, rows, coverage).await;
+    }
     let mut params = json!({"textDocument":{"uri":src.uri},"position":start});
     if method == "textDocument/references" {
-        params["context"] = json!({"includeDeclaration":name=="references"});
+        params["context"] = json!({"includeDeclaration":false});
     }
     let rename = method == "textDocument/rename";
     if rename {
@@ -473,6 +604,67 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     }
     Ok(V::Array(result))
 }
+// A single request deadline bounds each batch. Run only two lookups at a
+// time and preserve every validated name even when individual requests fail.
+pub(crate) async fn batch_rows<'a, F: Future<Output = Reply> + Send>(
+    names: &'a [V],
+    lookup: impl Fn(&'a str) -> F,
+) -> Reply {
+    let mut rows = serde_json::Map::new();
+    let mut size = 0;
+    let mut insert = |name: &str, result: Reply| -> Result<()> {
+        let row = result.unwrap_or_else(|err| json!({"error":err.to_string()}));
+        size += serde_json::to_string(name)?.len() + row.to_string().len() + 2;
+        ensure!(
+            size < MAX_FRAME_BYTES - 1024,
+            "batch too large, request fewer names"
+        );
+        rows.insert(name.to_owned(), row);
+        Ok(())
+    };
+    for pair in names.chunks(2) {
+        let first = pair[0].as_str().ok_or("expected nonempty names")?;
+        if let Some(second) = pair.get(1) {
+            let second = second.as_str().ok_or("expected nonempty names")?;
+            let (a, b) = tokio::join!(lookup(first), lookup(second));
+            insert(first, a)?;
+            insert(second, b)?;
+        } else {
+            insert(first, lookup(first).await)?;
+        }
+    }
+    Ok(V::Object(rows))
+}
+
+async fn reference_reply(pool: &Pool, src: &Source, rows: V, coverage: bool) -> Reply {
+    if !coverage {
+        return Ok(rows);
+    }
+    let coverage = pool.reference_coverage(src.group).await?;
+    Ok(json!({"results":rows, "coverage":coverage}))
+}
+
+async fn references(
+    pool: &Pool,
+    src: &Source,
+    start: V,
+    symbol: Option<&V>,
+    format: &str,
+    scope: Option<&crate::calls::Options>,
+) -> Reply {
+    let usage = matches!(format, "usage" | "usage_source" | "impact");
+    let params = json!({"textDocument":{"uri":src.uri},"position":start,
+        "context":{"includeDeclaration":!usage}});
+    let data = src.request(pool, "textDocument/references", params).await?;
+    // Some servers echo the selected declaration even when excluded.
+    // Coordinate queries can target a use, so only filter named declarations.
+    let declaration = symbol
+        .filter(|_| usage)
+        .and_then(|s| s.get("selectionRange"))
+        .filter(|range| range.is_object());
+    symbols::reference_rows(pool, src, data, format, scope, declaration).await
+}
+
 fn validate_context(a: &V) -> Result<()> {
     let (d, only) = (&a["diagnostics"], &a["only"]);
     if !(d.is_null() || d.is_array() && items(d).iter().all(V::is_object)) {
@@ -559,6 +751,7 @@ async fn fan_out(p: &Pool, method: Key, srcs: Vec<Source>, a: &V, range: Option<
     let multi = srcs.len() > 1;
     let primary = &srcs[0];
     let diag = method == "textDocument/diagnostic";
+    let fresh = diag && a["fresh"] == true;
     let filter = range.filter(|_| diag);
     let offset = |p: &V| primary.encoding.offset(&primary.text, p);
     let bounds = filter.and_then(|r| Some((offset(&r["start"])?, offset(&r["end"])?)));
@@ -588,7 +781,9 @@ async fn fan_out(p: &Pool, method: Key, srcs: Vec<Source>, a: &V, range: Option<
         let pool = p.clone();
         tasks.spawn(async move {
             let t = (i > 0).then_some(Duration::from_secs(5));
-            let res = src.request_with_timeout(&pool, method, params, t).await;
+            let mut query = src.query(method, params, t);
+            query.fresh_diagnostics = fresh;
+            let res = pool.request(query).await.map(|p| p.0);
             (i, src, res)
         });
     }
@@ -650,6 +845,60 @@ async fn fan_out(p: &Pool, method: Key, srcs: Vec<Source>, a: &V, range: Option<
     Ok(V::Array(merged))
 }
 #[test]
+fn reference_formats() {
+    let catalog = Catalog::new(true);
+    assert!(catalog.visible("references"));
+    assert!(!catalog.visible("referencing_symbols"));
+    assert_eq!(reference_format(&json!({"name":"f"})).unwrap(), "full");
+    assert_eq!(
+        reference_format(&json!({"names":["f"]})).unwrap(),
+        "occurrences"
+    );
+    for format in [
+        "compact",
+        "full",
+        "sites",
+        "occurrences",
+        "usage",
+        "usage_source",
+        "impact",
+    ] {
+        let single = json!({"name":"f","format":format});
+        let batch = json!({"names":["f"],"format":format});
+        assert_eq!(
+            compact_output("references", &single).unwrap(),
+            format == "compact"
+        );
+        assert_eq!(
+            compact_output("references", &batch).is_err(),
+            matches!(format, "compact" | "full")
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn batch_limits_concurrency_and_retains_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let active = &AtomicUsize::new(0);
+    let peak = &AtomicUsize::new(0);
+    let names = json!(["first", "missing", "last"]);
+    let rows = batch_rows(items(&names), |name| async move {
+        peak.fetch_max(active.fetch_add(1, Relaxed) + 1, Relaxed);
+        tokio::task::yield_now().await;
+        active.fetch_sub(1, Relaxed);
+        ensure!(name != "missing", "no symbol");
+        Ok(json!(name))
+    })
+    .await
+    .unwrap();
+    assert_eq!(peak.load(Relaxed), 2);
+    assert_eq!(
+        rows,
+        json!({"first":"first","missing":{"error":"no symbol"},"last":"last"})
+    );
+}
+
+#[test]
 fn contracts_and_encodings() {
     let tools = Catalog::default().list();
     assert_eq!(tools.len(), 25);
@@ -669,8 +918,12 @@ fn contracts_and_encodings() {
         ) {
             assert_eq!(format["default"], "compact");
             assert_eq!(format["enum"], json!(["compact", "full"]));
-        } else if matches!(name, "implementations" | "references") {
+        } else if name == "implementations" {
             assert_eq!(format["default"], "full");
+        } else if name == "references" {
+            assert!(format.get("default").is_none());
+            assert_eq!(props["names"]["maxItems"], 16);
+            assert_eq!(props["coverage"]["type"], "boolean");
         } else {
             assert!(format.is_null(), "{name}");
         }

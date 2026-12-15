@@ -1,0 +1,86 @@
+{
+  "url": "https://github.com/pallets/click.git",
+  "commit": "656c391b60c93f2cb052967f7e9c66a8d678900d",
+  "cases": [
+    {
+      "file": "src/click/core.py",
+      "symbol": "Option/_parse_decls",
+      "before": "            possible_names.sort(key=lambda x: -len(x[0]))  # group long options first\n            name = possible_names[0][1].replace(\"-\", \"_\").lower()",
+      "after": "            preferred = max(possible_names, key=lambda pair: len(pair[0]))[1]\n            name = preferred.replace(\"-\", \"_\").lower()",
+      "bug": false,
+      "reason": "Both max and stable descending sort select the first alias with the longest prefix. The local list is never read again. An option with two long aliases and a short alias still uses the first long name."
+    },
+    {
+      "file": "src/click/core.py",
+      "symbol": "iter_params_for_processing",
+      "before": "    def sort_key(item: Parameter) -> tuple[bool, float]:\n        try:\n            idx: float = invocation_order.index(item)\n        except ValueError:\n            idx = float(\"inf\")\n\n        return not item.is_eager, idx",
+      "after": "    positions = {id(param): idx for idx, param in enumerate(invocation_order)}\n\n    def sort_key(item: Parameter) -> tuple[bool, float]:\n        return not item.is_eager, positions.get(id(item), float(\"inf\"))",
+      "bug": true,
+      "reason": "Command._scan_tokens appends every option occurrence. For --tag one --mode fast --tag two, the dictionary retains the last tag index, so the mode callback runs before the tag callback. The original processed repeated options at their first occurrence."
+    },
+    {
+      "file": "src/click/types.py",
+      "symbol": "File/convert",
+      "before": "                    ctx.call_on_close(lf.close_intelligently)",
+      "after": "                    ctx.call_on_close(_safecall(lf.close))",
+      "bug": true,
+      "reason": "File('w', lazy=True) and '-' wrap borrowed stdout. Context teardown now closes the stream. In utils.py _LazyFile.close_intelligently used to honor should_close=False, while _LazyFile.close closes even a borrowed stream."
+    },
+    {
+      "file": "src/click/_base_utils.py",
+      "symbol": "_split_opt",
+      "before": "    if opt[1:2] == first:\n        return opt[:2], opt[2:]\n    return first, opt[1:]",
+      "after": "    size = 2 if opt[1:2] == first else 1\n    return opt[:size], opt[size:]",
+      "bug": false,
+      "reason": "For ordinary strings the same comparison chooses the same split point. Even the empty name and a triple-dash alias behave as before in Option._parse_decls."
+    },
+    {
+      "file": "src/click/types.py",
+      "symbol": "Choice/normalize_choice",
+      "before": "        if ctx is not None and ctx.token_normalize_func is not None:\n            normed_value = ctx.token_normalize_func(normed_value)\n\n        if not self.case_sensitive:\n            normed_value = normed_value.casefold()\n\n        return normed_value",
+      "after": "        if not self.case_sensitive:\n            normed_value = normed_value.casefold()\n\n        if ctx is None or ctx.token_normalize_func is None:\n            return normed_value\n\n        return ctx.token_normalize_func(normed_value)",
+      "bug": true,
+      "reason": "A token_normalize_func that maps an uppercase alias NY to New York runs after case folding. For case-insensitive Choice(['New York']), NY is folded to ny before alias expansion, so previously accepted input fails validation."
+    },
+    {
+      "file": "src/click/shell_completion.py",
+      "symbol": "_is_incomplete_argument",
+      "before": "        or ctx.get_parameter_source(param.name) is not ParameterSource.COMMANDLINE",
+      "after": "        or ctx.get_parameter_source(param.name)\n        in (None, ParameterSource.DEFAULT, ParameterSource.DEFAULT_MAP)",
+      "bug": true,
+      "reason": "An argument supplied by an environment variable is still available for an explicit CLI override. ShellComplete.get_completions skips the argument after core.Parameter._consume_value assigns ENVIRONMENT, dropping its Choice completions."
+    },
+    {
+      "file": "src/click/core.py",
+      "symbol": "CommandCollection/list_commands",
+      "before": "        for source in self.sources:\n            rv.update(source.list_commands(ctx))\n\n        return sorted(rv)",
+      "after": "        rv.update(name for source in self.sources for name in source.list_commands(ctx))\n        return sorted(rv)",
+      "bug": false,
+      "reason": "Every source is queried in sequence with the same context. Local and inherited command names are still deduplicated and sorted. Duplicate names do not affect get_command precedence."
+    },
+    {
+      "file": "src/click/core.py",
+      "symbol": "Context/__exit__",
+      "before": "        exit_result: bool | None = None\n        if self._depth == 0:\n            exit_result = self._close_with_exception_info(exc_type, exc_value, tb)\n        pop_context()\n\n        return exit_result",
+      "after": "        pop_context()\n\n        if self._depth:\n            return None\n\n        return self._close_with_exception_info(exc_type, exc_value, tb)",
+      "bug": true,
+      "reason": "During call_on_close callbacks, globals.get_current_context now observes the parent or no context because pop_context runs before the exit stack. Nested callbacks can see the wrong command, even when both contexts eventually unwind successfully."
+    },
+    {
+      "file": "src/click/utils.py",
+      "symbol": "_make_default_short_help",
+      "before": "    words = help.partition(\"\\n\\n\")[0].split()",
+      "after": "    paragraph = help.split(\"\\n\\n\", 1)[0]\n    words = paragraph.split()",
+      "bug": false,
+      "reason": "Both operations select the text up to the first blank line or the entire input if no separator exists. Command.get_short_help_str still omits subsequent paragraphs."
+    },
+    {
+      "file": "src/click/types.py",
+      "symbol": "ParamType/split_envvar_value",
+      "before": "        return (rv or \"\").split(self.envvar_list_splitter)",
+      "after": "        value = (rv or \"\").strip()\n        return value.split(self.envvar_list_splitter)",
+      "bug": true,
+      "reason": "Option.value_from_envvar delegates to the type splitter for multiple=True. Path and File split on the path separator, so spaces at the beginning of the first filename and the end of the last filename are significant. Stripping the whole string changes those paths."
+    }
+  ]
+}

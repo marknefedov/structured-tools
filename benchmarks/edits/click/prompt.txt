@@ -1,0 +1,7 @@
+Add optional per-value descriptions to click.Choice. Accept a keyword-only descriptions=None mapping from original choices (including enums and integers) to nonempty strings. A partial mapping is valid. Snapshot it at construction, reject unknown keys with ValueError, and keep support for one-shot choices iterables.
+
+In Option and Argument get_help_record(), append a bracketed list of described choices to the description, in choice order, using each choice's normal display spelling in the current context. For example, with case-insensitive choices ["Red", "Blue", "Green"], the result might be "Color  [red: warm; green: cool]  [required]". Separate nonempty parts by two spaces, put existing option extras last, and leave the metavar alone. Descriptions alone should open the positional arguments section of --help, listing all arguments. Respect hidden options and suppress this extra list for show_choices=False.
+
+Set CompletionItem.help to the matching description or None while preserving existing completion values, order, and filtering, even for show_choices=False. Include a fresh copy under "descriptions" in Choice.to_info_dict() only for nonempty mappings. Preserve existing behavior for conversion, errors, and undescribed choices.
+
+Add focused regression tests and document the new parameter. Run PYTHONPATH=src python -m pytest -q.

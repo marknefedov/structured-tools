@@ -125,9 +125,9 @@ settings. To check the connection, try this request in your agent.
 > if needed and check which language server handled that file.
 
 For the workflows below, [build from source](#build-from-source) if
-`structured-tools --help` lacks the `calls` command. The initial agent catalog
-takes **1,342 tokens** versus 4,456 for the full list (70% less) in compact
-JSON with `o200k_base`. Clients vary in how they present tools.
+`structured-tools impact --help` is unavailable. The initial
+agent catalog takes **1,573 tokens** versus 4,690 for the full list (66%
+less) including the `tools/list` wrapper in compact JSON with `o200k_base`. Clients vary in how they present tools.
 
 `read_symbol`, `referencing_symbols`, `incoming_calls` and applied
 `rename_symbol` results default to compact JSON. Pass `"format":"full"`
@@ -146,6 +146,7 @@ started directly.
 | Find a literal or inspect a small local change | Shell search and a narrow file read | Expand only if the result is ambiguous |
 | Understand behavior across files | [`read_symbol` with `context:true`](docs/mcp.md#understand-a-function) | Source, caller lines, callees and local diagnostics in one response |
 | Find implementations of an interface | [`implementations` with compact output](docs/mcp.md#compact-implementation-and-reference-locations) | Inspect the relevant methods and tests |
+| Distinguish same-named methods | [`refs` or `references`](docs/mcp.md#reference-views) with a qualified name | Check other uses such as callbacks and code outside the active build |
 | Trace several functions | [`incoming_calls` with `names`](docs/mcp.md#batch-callers) per defining file | Inspect flagged discrepancies and gaps in coverage |
 | Move statements into a helper | [`extract_function`](docs/mcp.md#extract-a-function) | Review the preview before applying, then check the diff and run tests |
 | Fix a bug | Write a failing test, inspect the affected function, make the smallest change | Inspect edit feedback and rerun the test |
@@ -153,24 +154,147 @@ started directly.
 Applied edits include [automatic feedback](docs/mcp.md#automatic-edit-feedback)
 from the editing language server. A new error can appear in the same response
 as the edit, for example `app.go:3 error undefined: broken`. Look for
-`unchecked` when coverage is incomplete. Keep running tests even when no
-new error appears. For rapid intermediate edits, `"feedback":false` skips
-the check. See [measurements by language](docs/benchmarks.md#automatic-edit-feedback).
+`unchecked` when coverage is incomplete and `check_callers` when a signature
+may have changed. For a changed signature, `feedback.callers` can show
+new errors in up to two untouched files. Keep running tests even when
+no new error appears.
+For rapid intermediate edits, `"feedback":false` skips the check.
+See [measurements by language](docs/benchmarks.md#automatic-edit-feedback).
 
-The batch caller query also works directly in a shell.
+For a shell agent, give a short rule for choosing a command. This is the
+[guide we tested](benchmarks/README.md) with `st` referring to the executable.
+
+> After locating a large file prefer `st read FILE NAME...` over broad dumps
+> for related methods (unique names or `Class/method`, `--match TEXT` for
+> outline). For collisions prefer `st refs FILE NAME --usage [--within DIR]`.
+> Use shell on small files. `st check FILE...` if tests leave type errors uncertain.
+
+For example, from this checkout, read two functions together and check
+the definition and a caller after an edit. Adjust the idle time to suit
+the workspace. The `read`, `check`, `impact`, `refs` and `calls` commands keep
+the server available for another **60 seconds** by default.
 
 ```sh
-structured-tools calls src/symbols.rs resolve selection --within src --summary
+export STRUCTURED_TOOLS_KEEP_WARM_SECS=120
+structured-tools read src/symbols.rs resolve_rows selection
+structured-tools check src/symbols.rs src/tools.rs
+```
+
+`check` shows errors and warnings and exits nonzero on errors or failed
+checks. Include changed dependencies alongside their callers. If you
+changed a signature and don't know the callers, use, for example,
+`structured-tools check mux.go --uses mapFromPairsToString` in gorilla/mux.
+It checks the definition and up to 15 files with references in the active
+build. Run project tests and type checks as well.
+See [manual edits](docs/mcp.md#checking-manual-edits).
+
+To inspect who might depend on a change, save the file and run
+`structured-tools impact src/symbols.rs` on its unstaged Git diff.
+Or give it specific names, for example `structured-tools impact uint256.go Int.Add`
+in holiman/uint256. It samples up to three uses and two test references
+per symbol. [A sample](docs/mcp.md#sampling-the-impact-of-an-edit) can miss
+indirect calls and files outside the active build.
+
+From a Go toolchain's `src` directory, for example, use the
+first command below to distinguish multiplication on integers from
+multiplication on rational numbers. The second shows source and byte
+columns for edits.
+
+```sh
+structured-tools refs math/big/int.go '(*Int).Mul' --root . --within math/big --usage
+structured-tools refs math/big/int.go '(*Int).Mul' --root . --within math/big --source
+```
+
+For several methods declared in one file, batch up to 16 names.
+In [uint256](benchmarks/uint256/README.md), for example, the language
+server distinguishes `Int` from `big.Int`. The split between likely
+calls and other uses is syntactic. `--usage-source` includes source for
+the latter. Check `other_sites`, errors, omitted lines and build scope.
+
+```sh
+structured-tools refs uint256.go Int/Add Int/Mul Int/Lsh Int/Uint64 --usage-source
+```
+
+Add `--exclude-tests` for production paths or `--coverage` for the server
+root and reported indexing state. An idle server can still miss uses.
+
+For several direct caller queries in this repository, use the batch command.
+
+```sh
+structured-tools calls src/symbols.rs resolve_rows selection --within src --summary
 ```
 
 For short-lived sessions on a memory budget, set
 `STRUCTURED_TOOLS_KEEP_WARM_SECS=0`. Repeated queries can take longer
-if the server has to reindex. The standalone `calls` command already
-requests zero extra idle time.
+if the server has to reindex.
 
 ## Benchmarks
 
 ### Does it help a coding agent?
+
+**For frontier agents like Astra 6.3, keep the tool optional.** In
+[50 behavioral reviews](docs/benchmarks.md#voluntary-tool-use), Astra
+correctly judged every change with the shell alone. It never chose the
+CLI in ten batches when listed by name. Automatic reports added 20.1%
+more command and output text. On five exact reference audits it chose
+the CLI once when listed and twice with a guide.
+
+**Smaller models can benefit on precise edits.** In an earlier
+[Qwen3 4B pilot](benchmarks/qwen/README.md), offering a semantic rename
+raised correct Rust edits from 7/20 to 15/20 at 3% more model tokens.
+Python renames stayed at 2/8. The models faced different tasks, so
+these experiments cannot establish a cutoff by model size.
+
+**Astra saved the most text on methods with common names.**
+In [six impact audits](docs/benchmarks.md#six-repository-agent-trials),
+Astra 6.3 found the exact same 310 references using 54% less command and
+output text with the optional CLI. A cold Kubernetes lookup took most of
+the extra time. We saw **no overall accuracy advantage**.
+
+| Astra 6.3, one pair per task | Shell tokens | Guided CLI tokens | Seconds in commands, shell → CLI |
+| --- | ---: | ---: | ---: |
+| 6 impact audits in Kubernetes, VS Code and apd | 24,388 | 11,226 | 5.2 → 59.2 |
+| 2 behavior questions in Kubernetes and VS Code | 5,738 | 4,828 | 0.1 → 17.2 |
+| 3 feature edits in Click, chi and Zustand | 24,162 | 21,715 | 43.7 → 43.3 |
+| **11 pairs** | **54,288** | **37,769** | **48.9 → 119.7** |
+
+Both arms passed all original checks. Extra project typing checks later
+failed on **both** Click patches. Astra chose the tool on 10/11 tasks.
+Excluding the shell-only Zustand pair leaves 32.3% less measured text.
+Including the short guide on all 11 leaves **29.1% less**. These are
+single runs with different builds during development. Token counts exclude
+reasoning, final answers, history replay and caching. Billing was unavailable.
+
+In [20 additional code reviews](docs/benchmarks.md#reviewing-proposed-changes)
+on gorilla/mux and reduxjs/reselect, both groups found all four seeded
+defects on every repetition. Offering `check --uses` increased total command
+and output text by 2.6%. For small changes with a fast compiler, start with
+the project's own checks.
+
+The [earlier warm adapter](docs/benchmarks.md#optional-reference-queries)
+measured 22.5% less text on the six tasks where Astra actually used it.
+That adapter and these CLI trials paid no MCP catalog cost. With native
+`--agent`, the initial tools and instructions now cost 1,638 tokens
+including `references`. Paying that on every fresh task can erase the
+savings. The [trial scripts and prompts](benchmarks/README.md) let you
+measure your own setup.
+
+[Five fresh pairs on uint256](docs/benchmarks.md#repeated-go-audit) found
+all 87 uses in both arms. With the first guide, median command and output
+tokens rose from **1,163 to 1,279**, while the mean fell from 3,843 to
+1,963. Three shell agents wrote efficient Go analyzers. Two read thousands
+of tokens of search output. A later prompt explaining what the language
+server verifies had a median of 913 on this same task. The result depends
+on how the agent checks its work.
+
+The [research comparison](docs/benchmarks.md#what-retrieval-studies-show)
+includes a reanalysis of 144 published Claude episodes. On Hono, LSP
+alone improved reference F1 and used 11.6% fewer reported tokens than
+grep alone. With both available, the agent used both searches in 17/18
+runs and spent 29.2% more tokens than grep alone. Those trials used a
+different tool implementation and scoring method.
+
+#### Earlier trials with a required first lookup
 
 Astra 6.3 used less tool context on the broad Rust tasks. Plain search
 used less on the smaller, directory-scoped questions. Both approaches
@@ -198,6 +322,18 @@ used **24–63% more**. All three Gin patches passed the same regression and
 generated tests. The optional caller trials also cost more than the earlier
 shell run. We found no reliable repository-size threshold or overall
 accuracy improvement. Choose based on how much code the agent must inspect.
+
+In a [Godot C++ audit](docs/benchmarks.md#godot-c-engine-audit) on a
+4.59-million-line checkout including dependencies, an early clangd query
+found 3 of 24 direct calls. A warm index found all 24 plus four binding
+registrations. The source check flagged all four. Astra answered both
+review tasks correctly with either workflow. In the final pair, optional
+tools used **7.7% less** command and result text on the five-method review
+and **47.5% more** on the shared-name review. Each comparison is one run
+per workflow. In [four more paired runs](docs/benchmarks.md#repeated-comparison-on-two-more-godot-reviews)
+across two other Godot reviews, both workflows answered correctly.
+Optional tools used **9.5% more** text overall, even though the compact
+result now captures all 19 compiler-confirmed Basis call positions.
 
 [Context and resource checks](docs/benchmarks.md#context-and-resource-checks)
 found the same 32 of 35 known callers in seven repositories with a

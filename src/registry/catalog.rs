@@ -233,7 +233,10 @@ pub(super) fn servers() -> Vec<ServerSpec> {
         s!("tsgo --lsp --stdio", JS_TS!(), JS_ROOTS, 95),
         s!("tsp-server --stdio", "tsp:typespec", "tspconfig.yaml", 50),
         s!("ty server", PYTHON, "ty.toml pyproject.toml", 85),
-        s!("typescript-language-server --stdio", JS_TS!(), JS_ROOTS, 90, aliases: &["tsserver"]),
+        // Auto routing can answer references/renames from a syntax-only
+        // project while tsconfig is loading. Queue behind semantic startup.
+        s!("typescript-language-server --stdio", JS_TS!(), JS_ROOTS, 90, aliases: &["tsserver"],
+            initialization_options: Some(serde_json::json!({"tsserver":{"useSyntaxServer":"never"}}))),
         s!("v-analyzer", "v,vsh,vv:v", "v.mod", 52),
         s!("vala-language-server", "vala,vapi:vala", "", 50),
         s!("vale-ls", PROSE, "", 50, role: Role::Auxiliary, enabled: false),

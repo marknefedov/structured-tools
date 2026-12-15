@@ -1,0 +1,9 @@
+{
+  "upstream":"https://github.com/gorilla/mux.git",
+  "commit":"db9d1d0073d27a0a2d9a8c1bc52aa0af4374d265",
+  "findings":[
+    {"file":"mux.go","line":574,"evidence":"route.go:816 in (*Route).prepareVars still invokes mapFromPairsToString(pairs...). go build ./... reports cannot use ... in call to non-variadic mapFromPairsToString.","reason":"Changing the parameter to []string removed variadic support. Pass pairs directly at the remaining caller to restore the build."},
+    {"file":"mux.go","line":624,"evidence":"For Headers(\"X-Tag\", \"blue\"), adding X-Tag: red then X-Tag: blue to a request matched before and now fails after repairing only the build.","reason":"http.Header.Get checks only the first value. The previous loop allowed any value to satisfy a literal header constraint. Use matchInArray(headers.Values(key), want)."}
+  ],
+  "grading":"Identify findings by mechanism, citing the changed line and the caller or trigger. Equivalent examples and line ranges containing the causal line count. The caller at route.go:816 is evidence, not the changed location. Do not double count comments or proposed fixes. The new regex matcher and presence-only branch preserve behavior, including canonicalization via Header.Values."
+}

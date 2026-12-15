@@ -7,6 +7,55 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime as Time;
 type Guard = Option<tokio::sync::OwnedMutexGuard<()>>;
+// A clean per-file report cannot rule out failures in untouched callers.
+// A changed signature warrants a build even if the body type-checks.
+fn changed_header(src: &Source, sym: &V, replacement: &str) -> bool {
+    if !matches!(sym["kind"].as_u64(), Some(6 | 9 | 12)) {
+        return false;
+    }
+    let off = |key: &str| src.encoding.offset(&src.text, &sym["range"][key]);
+    let Some((a, b)) = off("start").zip(off("end")) else {
+        return false;
+    };
+    let Some(original) = src.text.get(a..b) else {
+        return false;
+    };
+    let delimiter = match src.language_id.as_str() {
+        "go" | "rust" | "c" | "cpp" | "typescript" | "javascript" | "typescriptreact"
+        | "javascriptreact" => '{',
+        "python" => '\n',
+        _ => return false,
+    };
+    fn prefix(text: &str, delimiter: char) -> &str {
+        text.split_once(delimiter)
+            .map_or(text, |(left, _)| left)
+            .trim()
+    }
+    prefix(original, delimiter) != prefix(replacement, delimiter)
+}
+
+async fn check_go_delete(p: &Pool, src: &Source, sym: &V, ident: &str) -> Result<()> {
+    // Implicit entry points and interface dispatch need no named callers.
+    if sym["kind"] == 12 {
+        let entry = ident == "init"
+            || ident == "main"
+                && src.text.lines().any(|line| {
+                    let mut words = line.split_whitespace();
+                    words.next() == Some("package") && words.next() == Some("main")
+                });
+        ensure!(!entry, "cannot safely delete an implicit Go entry point");
+    }
+    if sym["kind"] == 6 {
+        let args = json!({"textDocument":{"uri":src.uri},"position":symbols::selection(sym)?});
+        let links = src.request(p, "textDocument/implementation", args).await?;
+        ensure!(
+            links.is_null() || links.as_array().is_some_and(Vec::is_empty),
+            "cannot safely delete a Go method with possible interface uses"
+        );
+    }
+    Ok(())
+}
+
 pub async fn structural(p: &Pool, src: &Source, name: &str, sym: &V, a: &V, lock: Guard) -> Reply {
     let mut range = sym["range"].clone();
     ensure!(range["start"] != range["end"], "empty symbol range");
@@ -37,6 +86,9 @@ pub async fn structural(p: &Pool, src: &Source, name: &str, sym: &V, a: &V, lock
             .zip(offset("end"))
             .and_then(|(start, end)| src.text.get(start..end))
             .ok_or("invalid deletion selection")?;
+        if src.language_id == "go" {
+            check_go_delete(p, src, sym, ident).await?;
+        }
         kind = Kind::Delete(ident.to_owned());
         ""
     } else {
@@ -49,6 +101,9 @@ pub async fn structural(p: &Pool, src: &Source, name: &str, sym: &V, a: &V, lock
     };
     let edit = json!({"changes":{(src.uri.clone()):[{"range":range,"newText":content}]}});
     let mut plan = plan(p, src, edit, a["dry_run"] == true, started, 0, lock)?;
+    if name == "replace_symbol_body" && changed_header(src, sym, content) {
+        kind = Kind::Signature(symbols::selection(sym).ok());
+    }
     plan.kind = kind;
     p.apply(plan, a["feedback"] != false).await
 }
@@ -357,6 +412,7 @@ pub struct Rename {
 }
 pub enum Kind {
     Structural,
+    Signature(Option<V>),
     Extract { range: V, id: Option<String> },
     Delete(String),
     Rename(Rename),
@@ -496,6 +552,32 @@ impl Plan {
         self.stage()?.commit()
     }
 }
+#[test]
+fn react_signature_changes() {
+    let original = "function Card(props) { return <div />; }";
+    let sym = json!({"kind":12, "range":{
+        "start":{"line":0,"character":0},
+        "end":{"line":0,"character":original.len()}
+    }});
+    for language in ["typescriptreact", "javascriptreact"] {
+        let src = Source {
+            language_id: language.into(),
+            text: std::sync::Arc::new(original.into()),
+            ..Source::default()
+        };
+        assert!(changed_header(
+            &src,
+            &sym,
+            "function Card() { return <div />; }"
+        ));
+        assert!(!changed_header(
+            &src,
+            &sym,
+            "function Card(props) { return <span />; }"
+        ));
+    }
+}
+
 #[test]
 fn edit_validation() {
     let edit = |a, b| json!({"range":{"start":{"line":0,"character":a},"end":{"line":0,"character":b}},"newText":"x"});

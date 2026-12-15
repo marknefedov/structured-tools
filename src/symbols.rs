@@ -30,12 +30,69 @@ fn matches(s: &V, q: &str) -> bool {
         None => path == q || path.ends_with(&format!("/{q}")),
     }
 }
-pub fn resolve(list: &V, target: &str) -> Reply {
-    resolve_rows(&rows(list), target)
+// Servers may put a qualifier in the symbol name itself, e.g. clangd's
+// "Foo::bar" or gopls's "(Foo).Bar", instead of returning nested symbols.
+pub(crate) fn leaf(name: &str) -> &str {
+    let last = name.rsplit('/').next().unwrap_or(name);
+    let last = last.rsplit("::").next().unwrap_or(last);
+    last.rsplit_once(").").map_or(last, |(_, method)| method)
 }
-pub(crate) fn resolve_rows(list: &[V], target: &str) -> Reply {
-    let matches = list.iter().filter(|s| matches(s, target)).take(10);
-    let hits: Vec<_> = matches.collect();
+
+// Normalize the common gopls spellings (T).M and (*T[P]).M for
+// read-only Type/Method queries. A leading slash always means exact.
+fn receiver_method(name: &str, target: &str) -> bool {
+    let Some((owner, method)) = target.split_once('/') else {
+        return false;
+    };
+    let Some((recv, member)) = name.strip_prefix('(').and_then(|n| n.split_once(").")) else {
+        return false;
+    };
+    let recv = recv.strip_prefix('*').unwrap_or(recv);
+    let bare = recv.split_once('[').map_or(recv, |(t, _)| t);
+    !owner.is_empty() && (owner == bare || owner == recv) && method == member
+}
+
+pub(crate) fn resolve_rows(list: &[V], target: &str, allow_short: bool) -> Reply {
+    let mut hits: Vec<_> = list
+        .iter()
+        .filter(|s| {
+            matches(s, target)
+                || (allow_short
+                    && s["name"]
+                        .as_str()
+                        .is_some_and(|name| receiver_method(name, target)))
+        })
+        .take(10)
+        .collect();
+    // gopls can nest an interface method under I/Run while spelling
+    // the implementation (*T).Run. A suffix alone must not hide that body.
+    if allow_short && !target.contains('/') && !hits.iter().any(|row| row["name_path"] == target) {
+        hits.extend(
+            list.iter()
+                .filter(|s| {
+                    s["name"]
+                        .as_str()
+                        .is_some_and(|name| name != target && leaf(name) == target)
+                })
+                .take(10 - hits.len()),
+        );
+    }
+    // Accept Type.Method only as a fallback for a gopls receiver. Preserve
+    // literal dotted names and check the same conflicts as Type/Method.
+    if allow_short
+        && hits.is_empty()
+        && !target.contains('/')
+        && let Some((owner, method)) = target.rsplit_once('.')
+    {
+        let path = format!("{owner}/{method}");
+        if list.iter().any(|row| {
+            row["name"]
+                .as_str()
+                .is_some_and(|name| receiver_method(name, &path))
+        }) {
+            return resolve_rows(list, &path, true);
+        }
+    }
     if hits.len() > 1 {
         let path = |s: &&V| format!("/{}", s["name_path"].as_str().unwrap());
         let names = hits.iter().map(path).collect::<Vec<_>>().join(", ");
@@ -213,23 +270,44 @@ pub fn compact_incoming_calls(root: &Path, hierarchy: &V) -> Reply {
         [] => return Err("no call hierarchy target. Try referencing_symbols".into()),
         _ => return Err("multiple call hierarchy targets. Use full format".into()),
     };
-    compact_callers(root, &target["incoming"])
+    Ok(compact_callers(root, &target["incoming"])?.0)
 }
-pub(crate) fn compact_callers(root: &Path, incoming: &V) -> Reply {
+// A repeated range is common with multiple server targets. Only distinct
+// start columns on the same line count as separate positions.
+pub(crate) fn compact_callers(root: &Path, incoming: &V) -> Result<(V, V)> {
     let callers = incoming
         .as_array()
         .ok_or("no incoming call data. Try referencing_symbols")?;
-    let mut files = BTreeMap::<String, BTreeSet<u64>>::new();
+    let mut files = BTreeMap::<String, BTreeSet<(u64, Option<u64>)>>::new();
     for caller in callers {
         let uri = string(&caller["from"], "uri")?;
         let ranges = items(&caller["fromRanges"]);
         ensure!(!ranges.is_empty(), "missing call ranges. Use full format");
         let lines = files.entry(display_path(root, uri)).or_default();
         for range in ranges {
-            lines.insert(display_line(range)?);
+            lines.insert((display_line(range)?, range["start"]["character"].as_u64()));
         }
     }
-    Ok(serde_json::to_value(files)?)
+    let mut calls = json!({});
+    let mut multiple = json!({});
+    for (file, positions) in files {
+        let mut lines = Vec::new();
+        let mut columns = 0;
+        for (line, column) in positions {
+            if lines.last() != Some(&line) {
+                lines.push(line);
+                columns = 0;
+            }
+            if column.is_some() {
+                columns += 1;
+                if columns > 1 {
+                    multiple[&file][line.to_string()] = json!(columns);
+                }
+            }
+        }
+        calls[file] = json!(lines);
+    }
+    Ok((calls, multiple))
 }
 /// Accept both Location and LocationLink. Keep a null result distinct
 /// from an explicit empty list of locations.
@@ -253,6 +331,200 @@ pub fn compact_locations(root: &Path, data: &V) -> Reply {
             .insert(display_line(range)?);
     }
     Ok(serde_json::to_value(files)?)
+}
+
+// Group by location before touching disk. A value reference is as important
+// as a call during a migration. Avoid loading an outline for every use.
+pub async fn reference_rows(
+    pool: &Pool,
+    src: &Source,
+    mut data: V,
+    format: &str,
+    scope: Option<&crate::calls::Options>,
+    declaration: Option<&V>,
+) -> Reply {
+    if data.is_null() {
+        return Ok(V::Null);
+    }
+    let accepts = |uri: &str| scope.is_none_or(|o| o.accepts(&display_path(&pool.root, uri)));
+    if matches!(format, "compact" | "full") {
+        if scope.is_some() {
+            let rows = data.as_array_mut().ok_or("invalid reference list")?;
+            let mut keep = HashMap::new();
+            for row in rows.iter() {
+                let raw = string(row, "uri")?;
+                keep.entry(raw.to_owned())
+                    .or_insert_with(|| accepts(&uri_key(raw)));
+            }
+            rows.retain(|row| keep[row["uri"].as_str().unwrap()]);
+        }
+        return Ok(data);
+    }
+    let mut files = BTreeMap::<String, BTreeMap<u64, BTreeSet<u64>>>::new();
+    // Decode alternate URI spellings once per file, never per occurrence.
+    let mut keys = HashMap::new();
+    for row in data.as_array().ok_or("invalid reference list")? {
+        let raw = string(row, "uri")?;
+        let Some(uri) = keys.entry(raw).or_insert_with(|| {
+            let uri = uri_key(raw);
+            accepts(&uri).then_some(uri)
+        }) else {
+            continue;
+        };
+        if *uri == src.uri && declaration == Some(&row["range"]) {
+            continue;
+        }
+        let (line, col) = coord(&row["range"]["start"]).ok_or("missing reference position")?;
+        files
+            .entry(uri.clone())
+            .or_default()
+            .entry(line)
+            .or_default()
+            .insert(col);
+    }
+    if format == "occurrences" {
+        let mut result = json!({});
+        for (uri, lines) in files {
+            let mut numbers = vec![];
+            for (line, cols) in lines {
+                let n = line.checked_add(1).ok_or("invalid reference line")?;
+                numbers.extend(std::iter::repeat_n(n, cols.len()));
+            }
+            result[display_path(&pool.root, &uri)] = json!(numbers);
+        }
+        return Ok(result);
+    }
+    let usage = matches!(format, "usage" | "usage_source");
+    let mut result = if usage {
+        json!({"call_like":{},"other":{}})
+    } else {
+        json!({"sites":{}})
+    };
+    let mut sample = crate::impact::Sample::default();
+    let mut omitted = 0;
+    let mut remaining = 120;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = src.deadline.map_or(deadline, |end| end.min(deadline));
+    for (i, (uri, lines)) in files.into_iter().enumerate() {
+        let count = lines.len();
+        if remaining == 0 || i >= 48 || std::time::Instant::now() >= deadline {
+            omitted += count;
+            continue;
+        }
+        let source = if uri == src.uri {
+            Some(src.clone())
+        } else if let Ok(path) = uri_path(&pool.root, &uri) {
+            let time = deadline.saturating_duration_since(std::time::Instant::now());
+            tokio::time::timeout(time, pool.source_in_group(&path, src.group))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+        let Some(source) = source.filter(|s| s.revision == src.revision) else {
+            omitted += count;
+            continue;
+        };
+        let mut rows = vec![];
+        let (mut calls, mut other) = (vec![], vec![]);
+        let mut seen = 0;
+        let path = display_path(&pool.root, &uri);
+        let mut iter = source.text.lines().enumerate();
+        while let Some((n, line)) = iter.next() {
+            if seen == remaining || seen == count {
+                break;
+            }
+            if let Some(cols) = lines.get(&(n as u64))
+                && let Some(bytes) = site_columns(line, src.encoding, cols)
+            {
+                seen += 1;
+                if format == "impact" {
+                    sample.add(
+                        &path,
+                        n + 1,
+                        line,
+                        bytes[0],
+                        iter.clone().map(|(_, line)| line),
+                    );
+                } else if usage {
+                    let before = other.len();
+                    for byte in bytes {
+                        if call_like(&line[byte - 1..]) {
+                            calls.push(n + 1);
+                        } else {
+                            other.push(n + 1);
+                        }
+                    }
+                    if format == "usage_source" && before != other.len() {
+                        rows.push(json!([n + 1, line]));
+                    }
+                } else {
+                    rows.push(json!([n + 1, bytes, line]));
+                }
+            }
+        }
+        omitted += count - seen;
+        remaining -= seen;
+        if !rows.is_empty() {
+            let key = if usage { "other_sites" } else { "sites" };
+            result[key][&path] = V::Array(rows);
+        }
+        if !calls.is_empty() {
+            result["call_like"][&path] = json!(calls);
+        }
+        if !other.is_empty() {
+            result["other"][&path] = json!(other);
+        }
+    }
+    if format == "impact" {
+        return Ok(sample.finish(omitted));
+    }
+    if omitted != 0 {
+        result["omitted"] = json!(omitted);
+    }
+    Ok(result)
+}
+
+// This is a spelling hint at the precise reference column, not a parser.
+// Keep every other position available for generic calls, macros and callbacks.
+fn call_like(tail: &str) -> bool {
+    let rest = tail.trim_start_matches(|c: char| c == '_' || c == '$' || c.is_alphanumeric());
+    rest.len() < tail.len() && rest.trim_start().starts_with('(')
+}
+
+#[test]
+fn usage_at_reference_column() {
+    assert!(call_like("do_2 (a)"));
+    assert!(!call_like("f, x.f()"));
+    assert!(!call_like("f<T>()"));
+    assert!(!call_like("(*T).f"));
+}
+
+fn site_columns(
+    line: &str,
+    encoding: PositionEncoding,
+    cols: &BTreeSet<u64>,
+) -> Option<Vec<usize>> {
+    if line.len() > 512 || cols.len() > 64 {
+        return None;
+    }
+    cols.iter()
+        .map(|col| {
+            let start = json!({"line":0,"character":col});
+            let off = encoding.offset(line, &start)?;
+            // Reject stale positions including columns past the end of the line.
+            (off < line.len()).then_some(off + 1)
+        })
+        .collect()
+}
+
+#[test]
+fn utf16_reference_columns() {
+    let locate = |cols| site_columns("🦀f(f)", PositionEncoding::Utf16, &cols);
+    assert_eq!(locate(BTreeSet::from([2, 4])), Some(vec![5, 7]));
+    assert_eq!(locate(BTreeSet::from([1])), None);
+    assert_eq!(locate(BTreeSet::from([80])), None);
 }
 
 pub fn compact_references(root: &Path, references: &V) -> Reply {
@@ -294,6 +566,19 @@ pub async fn enclosing(pool: &Pool, src: &Source, position: &V, locations: V) ->
     }
     Ok(V::Array(result))
 }
+#[test]
+fn distinct_call_positions() {
+    let range = |column| json!({"start":{"line":8,"character":column}});
+    let from = json!({"uri":"untitled:other"});
+    let input = json!([
+        {"from":from,"fromRanges":[range(10),range(2),range(2)]},
+        {"from":from,"fromRanges":[range(10),range(17),{"start":{"line":8}},{"start":{"line":10}}]}
+    ]);
+    let (lines, multiple) = compact_callers(Path::new("."), &input).unwrap();
+    assert_eq!(lines, json!({"untitled:other":[9,11]}));
+    assert_eq!(multiple, json!({"untitled:other":{"9":3}}));
+}
+
 #[test]
 fn compact_call_locations() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -356,10 +641,88 @@ fn compact_reference_locations() {
 #[test]
 fn paths_kinds_and_ranges() {
     let list = json!([{"name":"A","children":[{"name":"f"}]},{"name":"f"}]);
-    assert!(resolve(&list, "f").is_err() && resolve(&list, "/A/f").is_ok());
+    let list = rows(&list);
+    assert!(resolve_rows(&list, "f", true).is_err() && resolve_rows(&list, "/A/f", true).is_ok());
     assert_eq!(kind(&json!("Enum_Member")).unwrap(), 22);
     let r = |a, b| json!({"start":{"line":0,"character":a},"end":{"line":0,"character":b}});
     assert!(intersects(&r(0, 5), &r(5, 5)) && !intersects(&r(0, 5), &r(5, 10)));
     assert!(!intersects(&r(5, 2), &r(3, 4)));
     assert!(with_source("abc", PositionEncoding::Utf16, json!({"range":r(10,5)})).is_err());
+}
+
+#[test]
+fn receiver_paths_are_read_only() {
+    let list = rows(&json!([{"name":"(*Heap[T]).Delete"},{"name":"(Queue).Delete"}]));
+    for query in [
+        "Heap/Delete",
+        "Heap[T]/Delete",
+        "Heap.Delete",
+        "Heap[T].Delete",
+    ] {
+        assert_eq!(
+            resolve_rows(&list, query, true).unwrap()["name"],
+            "(*Heap[T]).Delete"
+        );
+        assert!(resolve_rows(&list, query, false).is_err());
+    }
+    assert!(resolve_rows(&list, "/Heap/Delete", true).is_err());
+    assert!(resolve_rows(&list, "/Heap.Delete", true).is_err());
+    assert_eq!(
+        resolve_rows(&list, "Queue/Delete", true).unwrap()["name"],
+        "(Queue).Delete"
+    );
+    assert!(resolve_rows(&list, "Delete", true).is_err());
+    let both =
+        rows(&json!([{"name":"Heap","children":[{"name":"Delete"}]},{"name":"(*Heap[T]).Delete"}]));
+    assert!(resolve_rows(&both, "Heap/Delete", true).is_err());
+    assert!(resolve_rows(&both, "Heap.Delete", true).is_err());
+    assert!(resolve_rows(&both, "/Heap/Delete", true).is_ok());
+}
+
+#[test]
+fn dotted_receiver_preserves_literal_names() {
+    let list = rows(&json!([{"name":"(Int).Add"},{"name":"Int.Add"}]));
+    assert_eq!(
+        resolve_rows(&list[..1], "Int.Add", true).unwrap()["name"],
+        "(Int).Add"
+    );
+    for name in ["Int.Add", "/Int.Add"] {
+        for read in [true, false] {
+            assert_eq!(resolve_rows(&list, name, read).unwrap()["name"], "Int.Add");
+        }
+    }
+    let nested = rows(&json!([{"name":"Int","children":[{"name":"Add"}]}]));
+    assert!(resolve_rows(&nested, "Int.Add", true).is_err());
+}
+
+#[test]
+fn short_reads_preserve_exact_and_ambiguous_names() {
+    let list = rows(
+        &json!([{"name":"N::Box::axis"},{"name":"Rect::axis"},{"name":"(T).Get"},{"name":"Get"}]),
+    );
+    assert_eq!(
+        resolve_rows(&list[..1], "axis", true).unwrap()["name"],
+        "N::Box::axis"
+    );
+    assert!(resolve_rows(&list[..1], "/axis", true).is_err());
+    assert!(resolve_rows(&list[..1], "axis", false).is_err());
+    assert!(
+        resolve_rows(&list, "axis", true)
+            .unwrap_err()
+            .to_string()
+            .contains("Rect::axis")
+    );
+    assert_eq!(resolve_rows(&list, "Get", true).unwrap()["name"], "Get");
+    let mixed = rows(&json!([{"name":"I","children":[{"name":"Get"}]},{"name":"(*T).Get"}]));
+    let err = resolve_rows(&mixed, "Get", true).unwrap_err().to_string();
+    assert!(err.contains("/I/Get") && err.contains("/(*T).Get"));
+    assert_eq!(resolve_rows(&mixed, "I/Get", true).unwrap()["name"], "Get");
+    assert_eq!(
+        resolve_rows(&mixed, "Get", false).unwrap()["name_path"],
+        "I/Get"
+    );
+    assert_eq!(
+        resolve_rows(&list[..3], "Get", true).unwrap()["name"],
+        "(T).Get"
+    );
 }

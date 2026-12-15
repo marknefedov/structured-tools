@@ -62,7 +62,7 @@ fn run_proxy(mut a: Vec<OsString>, f: impl FnOnce(&Path, &Path) -> Result<PathBu
     validate_init(&init)?;
     let mut conn = (|| -> Result<_> {
         let ws = select_workspace_root(&init["params"], &std::env::current_dir()?);
-        let root = lsp::discover_project_root(&ws, &[], registry::user_home().as_deref())?;
+        let root = lsp::discover_project_root(&ws, &[], registry::user_home().as_deref(), None)?;
         a.insert(0, f(&root, &ws)?.into_os_string());
         broker::socket(&root, &a)
     })()

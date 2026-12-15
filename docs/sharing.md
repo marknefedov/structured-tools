@@ -177,13 +177,14 @@ client's environment. One editor's shutdown detaches only that editor.
 When the last client disconnects, the broker shuts down the servers and
 removes its endpoint record once any grace period expires.
 
-After a successful project call other than `status`, an MCP client can
+After a successful project call other than `status`, a client can
 keep the broker available for reuse after disconnect. The default is
-120 seconds with `--agent` and zero otherwise. The latest outstanding
+120 seconds for `--agent`, 60 for the standalone `read`, `check`, `refs`
+and `calls` commands, and zero for standard MCP. The latest outstanding
 expiry applies. Editors and status-only connections cannot extend it.
 An individual idle server can expire sooner. To pick up configuration or
 environment changes, disconnect all clients and wait for expiry. For
-immediate shutdown, start each MCP client with
+immediate shutdown, start each client with
 `STRUCTURED_TOOLS_KEEP_WARM_SECS=0`.
 
 - **Local state.** The broker binds an ephemeral port on `127.0.0.1` and uses

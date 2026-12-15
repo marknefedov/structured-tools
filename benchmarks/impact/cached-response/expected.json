@@ -1,0 +1,36 @@
+{
+  "call_like": {
+    "extensions/typescript-language-features/src/languageFeatures/codeLens/baseCodeLensProvider.ts": [
+      53
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/documentSymbol.ts": [
+      50
+    ],
+    "extensions/typescript-language-features/src/languageFeatures/refactor.ts": [
+      582
+    ],
+    "extensions/typescript-language-features/src/test/unit/cachedResponse.test.ts": [
+      18,
+      19,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      40,
+      41,
+      42,
+      56,
+      57,
+      58,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80
+    ]
+  },
+  "other": {}
+}

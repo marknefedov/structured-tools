@@ -1,0 +1,112 @@
+diff --git a/mux.go b/mux.go
+index eaff897aeadeeef3b765993c64b428eee55186f4..b0d48af731deca6b50e3076e5019b909d73e05d8 100644
+--- a/mux.go
++++ b/mux.go
+@@ -563 +563 @@ func uniqueVars(s1, s2 []string) error {
+-func checkPairs(pairs ...string) (int, error) {
++func checkPairs(pairs []string) (int, error) {
+@@ -572 +572 @@ func checkPairs(pairs ...string) (int, error) {
+-// mapFromPairsToString converts variadic string parameters to a
++// mapFromPairsToString converts alternating keys and values to a
+@@ -574,2 +574,2 @@ func checkPairs(pairs ...string) (int, error) {
+-func mapFromPairsToString(pairs ...string) (map[string]string, error) {
+-	length, err := checkPairs(pairs...)
++func mapFromPairsToString(pairs []string) (map[string]string, error) {
++	length, err := checkPairs(pairs)
+@@ -586 +586 @@ func mapFromPairsToString(pairs ...string) (map[string]string, error) {
+-// mapFromPairsToRegex converts variadic string parameters to a
++// mapFromPairsToRegex converts alternating keys and values to a
+@@ -588,2 +588,2 @@ func mapFromPairsToString(pairs ...string) (map[string]string, error) {
+-func mapFromPairsToRegex(pairs ...string) (map[string]*regexp.Regexp, error) {
+-	length, err := checkPairs(pairs...)
++func mapFromPairsToRegex(pairs []string) (map[string]*regexp.Regexp, error) {
++	length, err := checkPairs(pairs)
+@@ -614,20 +614,6 @@ func matchInArray(arr []string, value string) bool {
+-// matchMapWithString returns true if the given key/value pairs exist in a given map.
+-func matchMapWithString(toCheck map[string]string, toMatch map[string][]string, canonicalKey bool) bool {
+-	for k, v := range toCheck {
+-		// Check if key exists.
+-		if canonicalKey {
+-			k = http.CanonicalHeaderKey(k)
+-		}
+-		if values := toMatch[k]; values == nil {
+-			return false
+-		} else if v != "" {
+-			// If value was defined as an empty string we only check that the
+-			// key exists. Otherwise we also check for equality.
+-			valueExists := false
+-			for _, value := range values {
+-				if v == value {
+-					valueExists = true
+-					break
+-				}
+-			}
+-			if !valueExists {
++// matchMapWithString matches literal header values or, for empty
++// constraints, checks for the presence of the header.
++func matchMapWithString(toCheck map[string]string, headers http.Header) bool {
++	for key, want := range toCheck {
++		if want == "" {
++			if headers.Values(key) == nil {
+@@ -635,0 +622,4 @@ func matchMapWithString(toCheck map[string]string, toMatch map[string][]string,
++			continue
++		}
++		if headers.Get(key) != want {
++			return false
+@@ -641,9 +631,5 @@ func matchMapWithString(toCheck map[string]string, toMatch map[string][]string,
+-// matchMapWithRegex returns true if the given key/value pairs exist in a given map compiled against
+-// the given regex
+-func matchMapWithRegex(toCheck map[string]*regexp.Regexp, toMatch map[string][]string, canonicalKey bool) bool {
+-	for k, v := range toCheck {
+-		// Check if key exists.
+-		if canonicalKey {
+-			k = http.CanonicalHeaderKey(k)
+-		}
+-		if values := toMatch[k]; values == nil {
++// matchMapWithRegex checks each header against its pattern.
++func matchMapWithRegex(toCheck map[string]*regexp.Regexp, headers http.Header) bool {
++	for key, pattern := range toCheck {
++		values := headers.Values(key)
++		if values == nil {
+@@ -651,12 +637,9 @@ func matchMapWithRegex(toCheck map[string]*regexp.Regexp, toMatch map[string][]s
+-		} else if v != nil {
+-			// If value was defined as an empty string we only check that the
+-			// key exists. Otherwise we also check for equality.
+-			valueExists := false
+-			for _, value := range values {
+-				if v.MatchString(value) {
+-					valueExists = true
+-					break
+-				}
+-			}
+-			if !valueExists {
+-				return false
++		}
++		if pattern == nil {
++			continue
++		}
++		matched := false
++		for _, value := range values {
++			if pattern.MatchString(value) {
++				matched = true
++				break
+@@ -664,0 +648,3 @@ func matchMapWithRegex(toCheck map[string]*regexp.Regexp, toMatch map[string][]s
++		if !matched {
++			return false
++		}
+diff --git a/route.go b/route.go
+index d10401e9af0b25b3010a1d2aeb61b8b782dd0aae..fa7daae138a48d0a10d44f52b09966f0b581bfd4 100644
+--- a/route.go
++++ b/route.go
+@@ -300 +300 @@ func (m headerMatcher) Match(r *http.Request, match *RouteMatch) bool {
+-	return matchMapWithString(m, r.Header, true)
++	return matchMapWithString(m, r.Header)
+@@ -315 +315 @@ func (r *Route) Headers(pairs ...string) *Route {
+-		headers, r.err = mapFromPairsToString(pairs...)
++		headers, r.err = mapFromPairsToString(pairs)
+@@ -325 +325 @@ func (m headerRegexMatcher) Match(r *http.Request, match *RouteMatch) bool {
+-	return matchMapWithRegex(m, r.Header, true)
++	return matchMapWithRegex(m, r.Header)
+@@ -341 +341 @@ func (r *Route) HeadersRegexp(pairs ...string) *Route {
+-		headers, r.err = mapFromPairsToRegex(pairs...)
++		headers, r.err = mapFromPairsToRegex(pairs)

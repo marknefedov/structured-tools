@@ -22,6 +22,12 @@ func total(price int, qty int) int {
 }
 
 func checkout(p, n int) int { return total(p, n) }
+
+var ready bool
+func init() { ready = true }
+type Badge struct { N int }
+func (b Badge) String() string { return "badge" }
+func (b Badge) unused() {}
 """
 RUST = """pub fn total(price: i32, qty: i32) -> i32 {
     let mut amount = price * qty;
@@ -44,7 +50,8 @@ def fixture(root, lang):
             for p, n, want in CASES
         )
         (root / "cart_test.go").write_text(
-            'package cart\nimport "testing"\nfunc TestTotal(t *testing.T) {\n'
+            'package cart\nimport ("testing";"fmt")\nfunc TestTotal(t *testing.T) {\n'
+            'if !ready || fmt.Sprint(Badge{7}) != "badge" { t.Fatal("implicit use broken") }\n'
             + checks
             + "}\n"
         )
@@ -79,7 +86,9 @@ def client(proc, root, server, path):
     rpc(proc, "notifications/initialized", {})
 
     def call(tool, **kwargs):
-        params = dict(path=path, root=str(root), server=server, **kwargs)
+        params = dict(
+            path=kwargs.pop("path", path), root=str(root), server=server, **kwargs
+        )
         reply = rpc(proc, "tools/call", {"name": tool, "arguments": params})
         text = reply["content"][0]["text"]
         if reply.get("isError"):
@@ -87,6 +96,37 @@ def client(proc, root, server, path):
         return json.loads(text)
 
     return call
+
+
+def go_guards(call, root, command):
+    for name, reason in [("init", "entry point"), ("(Badge).String", "interface")]:
+        try:
+            call("safe_delete_symbol", name=name, dry_run=True)
+        except ValueError as exc:
+            if reason not in str(exc):
+                raise
+        else:
+            raise RuntimeError(f"Would delete implicit use of {name}")
+    call("safe_delete_symbol", name="(Badge).unused", dry_run=True)
+    # The body still compiles, but the test file now calls the wrong signature.
+    original = call("read_symbol", name="checkout")["source"]
+    changed = original.replace("n int", "n, extra int")
+    result = call("replace_symbol_body", name="checkout", content=changed)
+    if not result.get("feedback", {}).get("check_callers"):
+        raise RuntimeError(f"No caller warning: {result}")
+    errors = result["feedback"].get("callers", {}).get("new", [])
+    if not any("cart_test.go:" in e and "not enough arguments" in e for e in errors):
+        raise RuntimeError(f"No diagnostic for broken caller: {result}")
+    run = subprocess.run(
+        command, cwd=root, capture_output=True, text=True, timeout=120, check=False
+    )
+    if (
+        not run.returncode
+        or "not enough arguments in call to checkout" not in run.stderr
+    ):
+        raise RuntimeError(f"Missing compiler failure in caller: {run.stderr}")
+    call("replace_symbol_body", name="checkout", content=original)
+    subprocess.run(command, cwd=root, check=True, timeout=120)
 
 
 def exercise(proc, root, lang, server, path, original, command):
@@ -110,6 +150,7 @@ def exercise(proc, root, lang, server, path, original, command):
         time.sleep(0.5)
 
     if lang == "go":
+        go_guards(call, root, command)
         file.write_text(original.replace("amount + 5", '"bad"'))
         errors = inspect()["diagnostics"]
         if not isinstance(errors, list) or not any(

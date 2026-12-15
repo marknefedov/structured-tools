@@ -1,0 +1,86 @@
+{
+  "url": "https://github.com/reduxjs/reselect.git",
+  "commit": "8911ef76eece985ba425c3234ac0bdc903b9b0e5",
+  "cases": [
+    {
+      "file": "src/lruMemoize.ts",
+      "symbol": "createCacheKeyComparator",
+      "before": "    if (prev === null || next === null || prev.length !== next.length) {\n      return false\n    }\n\n    // Do this in a for loop (and not a `forEach` or an `every`) so we can determine equality as fast as possible.\n    const { length } = prev\n    for (let i = 0; i < length; i++) {\n      if (!equalityCheck(prev[i], next[i])) {\n        return false\n      }\n    }\n\n    return true",
+      "after": "    if (prev === null || next === null) return false\n    if (prev.length !== next.length) return false\n\n    let i = 0\n    const length = prev.length\n    while (i < length && equalityCheck(prev[i], next[i])) {\n      i++\n    }\n    return i === length",
+      "bug": false,
+      "reason": "Both cache implementations pass arguments objects. The loop still compares only equal arities in index order, stops on the first mismatch, and considers two empty calls equal."
+    },
+    {
+      "file": "src/utils.ts",
+      "symbol": "getDependencies",
+      "before": "  return dependencies as SelectorArray",
+      "after": "  // Keep the first occurrence of each input in declaration order.\n  return Array.from(new Set(dependencies)) as SelectorArray",
+      "bug": true,
+      "reason": "createStructuredSelector may use the same selector for two keys. Deduplication loses one argument, so the reducer can omit the second key or bind it to a later input."
+    },
+    {
+      "file": "src/lruMemoize.ts",
+      "symbol": "createLruCache",
+      "before": "        entries.splice(cacheIndex, 1)\n        entries.unshift(entry)",
+      "after": "        entries[cacheIndex] = entries[0]\n        entries[0] = entry",
+      "bug": true,
+      "reason": "At capacity three, access A, B, C, A then insert D. Swapping the ends moves C behind B, so D evicts C instead of B. A repeat lookup for C recomputes and loses object identity."
+    },
+    {
+      "file": "src/utils.ts",
+      "symbol": "collectInputSelectorResults",
+      "before": "  const inputSelectorResults = []\n  const { length } = dependencies\n  for (let i = 0; i < length; i++) {\n    // @ts-ignore\n    // apply arguments instead of spreading and mutate a local list of params for performance.\n    inputSelectorResults.push(dependencies[i].apply(null, inputSelectorArgs))\n  }",
+      "after": "  const { length } = dependencies\n  const inputSelectorResults = new Array(length)\n  for (let i = 0; i < length; i++) {\n    // @ts-ignore\n    inputSelectorResults[i] = dependencies[i].apply(null, inputSelectorArgs)\n  }",
+      "bug": false,
+      "reason": "The development stability probe gets the same positional results and full original arguments as the inlined first pass. The output array remains fresh for each call."
+    },
+    {
+      "file": "src/lruMemoize.ts",
+      "symbol": "createSingletonCache",
+      "before": "      entry = { key, value }",
+      "after": "      if (entry === undefined) {\n        entry = { key, value }\n      } else {\n        entry.key = key\n        entry.value = value\n      }",
+      "bug": true,
+      "reason": "findMatchingEntry retains the entry across a call to resultEqualityCheck. If the callback reenters the memoizer with another key, the nested put now overwrites that retained entry. A successful outer match can return the nested result."
+    },
+    {
+      "file": "src/createSelectorCreator.ts",
+      "symbol": "createSelectorCreator",
+      "before": "    const finalArgsMemoizeOptions = ensureIsArray(argsMemoizeOptions)",
+      "after": "    const finalArgsMemoizeOptions =\n      argsMemoize === memoize && combinedOptions.argsMemoizeOptions === undefined\n        ? finalMemoizeOptions\n        : ensureIsArray(argsMemoizeOptions)",
+      "bug": true,
+      "reason": "Even with the same lruMemoize implementation, the outer cache receives state and the inner cache receives extracted inputs. Reusing an input comparator on state can return a stale result when two states have different row IDs but no top-level ID."
+    },
+    {
+      "file": "src/createStructuredSelector.ts",
+      "symbol": "createStructuredSelector",
+      "before": "          return inputSelectorResults.reduce((composition, value, index) => {\n            composition[inputSelectorKeys[index]] = value\n            return composition\n          }, {})",
+      "after": "          const composition: Record<string, any> = {}\n          for (let i = 0; i < inputSelectorResults.length; i++) {\n            composition[inputSelectorKeys[i]] = inputSelectorResults[i]\n          }\n          return composition",
+      "bug": false,
+      "reason": "Rest arguments form a dense array. The loop and reducer each build a fresh object and assign every positional value to the corresponding key, including repeated selector functions."
+    },
+    {
+      "file": "src/weakMapMemoize.ts",
+      "symbol": "weakMapMemoize",
+      "before": "          primitiveCache.set(arg, cacheNode)\n          insertionCount++",
+      "after": "          primitiveCache.set(arg, cacheNode)\n          // Count completed keys rather than intermediate paths.\n          if (i === length - 1) insertionCount++",
+      "bug": true,
+      "reason": "For (number, object) calls the primitive map is never at the last argument. Its insertions no longer rotate generations, so maxSize can retain every numeric key and return an old object after it should have been evicted."
+    },
+    {
+      "file": "src/devModeChecks/inputStabilityCheck.ts",
+      "symbol": "runInputStabilityCheck",
+      "before": "  const areInputSelectorResultsEqual =\n    createAnEmptyObject.apply(null, inputSelectorResults) ===\n    createAnEmptyObject.apply(null, inputSelectorResultsCopy)\n  if (!areInputSelectorResultsEqual) {",
+      "after": "  const firstProbe = createAnEmptyObject.apply(null, inputSelectorResults)\n  const secondProbe = createAnEmptyObject.apply(null, inputSelectorResultsCopy)\n  if (firstProbe !== secondProbe) {",
+      "bug": false,
+      "reason": "The same memoized probe runs twice in the same order. Strict inequality is the exact negation of the previous strict equality check, preserving warning behavior."
+    },
+    {
+      "file": "src/lruMemoize.ts",
+      "symbol": "lruMemoize",
+      "before": "      ? equalityCheckOrOptions\n      : { equalityCheck: equalityCheckOrOptions }",
+      "after": "      ? { ...equalityCheckOrOptions }\n      : { equalityCheck: equalityCheckOrOptions }",
+      "bug": true,
+      "reason": "The previous destructuring reads inherited option properties. A class instance with an equalityCheck method loses its prototype method when spread, causing cache misses for value-equal inputs through createSelector."
+    }
+  ]
+}
