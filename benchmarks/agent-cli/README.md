@@ -90,6 +90,34 @@ Go and TypeScript compiler identities and compare exact source bytes.
 The other cases check behavior and, for extractions, structure. A focused
 pass cannot rule out unrelated regressions.
 
+## Replay a migration
+
+The following checks the Go migration without an agent. Set `st` to the
+absolute path to the executable. This command sequence edits only the
+newly prepared disposable checkout. Preview each rename before applying.
+
+```bash
+set -e
+work=$(mktemp -d)
+python3 case.py prepare gn1 "$work/apd" --sources "$sources"
+(
+  cd "$work/apd"
+  for args in 'bigint.go BigInt/Sign Polarity' 'decimal.go Decimal/Sign Signum' 'bigint.go BigInt/QuoRem DivideRem'
+  do
+    read -r file name new <<< "$args"
+    "$st" rename "$file" "$name" "$new" --keep-comments
+    "$st" rename "$file" "$name" "$new" --keep-comments --apply
+  done
+  git diff --check
+)
+python3 case.py grade gn1 "$work/apd"
+```
+
+With gopls 0.25.0 the three previews selected 33, 15 and 12 code sites.
+The filter skipped two, one and two comment edits respectively. Without
+the flag gopls also rewrote `(big.Int).Sign` and `(big.Int).QuoRem` in
+documentation examples. The default review flagged both lines.
+
 ## Replay the commands
 
 The [query list](queries.json) retains one duplicate from the earlier

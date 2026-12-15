@@ -38,6 +38,13 @@ unrelated `big.Int` examples changed by gopls. The final edits passed
 the exact comparison. In VS Code the revised agents also completed a
 139-site migration across 27 files, with mixed text savings across budgets.
 
+After the agent trials, a [direct replay](../benchmarks/agent-cli/README.md#replay-a-migration)
+with `--keep-comments` passed the apd check with all 60 code edits across
+nine files. It skipped five proposed comment edits, including both
+unrelated method examples. The default gopls plan required cleanup.
+The VS Code replay passed on the first attempt. These are command checks,
+so they carry no additional agent scores.
+
 Supplemental Go and Click checks passed on 30 of 36 patches after a chi
 retry for a localhost connection refusal. All six Click feature patches
 failed two existing exact-dictionary assertions. The task required adding
@@ -48,7 +55,7 @@ only. See [prompts, graders, pins and measurements](../benchmarks/agent-cli/READ
 ### Reading and verifying
 
 We replayed [39 earlier lookups](../benchmarks/agent-cli/reads.csv)
-(38 distinct) on the final Linux build. The median of three timings per
+(38 distinct) on the Linux release build of `43a7353`. The median of three timings per
 query, then the median across queries, was **4.32 ms** for `peek` and
 **10.06 ms** for the previous `read` with warm reuse enabled. All requests
 exited successfully. One file drew a partial-parse warning. Default

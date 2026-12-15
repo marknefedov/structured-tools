@@ -461,7 +461,7 @@ These are CLI entry points. They add no tools to the MCP catalog.
   A partial parse prints a warning. Ambiguous, missing or broken requests
   exit nonzero even if other bodies were available. Use `read` for the
   server's view. Syntax ranges are never edit targets.
-- `rename FILE NAME NEW [--apply] [--full]` uses the MCP rename checks.
+- `rename FILE NAME NEW [--apply] [--keep-comments] [--full]` uses the MCP rename checks.
   Prefer the exact path from `read`. For Go, `Type/Method` and `Type.Method`
   can resolve an unambiguous receiver before the server rechecks the exact
   target. The default preview returns file and edit counts and up to four
@@ -470,6 +470,11 @@ These are CLI entry points. They add no tools to the MCP catalog.
   Compact output samples up to four lines each for `remaining` and
   `possible_cfg`. The corresponding `_omitted` counts describe this sampling.
   The underlying scan can still be partial or truncated with `--full`.
+  With gopls, `--keep-comments` validates the complete plan and removes
+  replacements inside parsed Go comments. It requires whole identifier
+  replacements in parseable Go files up to 4 MiB each. It refuses ambiguous
+  ranges and an empty result. Check `review.skipped_comment_edits` and
+  update stale documentation separately. Repeat the flag on apply.
 - `verify -- COMMAND [ARG...]` directly executes the given program and
   arguments. Standard output and standard error share a pipe. The summary
   samples up to three hints on success or up to six likely error lines and

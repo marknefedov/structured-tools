@@ -177,6 +177,10 @@ git diff
 structured-tools verify -- go test ./...
 ```
 
+For Go migrations that must preserve every comment byte, add
+`--keep-comments` to **both** preview and apply. This leaves even the
+old name in declaration comments. Review documentation separately.
+
 See [command limits and review hints](docs/mcp.md#shell-commands).
 
 ## Choosing a workflow

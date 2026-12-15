@@ -30,7 +30,8 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
     #[cfg(not(unix))]
     fs::create_dir_all(&dir)?;
     let mut h = std::hash::DefaultHasher::new();
-    std::hash::Hash::hash(&(root, VERSION, 11), &mut h);
+    // Older brokers would silently ignore the Go comment preservation option.
+    std::hash::Hash::hash(&(root, VERSION, 12), &mut h);
     Ok(dir.join(format!("{:016x}.addr", std::hash::Hasher::finish(&h))))
 }
 fn connect(path: &Path) -> Result<TcpStream> {

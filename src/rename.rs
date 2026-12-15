@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::Path;
 
-const USAGE: &str = "usage: structured-tools rename FILE NAME NEW [--apply] [--full]";
+const USAGE: &str =
+    "usage: structured-tools rename FILE NAME NEW [--apply] [--keep-comments] [--full]";
 const SAMPLE: usize = 4;
 
 fn request(args: &[&str]) -> Result<(Value, bool)> {
@@ -17,11 +18,12 @@ fn request(args: &[&str]) -> Result<(Value, bool)> {
             .all(|s| !s.starts_with('-') && !s.trim().is_empty()),
         "{USAGE}"
     );
-    let (mut apply, mut full) = (false, false);
+    let (mut apply, mut full, mut keep) = (false, false, false);
     for option in options {
         match *option {
             "--apply" if !apply => apply = true,
             "--full" if !full => full = true,
+            "--keep-comments" if !keep && path.ends_with(".go") => keep = true,
             _ => return Err(USAGE.into()),
         }
     }
@@ -29,6 +31,9 @@ fn request(args: &[&str]) -> Result<(Value, bool)> {
         "name": if apply { "rename_symbol" } else { "rename_preview" },
         "arguments": {"path":path, "name":name, "new_name":new}
     });
+    if keep {
+        params["arguments"]["_keep_comments"] = json!(true);
+    }
     if apply && full {
         params["arguments"]["format"] = json!("full");
     }
@@ -109,7 +114,7 @@ pub fn cli(args: &[OsString]) -> Result<()> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
     if matches!(args.as_slice(), ["-h" | "--help"]) {
         println!(
-            "{USAGE}\nPreview by default. Use the exact symbol or parent/child name from read. Go also accepts Type/Method. --apply requests a fresh rename. Preview sites use project-relative paths and one-based lines. --full shows the complete plan or changed files and all available review hints. Inspect remaining matches, gaps and the diff. Run tests."
+            "{USAGE}\nPreview by default. Use the exact symbol or parent/child name from read. Go also accepts Type/Method. Use --keep-comments with gopls to leave all comments unchanged, including doc headers. --apply requests a fresh rename. Preview sites use project-relative paths and one-based lines. --full shows the complete plan or changed files and all available review hints. Inspect remaining matches, gaps and the diff. Run tests."
         );
         return Ok(());
     }
@@ -173,6 +178,11 @@ mod tests {
             json!({"name":"rename_preview","arguments":{"path":"a.go","name":"(*Int).Add","new_name":"Sum"}})
         );
         assert!(!full);
+        assert_eq!(
+            request(&["a.go", "N/F", "G", "--keep-comments"]).unwrap().0["arguments"]["_keep_comments"],
+            true
+        );
+        assert!(request(&["a.rs", "f", "g", "--keep-comments"]).is_err());
         args.push("--full");
         assert_eq!(request(&args).unwrap().0, p);
         args.push("--apply");
