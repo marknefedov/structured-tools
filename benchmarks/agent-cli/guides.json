@@ -1,0 +1,5 @@
+{
+  "prototype": "Optional: st peek FILE [NAME...] for fast outlines or bodies (Class/method, --match TEXT filters outline). st verify -- COMMAND... condenses tests. st refs FILE NAME --source. st rename FILE NAME NEW --apply uses exact server names. Check the diff.",
+  "incumbent": "Optional: st read FILE [NAME...] for outlines or bodies (Class/method, --match TEXT filters outline). st check FILE... reports diagnostics. st refs FILE NAME --source. st impact FILE samples uses after editing. Check the diff.",
+  "revised": "For named functions prefer st peek FILE NAME... (Type/method or --match TEXT for outlines). For cross-file renames prefer st rename FILE Type/method NEW --apply and inspect the diff. Run noisy tests via st verify -- COMMAND... to save output. Use shell for small local reads."
+}

@@ -1,5 +1,79 @@
 # Benchmarks
 
+## Coding with a text budget
+
+**Astra 6.3 solved every task with shell alone at both budgets.** We
+measured 72 fresh agent runs on the same 12 tasks across eight projects.
+These included six repairs, three extractions, two multi-file migrations
+and a Click feature. Each agent could use scripts, compilers and tests.
+The CLI was optional. Each condition had one run per task.
+
+| Condition | Focused checks | Tried CLI | Measured tokens | Seconds in commands |
+| --- | ---: | ---: | ---: | ---: |
+| 3,200 limit, shell | 12/12 | — | 30,079 | 68.47 |
+| 3,200 limit, existing CLI | 12/12 | 1/12 | 28,351 | 69.46 |
+| 3,200 limit, first prototype | 12/12 | 2/12 | 28,696 | 59.61 |
+| 3,200 limit, revised CLI and guide | 12/12 | 6/12 | 28,865 | 60.02 |
+| 1,600 limit, shell | 12/12 | — | 16,299 | 30.09 |
+| 1,600 limit, revised CLI and guide | 12/12 | 3/12 | 16,649 | 32.46 |
+
+The revised condition used **4.0% less** measured text than shell at
+3,200 and **1.8% more** than the existing CLI. At 1,600 it used **2.1%
+more** than shell. These small differences include runs where agents
+never invoked the tool. There are no discordant pass/fail pairs. The
+study cannot establish an accuracy improvement or a break-even budget.
+
+The first three rows were the planned comparison. The fourth reused
+the first shell comparison after changes to both the guide and the
+binary. The last two used fresh agents. Attempts include failed lookups
+and exclude help. All tool arms received guidance. For name-only adoption
+see [voluntary use](#voluntary-tool-use). The totals count Bash commands,
+displayed output and additional instructions once with `o200k_base`.
+Model reasoning, context replay, billing and end-to-end time are unknown.
+Commands shared machine resources and caches.
+
+In the apd migration the first prototype failed to resolve the requested
+Go names. Both revised agents used qualified receivers, then corrected
+unrelated `big.Int` examples changed by gopls. The final edits passed
+the exact comparison. In VS Code the revised agents also completed a
+139-site migration across 27 files, with mixed text savings across budgets.
+
+After the agent trials, a [direct replay](../benchmarks/agent-cli/README.md#replay-a-migration)
+with `--keep-comments` passed the apd check with all 60 code edits across
+nine files. It skipped five proposed comment edits, including both
+unrelated method examples. The default gopls plan required cleanup.
+The VS Code replay passed on the first attempt. These are command checks,
+so they carry no additional agent scores.
+
+Supplemental Go and Click checks passed on 30 of 36 patches after a chi
+retry for a localhost connection refusal. All six Click feature patches
+failed two existing exact-dictionary assertions. The task required adding
+`allow_abbrev` to that dictionary and excluded test edits. We kept both
+the focused results and these failures. Other projects had focused checks
+only. See [prompts, graders, pins and measurements](../benchmarks/agent-cli/README.md).
+
+### Reading and verifying
+
+We replayed [39 earlier lookups](../benchmarks/agent-cli/reads.csv)
+(38 distinct) on the Linux release build of `43a7353`. The median of three timings per
+query, then the median across queries, was **4.32 ms** for `peek` and
+**10.06 ms** for the previous `read` with warm reuse enabled. All requests
+exited successfully. One file drew a partial-parse warning. Default
+`peek` returned 20,233 output tokens with nine clipped requests.
+`peek --full` returned 22,201 and `read` 22,401. These are different views
+of saved files. A successful lookup alone does not establish equivalence.
+Bundling the parsers increased the Linux x64 release binary from 3.84 to
+9.16 MB on this machine.
+
+On [37 saved test logs](../benchmarks/agent-cli/verification.csv) including
+the retry, `verify` preserved all exit statuses and returned **1,446
+output tokens** versus 10,698 raw or 1,342 for the final four lines.
+The summary retained the specific field name or connection error in
+7/7 failing logs. Four-line tails retained it in 1/7. This is a regression
+check on two distinct failures. We adjusted the pytest excerpt using one
+of these logs. The agent runs predate that change and the final fixes to
+pipe handling, Rust outlines and preview paths.
+
 ## Voluntary tool use
 
 We would keep structured-tools optional for frontier agents like Astra

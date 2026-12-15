@@ -1,0 +1,10 @@
+{
+  "task": "feature",
+  "project": "click",
+  "files": [
+    "src/click/core.py"
+  ],
+  "prompt": "Add opt-in Group(..., allow_abbrev=True) for unambiguous command prefixes. Default off. Keep raw exact resolution first, then the existing token_normalize_func exact lookup. If neither succeeds, compare the nonempty normalized token with registered names as listed (case-sensitive after token normalization). Use list_commands and get_command so lazy groups and CommandCollection work. Ignore hidden and missing commands during prefix matching, never abbreviate options, and keep hidden commands invokable by exact name. A unique match uses the full registered spelling everywhere, including invoked_subcommand, the child's info_name, and per-command defaults, even for an alias. Multiple distinct matching names must raise click.UsageError containing 'Ambiguous' and the sorted visible matching names only. In resilient mode any unresolved or ambiguous command returns (None, None, remaining_args). Keep ordinary missing-command behavior, chain support, and exact-only get_command. Do not register any abbreviated names. Expose the boolean as Group.allow_abbrev on instances and in Group.to_info_dict(ctx).",
+  "why": "Partial lookup must preserve normalized exact matches and canonical registered names. Collections and lazy groups expose more commands than their local mapping.",
+  "start_tree": "ebae37470ad0e1cdaff0521cf7f7da2fc3431607"
+}

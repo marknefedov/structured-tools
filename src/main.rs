@@ -14,12 +14,15 @@ mod feedback;
 mod impact;
 mod lsp;
 mod mux;
+mod peek;
 mod read;
 mod registry;
+mod rename;
 mod review;
 mod shim;
 mod symbols;
 mod tools;
+mod verify;
 use lsp::*;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -27,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, process::ExitCode};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools --agent\nStart MCP with on-demand tools and 120 seconds of broker reuse between agents.\n\nstructured-tools read FILE [NAME... | --match TEXT]\nList symbols or print selected bodies from one outline.\n\nstructured-tools impact FILE [NAME...]\nSample uses and tests of unstaged edits or named symbols.\n\nstructured-tools check FILE...\nstructured-tools check FILE --uses NAME...\nShow diagnostics after manual edits, optionally following symbol references. Errors and failed checks exit nonzero.\n\nstructured-tools refs FILE NAME... [--root DIR] [--within DIR] [--exclude-tests] [--coverage] [--source | --usage | --usage-source]\nShow occurrences, source lines or likely calls and other uses.\nRead, check, impact, refs and calls keep servers warm for 60s. Set STRUCTURED_TOOLS_KEEP_WARM_SECS=0 to disable.\n\nstructured-tools calls FILE NAME... [--within DIR] [--exclude-tests] [--summary] [--no-verify]\nFind declarations and direct callers. Output JSON with optional review hints.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
+const HELP: &str = "structured-tools\nRun the MCP server over stdio using client workspaces or the current directory.\n\nstructured-tools --agent\nStart MCP with on-demand tools and 120 seconds of broker reuse between agents.\n\nstructured-tools peek FILE [NAME... | --match TEXT] [--full]\nRead disk declarations without a language server (Go, Python, Rust, JS, TS).\n\nstructured-tools rename FILE NAME NEW [--apply] [--keep-comments] [--full]\nPreview a semantic rename or apply it explicitly.\n\nstructured-tools verify -- COMMAND [ARG...]\nRun a trusted check and summarize its output and exit status.\n\nstructured-tools read FILE [NAME... | --match TEXT]\nList symbols or print selected bodies from one outline.\n\nstructured-tools impact FILE [NAME...]\nSample uses and tests of unstaged edits or named symbols.\n\nstructured-tools check FILE...\nstructured-tools check FILE --uses NAME...\nShow diagnostics after manual edits, optionally following symbol references. Errors and failed checks exit nonzero.\n\nstructured-tools refs FILE NAME... [--root DIR] [--within DIR] [--exclude-tests] [--coverage] [--source | --usage | --usage-source]\nShow occurrences, source lines or likely calls and other uses.\nRead, check, impact, refs, rename and calls keep servers warm for 60s. Set STRUCTURED_TOOLS_KEEP_WARM_SECS=0 to disable.\n\nstructured-tools calls FILE NAME... [--within DIR] [--exclude-tests] [--summary] [--no-verify]\nFind declarations and direct callers. Output JSON with optional review hints.\n\nstructured-tools lsp -- SERVER [ARGS...]\nShare a language server using the editor workspace or the current directory.\n\nstructured-tools shim <dir|status|add|remove|sync> [ARGS...]\nManage PATH shims for transparent LSP multiplexing.\n\nstructured-tools --version, -V\nPrint the version and exit.";
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct Error(String);
@@ -53,19 +56,30 @@ pub(crate) fn error(id: Value, code: i64, message: impl AsRef<str>) -> Value {
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let internal = env::var_os(INTERNAL_BROKER_ENV).as_deref() == Some(std::ffi::OsStr::new("1"));
-    let res = match (internal, args.as_slice()) {
-        (true, [f, dir]) if f == "--broker" => serve_broker(dir),
-        _ => match shim::maybe_dispatch() {
-            Ok(Some(code)) => return code,
-            Ok(None) => run(&args),
-            Err(err) => Err(err),
-        },
-    };
-    if let Err(err) = res {
-        eprintln!("error: {err}");
-        return ExitCode::FAILURE;
+    match dispatch(&args, internal) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
     }
-    ExitCode::SUCCESS
+}
+
+fn dispatch(args: &[std::ffi::OsString], internal: bool) -> Result<ExitCode> {
+    if let (true, [f, dir]) = (internal, args)
+        && f == "--broker"
+    {
+        serve_broker(dir)?;
+    } else if let Some(code) = shim::maybe_dispatch()? {
+        return Ok(code);
+    } else if let [cmd, rest @ ..] = args
+        && cmd == "verify"
+    {
+        return verify::cli(rest);
+    } else {
+        run(args)?;
+    }
+    Ok(ExitCode::SUCCESS)
 }
 fn serve_broker(root: &std::ffi::OsStr) -> Result<()> {
     let r = Path::new(root).canonicalize();
@@ -79,6 +93,8 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
     };
     match (first.to_str(), rest) {
         (Some("--agent"), []) => return run_mcp(true),
+        (Some("peek"), _) => return peek::cli(rest),
+        (Some("rename"), _) => return rename::cli(rest),
         (Some("read"), _) => return read::cli(rest),
         (Some("impact"), _) => return impact::cli(rest),
         (Some("check"), _) => return check::cli(rest),

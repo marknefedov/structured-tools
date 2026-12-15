@@ -1,0 +1,11 @@
+{
+  "project": "apd",
+  "files": [
+    "decimal.go",
+    "format.go"
+  ],
+  "prompt": "A ledger serializes 12.3400e-2 incorrectly. Parsing must keep every mantissa digit including fractional trailing zeroes in the coefficient and scale, with exponent adjusted by the explicit power of ten. Reused destinations must reset their sign and numeric state. Restore exact String, Text and Append output. General format uses fixed notation for nonpositive exponents when adjusted exponent is at least -6, including the boundary. Preserve the existing extended fixed formatting for zero down to exponent -2000, signed zero, scientific notation with signed adjusted exponent and case, and special values. Keep the public API unchanged.",
+  "why": "Independent reference logic checks the parsed coefficient, exponent and sign separately from the rendered decimal, so compensating mistakes cannot cancel out.",
+  "task": "repair",
+  "start_tree": "0e0248477adb390e7dbe147bd49fcf3020a9c617"
+}

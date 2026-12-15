@@ -1,0 +1,11 @@
+{
+  "project": "zustand",
+  "files": [
+    "src/vanilla.ts",
+    "src/middleware/subscribeWithSelector.ts"
+  ],
+  "prompt": "A Zustand store with subscribeWithSelector emits duplicate notifications during nested updates. Equal slices can also change the previous value received later, and plain store listeners can be notified after unsubscribing. Restore live Set delivery in the vanilla store: a listener removed before its turn is skipped and a newly added listener can run in that same pass. Preserve synchronous updates and the current live state together with each pass's own previous state. In selector subscriptions compare the last delivered slice to the new slice in that order. Keep the prior slice on equivalent updates, advance it before invoking the listener (even if it throws), and pass the previous delivered slice as argument two. Preserve fireImmediately, Object.is defaults, whole-state subscriptions and unsubscribe behavior, without changing public types. Keep strict TypeScript for these two modules.",
+  "why": "Seeded copy-on-dispatch, update-after-callback and silent equal-slice replacement interact under nested subscriptions. Tests cover live listener changes, callback exceptions, equality direction and listener isolation.",
+  "task": "repair",
+  "start_tree": "19e5cf376584586996af7e64c905213dfae6f471"
+}

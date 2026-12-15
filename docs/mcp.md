@@ -429,6 +429,12 @@ An example of the second block follows.
   after projecting the validated edits onto the affected buffers. Other files
   come from disk. `remaining` lists matches outside suspected feature gates.
   Paths are relative to the project and lines are one-based.
+- For a rename, `possible_comment_edits` flags up to four original
+  `path:line` locations where the server edited a qualified name in a
+  possible comment. For example, gopls can also change an example referring
+  to a different package's method. This heuristic checks lines starting
+  with `//`, `/*` or `#` after indentation. `more_comment_edits` signals
+  additional hits. Inspect the diff before accepting those changes.
 - A match can be an unrelated symbol, comment or string. These hints never
   add edits or change the semantic counts. An empty review can still miss uses.
   Check the build settings and review the diff.
@@ -441,6 +447,42 @@ a 4 MiB limit per file. `partial: true` indicates incomplete scanning, for
 example a read error or budget limit. `truncated: true` means there were
 more than 24 matching lines. Pass `"verify":false` to skip the text check
 and keep all normal edit safeguards.
+
+## Shell commands
+
+These are CLI entry points. They add no tools to the MCP catalog.
+
+- `peek FILE [NAME... | --match TEXT] [--full]` reads a regular UTF-8 file
+  up to 4 MiB without starting a broker. The outline shows at most 80
+  declarations. Filter it by case-insensitive substring. A slash in the filter
+  searches qualified paths. Named reads split 6 KiB evenly among up to
+  16 declarations and mark omissions between the beginning and end.
+  A trailing `--full` on a named read raises the combined limit to 4 MiB.
+  A partial parse prints a warning. Ambiguous, missing or broken requests
+  exit nonzero even if other bodies were available. Use `read` for the
+  server's view. Syntax ranges are never edit targets.
+- `rename FILE NAME NEW [--apply] [--keep-comments] [--full]` uses the MCP rename checks.
+  Prefer the exact path from `read`. For Go, `Type/Method` and `Type.Method`
+  can resolve an unambiguous receiver before the server rechecks the exact
+  target. The default preview returns file and edit counts and up to four
+  original project-relative, one-based edit sites. Use `--full` for the
+  workspace edit. Applying requests a new plan against current buffers.
+  Compact output samples up to four lines each for `remaining` and
+  `possible_cfg`. The corresponding `_omitted` counts describe this sampling.
+  The underlying scan can still be partial or truncated with `--full`.
+  With gopls, `--keep-comments` validates the complete plan and removes
+  replacements inside parsed Go comments. It requires whole identifier
+  replacements in parseable Go files up to 4 MiB each. It refuses ambiguous
+  ranges and an empty result. Check `review.skipped_comment_edits` and
+  update stale documentation separately. Repeat the flag on apply.
+- `verify -- COMMAND [ARG...]` directly executes the given program and
+  arguments. Standard output and standard error share a pipe. The summary
+  samples up to three hints on success or up to six likely error lines and
+  four tail lines on failure, clipping each input line at 240 bytes. It
+  preserves exit codes 0 through 255. A signal, an unrepresentable status
+  or a wrapper error returns failure. A descendant holding the pipe open
+  can cause an incomplete-output notice after the direct child exits.
+  Exit 0 alone cannot establish that the intended tests actually ran.
 
 ## Diagnostics and code actions
 

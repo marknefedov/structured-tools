@@ -10,6 +10,8 @@ checkout of the same revision, the same task prompt and the same round
 limits. Keep the graders and their answers outside the checkout. The
 experiments used Astra 6.3 at medium reasoning effort on Linux amd64.
 
+- [Coding with a text budget](agent-cli/README.md) includes 72 runs on 12
+  editing tasks with shell, the previous CLI and two development builds.
 - [Voluntary use](behavior/README.md) covers 50 behavioral changes on
   five projects and five exact reference audits in 55 fresh Astra runs.
 - [Small-model pilot](qwen/README.md) gives paired results for 20 Rust

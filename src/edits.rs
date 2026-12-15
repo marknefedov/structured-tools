@@ -333,6 +333,57 @@ fn transform(
     out.push_str(&text[off..]);
     Ok(out)
 }
+// This filter can only remove validated edits. Do not infer comments from
+// line prefixes, which also occur in raw strings and inline expressions.
+fn skip_go_comments(text: &str, edits: &mut V, enc: PositionEncoding) -> Result<usize> {
+    ensure!(
+        text.len() as u64 <= MAX_SOURCE_BYTES,
+        "Go file exceeds 4 MiB"
+    );
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_go::LANGUAGE.into())
+        .map_err(|e| e.to_string())?;
+    let tree = parser.parse(text, None).ok_or("Go parse interrupted")?;
+    let root = tree.root_node();
+    ensure!(
+        !root.has_error(),
+        "cannot preserve comments in partially parsed Go"
+    );
+    let original = edits.as_array().ok_or("expected text edits")?;
+    let mut code = vec![];
+    for edit in original {
+        let start = enc
+            .offset(text, &edit["range"]["start"])
+            .ok_or("invalid edit start")?;
+        let end = enc
+            .offset(text, &edit["range"]["end"])
+            .ok_or("invalid edit end")?;
+        let node = root
+            .descendant_for_byte_range(start, end)
+            .ok_or("missing Go syntax")?;
+        if node.kind() == "comment" {
+            continue;
+        }
+        ensure!(
+            node.byte_range() == (start..end)
+                && matches!(
+                    node.kind(),
+                    "identifier"
+                        | "field_identifier"
+                        | "type_identifier"
+                        | "package_identifier"
+                        | "label_name"
+                ),
+            "cannot classify Go rename as a whole identifier or comment"
+        );
+        code.push(edit.clone());
+    }
+    let skipped = original.len() - code.len();
+    *edits = V::Array(code);
+    Ok(skipped)
+}
+
 struct TempFile(PathBuf);
 impl Drop for TempFile {
     fn drop(&mut self) {
@@ -409,6 +460,8 @@ pub struct Rename {
     pub old: String,
     pub new: String,
     pub verify: bool,
+    // None leaves the server plan intact. Some counts skipped Go comment edits.
+    pub skipped_comments: Option<usize>,
 }
 pub enum Kind {
     Structural,
@@ -481,7 +534,13 @@ pub fn plan(p: &Pool, src: &Source, ws: V, dry: bool, at: Time, v: i64, g: Guard
 impl Plan {
     pub fn review(&self, root: &Path) -> Result<Option<V>> {
         match &self.kind {
-            Kind::Rename(r) if r.verify => Ok(crate::review::edits(root, self, &r.old)),
+            Kind::Rename(r) if r.verify => {
+                let mut review = crate::review::edits(root, self, &r.old);
+                if let Some(count) = r.skipped_comments {
+                    review.get_or_insert_with(|| json!({}))["skipped_comment_edits"] = json!(count);
+                }
+                Ok(review)
+            }
             Kind::Delete(name) => {
                 // Incomplete workspace indexes can return just the declaration.
                 // A text match can veto a deletion, never authorize one.
@@ -497,6 +556,11 @@ impl Plan {
     pub fn validate(&mut self, open: &[Option<V>], get: impl Fn(&str) -> Option<i64>) -> Reply {
         ensure!(open.len() == self.changes.len(), "open document mismatch");
         let mut documents = vec![];
+        let keep = match &self.kind {
+            Kind::Rename(r) if r.skipped_comments.is_some() => Some(r),
+            _ => None,
+        };
+        let mut skipped = 0;
         for (c, doc) in self.changes.iter_mut().zip(open) {
             let source = c.uri == self.source.uri;
             let mut v = V::Null;
@@ -528,8 +592,34 @@ impl Plan {
             };
             let current = !source || c.before == *self.source.text;
             ensure!(current, "source changed during query");
-            c.after = transform(&c.before, &c.edits, self.source.encoding, exact)?;
+            let enc = self.source.encoding;
+            // Validate the entire original plan, even edits that might be skipped.
+            c.after = transform(&c.before, &c.edits, enc, keep.or(exact))?;
+            if let Some(rename) = keep {
+                ensure!(
+                    c.path.extension().is_some_and(|ext| ext == "go"),
+                    "--keep-comments requires an all-Go rename"
+                );
+                let omitted = skip_go_comments(&c.before, &mut c.edits, enc)?;
+                skipped += omitted;
+                if items(&c.edits).is_empty() {
+                    continue;
+                }
+                if omitted > 0 {
+                    c.after = transform(&c.before, &c.edits, enc, Some(rename))?;
+                }
+            }
             documents.push(json!({"textDocument":{"uri":c.uri,"version":v},"edits":c.edits}));
+        }
+        if let Kind::Rename(rename) = &mut self.kind
+            && let Some(count) = &mut rename.skipped_comments
+        {
+            *count = skipped;
+            self.changes.retain(|c| !items(&c.edits).is_empty());
+            ensure!(
+                !self.changes.is_empty(),
+                "no code edits after keeping comments"
+            );
         }
         if let Kind::Extract { range, id } = &self.kind {
             let result = extraction(&self.changes[0], range, id.as_deref())?;
@@ -589,6 +679,7 @@ fn edit_validation() {
         old: "foo".into(),
         new: "x".into(),
         verify: false,
+        skipped_comments: None,
     };
     let exact =
         |text, edit: V| transform(text, &json!([edit]), PositionEncoding::Utf16, Some(&rename));
@@ -638,4 +729,77 @@ fn extraction_preview() {
     assert_eq!(selected["start"]["character"], 2);
     assert_eq!(selected["end"]["character"], 10);
     assert!(selection(&src, &json!({"line":0,"end_line":0,"character":3})).is_err());
+}
+
+#[test]
+fn keep_go_comments_filters_the_preview_and_disk_plan_identically() {
+    let code = "package p\r\n// Foo calls other.Foo\r\nfunc Foo() { /* 🦀 Foo */ Foo() }\r\n";
+    let docs = "package p\n// Foo\n";
+    for enc in [
+        PositionEncoding::Utf8,
+        PositionEncoding::Utf16,
+        PositionEncoding::Utf32,
+    ] {
+        let changes = |uri: &str, text: &str| {
+            let sites = text.match_indices("Foo").map(|(i, _)| {
+                let range = json!({"start":enc.position(text,i), "end":enc.position(text,i+3)});
+                json!({"range":range, "newText":"Bar"})
+            });
+            Change {
+                uri: uri.to_string(),
+                path: uri.into(),
+                edits: V::Array(sites.collect()),
+                ..Default::default()
+            }
+        };
+        let open = [Some(json!({"text":code})), Some(json!({"text":docs}))];
+        let mut plan = Plan {
+            source: Source {
+                text: std::sync::Arc::new(code.into()),
+                encoding: enc,
+                uri: "p.go".into(),
+                ..Default::default()
+            },
+            changes: vec![changes("p.go", code), changes("docs.go", docs)],
+            preview: true,
+            guard: None,
+            started: Time::now(),
+            kind: Kind::Rename(Rename {
+                old: "Foo".into(),
+                new: "Bar".into(),
+                verify: true,
+                skipped_comments: Some(0),
+            }),
+        };
+        let payload = plan.validate(&open, |_| Some(1)).unwrap();
+        assert_eq!(items(&payload["documentChanges"]).len(), 1);
+        assert_eq!(plan.changes.len(), 1);
+        let change = &plan.changes[0];
+        assert_eq!(payload["documentChanges"][0]["edits"], change.edits);
+        assert_eq!(items(&change.edits).len(), 2);
+        assert_eq!(change.after, code.replace("Foo()", "Bar()"));
+        assert!(matches!(
+            plan.kind,
+            Kind::Rename(Rename {
+                skipped_comments: Some(4),
+                ..
+            })
+        ));
+
+        // Even a comment-only change must validate before it can be omitted.
+        plan.changes = vec![changes("p.go", code), changes("docs.go", docs)];
+        plan.changes[1].edits[0]["newText"] = json!("wrong");
+        assert!(plan.validate(&open, |_| Some(1)).is_err());
+    }
+}
+
+#[test]
+fn go_comment_filter_rejects_strings_and_broken_syntax() {
+    let enc = PositionEncoding::Utf16;
+    for text in ["package p\nvar x = `\n// Foo\n`", "package p\nfunc Foo( {"] {
+        let i = text.find("Foo").unwrap();
+        let range = json!({"start":enc.position(text,i), "end":enc.position(text,i+3)});
+        let mut edits = json!([{"range":range,"newText":"Bar"}]);
+        assert!(skip_go_comments(text, &mut edits, enc).is_err());
+    }
 }

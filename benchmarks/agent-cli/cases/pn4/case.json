@@ -1,0 +1,11 @@
+{
+  "task": "repair",
+  "project": "httpx",
+  "files": [
+    "httpx/_multipart.py",
+    "httpx/_utils.py"
+  ],
+  "prompt": "Multipart uploads are inconsistent across retries. A seekable BytesIO positioned in the middle must retain its position while building the Request and measuring length, yet each complete sync or async iteration must transmit the whole file from byte zero. Some files appear empty on replay. Repeated file fields from a sequence of pairs must retain duplicates and original order. Restore exact Content-Length in bytes, including for non-ASCII text file payloads, and keep repeated form fields ordered. Preserve explicit multipart boundaries, binary streams, custom part content types, and lazy reads of at most 64 KiB. Sources with no known size must remain unread during setup and use chunked transfer. Do not close caller-owned streams. Keep non-multipart file length probing non-destructive too.",
+  "why": "Four defects interact. Length probing disturbs the caller, rendering fails to rewind, Unicode string file sizes count characters instead of bytes, and conversion to a mapping loses repeated file parts.",
+  "start_tree": "70137286825491180ed04883ce27a1647d21414d"
+}

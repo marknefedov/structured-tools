@@ -1,0 +1,10 @@
+{
+  "project": "zustand",
+  "files": [
+    "src/middleware/persist.ts"
+  ],
+  "prompt": "Refactor persist hydration in Zustand. Extract all version comparison, migration, missing-migrator error logging and migration result tuple formation from the first getItem continuation into a named non-async local function resolveMigration. Declare it directly inside the store initializer returned by persistImpl, outside hydrate. Use .then(resolveMigration) directly in hydrate in place of that callback. Keep merge, set, writeback and hydration ownership checks in hydrate. The helper must read current options at resolution time. Preserve synchronous initialization, PromiseLike handling, migration error propagation, race behavior, public types and existing APIs. No new any, ts-ignore or ts-nocheck. The implementation must pass strict TypeScript for the vanilla store and persist module.",
+  "why": "Check actual helper shape and placement using the TypeScript AST. Exercise immediate and delayed hydration, replacement options, migration version, failure routing and stale async resolutions.",
+  "task": "extraction",
+  "start_tree": "893eb0f93ff38f762497b8356f67cb3830010903"
+}

@@ -571,6 +571,12 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
     }
     let rename = method == "textDocument/rename";
     if rename {
+        if let Some(keep) = a.get("_keep_comments") {
+            ensure!(
+                keep == true && src.server_name == "gopls" && src.language_id == "go",
+                "--keep-comments requires a Go file and gopls"
+            );
+        }
         params["newName"] = json!(string(a, "new_name")?);
     }
     let started = SystemTime::now();
@@ -582,6 +588,7 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
             old: crate::review::identifier(src, &start).unwrap_or_default(),
             new: string(a, "new_name")?.to_owned(),
             verify: a["verify"] != false,
+            skipped_comments: (a["_keep_comments"] == true).then_some(0),
         });
         return pool.apply(plan, a["feedback"] != false).await;
     }
