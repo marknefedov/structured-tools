@@ -39,7 +39,7 @@ catalog! {
     diagnostics(path): "textDocument/diagnostic", 0, "Check a file or symbol across servers.";
     extract_function(path, line, end_line): "textDocument/codeAction", MUT | DEST, "Preview Extract Function. Repeat with preview_id to apply. Use rename_symbol for the generated name.";
     rename_preview(path, new_name): "textDocument/rename", 0, "Preview a validated workspace rename without writing.";
-    rename_symbol(path, new_name): "textDocument/rename", RW_DEST, "Rename across files. Inspect remaining matches and check the diff. Full lists changed files.";
+    rename_symbol(path, new_name): "textDocument/rename", RW_DEST, "Rename across files. The audit accounts for every other same-spelled match. Full lists changed files.";
     replace_symbol_body(path, name, content): "", RW_DEST, "Replace a complete symbol definition including its signature.";
     insert_before_symbol(path, name, content): "", RW_EDIT, "Insert literal content immediately before the symbol range. Include whitespace.";
     insert_after_symbol(path, name, content): "", RW_EDIT, "Insert literal content immediately after the symbol range. Include whitespace.";
@@ -135,6 +135,8 @@ fn reference_format(args: &V) -> Result<&str> {
     };
     match format.as_str() {
         Some(f @ ("sites" | "occurrences" | "usage" | "usage_source" | "impact")) => Ok(f),
+        // For this binary's own commands. Left out of the schema.
+        Some("lines") if !batch => Ok(if args["_scope"] == true { "lines_scope" } else { "lines" }),
         Some(f @ ("compact" | "full")) if !batch => Ok(f),
         _ if batch => Err(
             "reference batches require occurrences, sites, usage, usage_source or impact".into(),
@@ -239,6 +241,7 @@ fn schema((name, _, flags, desc, req): Spec) -> V {
             "impact"
         ]});
         p["coverage"] = json!({"type":"boolean","description":"Wrap results with server, root and reported indexing state."});
+        p["audit"] = json!({"type":"boolean","description":"With usage or sites, account for every other same-spelled match."});
         p["names"]["description"] =
             json!("Instead of name or coordinates. Defaults to occurrences. No full or compact.");
     }
@@ -473,6 +476,7 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
         ensure!((1..=16).contains(&names.len()), "expected 1 to 16 names");
         let scope = crate::calls::Options::parse(&pool.root, a, true)?;
         let format = reference_format(a)?;
+        let audit = audited(a, format)?;
         let mut src = src.clone();
         src.deadline = Some(Instant::now() + crate::mux::request_limit());
         let outline = symbols::rows(&src.outline(pool).await?);
@@ -483,7 +487,8 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
                 ensure!(uri_key(uri) == src.uri, "symbol belongs to another file");
             }
             let start = symbols::selection(&symbol)?;
-            let result = references(pool, src, start, Some(&symbol), format, Some(scope)).await?;
+            let result =
+                references(pool, src, start, Some(&symbol), format, Some(scope), (audit, false)).await?;
             ensure!(!result.is_null(), "no reference data");
             Ok(result)
         })
@@ -554,15 +559,10 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
         } else {
             None
         };
-        let rows = references(
-            pool,
-            src,
-            start,
-            symbol.as_ref(),
-            reference_format(a)?,
-            scope.as_ref(),
-        )
-        .await?;
+        let format = reference_format(a)?;
+        let audit = audited(a, format)?;
+        let symbol = symbol.as_ref();
+        let rows = references(pool, src, start, symbol, format, scope.as_ref(), (audit, a["_declared"] == true)).await?;
         return reference_reply(pool, src, rows, coverage).await;
     }
     let mut params = json!({"textDocument":{"uri":src.uri},"position":start});
@@ -589,6 +589,7 @@ pub async fn run(pool: &Pool, call: V) -> Reply {
             new: string(a, "new_name")?.to_owned(),
             verify: a["verify"] != false,
             skipped_comments: (a["_keep_comments"] == true).then_some(0),
+            at: start,
         });
         return pool.apply(plan, a["feedback"] != false).await;
     }
@@ -658,8 +659,10 @@ async fn references(
     symbol: Option<&V>,
     format: &str,
     scope: Option<&crate::calls::Options>,
+    (audit, declared): (bool, bool),
 ) -> Reply {
-    let usage = matches!(format, "usage" | "usage_source" | "impact");
+    let lines = format.starts_with("lines");
+    let usage = lines || matches!(format, "usage" | "usage_source" | "impact");
     let params = json!({"textDocument":{"uri":src.uri},"position":start,
         "context":{"includeDeclaration":!usage}});
     let data = src.request(pool, "textDocument/references", params).await?;
@@ -669,7 +672,78 @@ async fn references(
         .filter(|_| usage)
         .and_then(|s| s.get("selectionRange"))
         .filter(|range| range.is_object());
-    symbols::reference_rows(pool, src, data, format, scope, declaration).await
+    let mut data = data;
+    if lines && declared && let Some(rows) = data.as_array_mut() {
+        rows.retain(|row| {
+            row["range"]["start"] != start || row["uri"].as_str().is_none_or(|u| uri_key(u) != src.uri)
+        });
+    }
+    let report = if audit {
+        audit_references(pool, src, &start, symbol, &data, scope).await?
+    } else {
+        None
+    };
+    let mut rows = symbols::reference_rows(pool, src, data, format, scope, declaration).await?;
+    if let Some(report) = report {
+        rows["audit"] = report;
+    }
+    Ok(rows)
+}
+
+fn audited(a: &V, format: &str) -> Result<bool> {
+    let Some(value) = a.get("audit") else {
+        return Ok(false);
+    };
+    let audit = value.as_bool().ok_or("audit must be a boolean")?;
+    ensure!(
+        !audit || matches!(format, "usage" | "usage_source" | "sites" | "lines" | "lines_scope"),
+        "audit requires format usage, usage_source or sites"
+    );
+    Ok(audit)
+}
+
+async fn audit_references(
+    pool: &Pool,
+    src: &Source,
+    start: &V,
+    symbol: Option<&V>,
+    data: &V,
+    scope: Option<&crate::calls::Options>,
+) -> Result<Option<V>> {
+    let Some(name) = crate::review::identifier(src, start) else {
+        return Ok(None);
+    };
+    let (root, uri, encoding) = (pool.root.clone(), src.uri.clone(), src.encoding);
+    let (data, scope) = (data.clone(), scope.cloned());
+    // The declaration is a known match even when the server leaves it out.
+    let own = match symbol.and_then(|s| s.get("selectionRange")) {
+        Some(range) => range.clone(),
+        None => json!({"start":start}),
+    };
+    let scan = tokio::task::spawn_blocking(move || {
+        let mut known = crate::audit::Known::new();
+        let mut paths = std::collections::HashMap::new();
+        for row in items(&data) {
+            let Some(raw) = row["uri"].as_str() else {
+                continue;
+            };
+            let path = paths
+                .entry(raw)
+                .or_insert_with(|| symbols::display_path(&root, &uri_key(raw)));
+            crate::audit::insert(&mut known, path.clone(), std::iter::once(&row["range"]));
+        }
+        let own_path = symbols::display_path(&root, &uri);
+        crate::audit::insert(&mut known, own_path, std::iter::once(&own));
+        let overlay = std::collections::HashMap::new();
+        let accepts = |rel: &str| scope.as_ref().is_none_or(|s| s.accepts(rel));
+        let path = file_path(&uri)?;
+        crate::audit::scan(&root, &path, &name, &known, encoding, &overlay, accepts)
+    });
+    let Some(mut audit) = scan.await.map_err(|e| e.to_string())? else {
+        return Ok(Some(json!("not available for this language")));
+    };
+    pool.settle(src, start, &mut audit).await;
+    Ok(Some(audit.json(false)))
 }
 
 fn validate_context(a: &V) -> Result<()> {

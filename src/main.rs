@@ -6,6 +6,7 @@ macro_rules! ensure {
         }
     };
 }
+mod audit;
 mod broker;
 mod calls;
 mod check;
@@ -15,6 +16,7 @@ mod impact;
 mod lsp;
 mod mux;
 mod peek;
+mod query;
 mod read;
 mod registry;
 mod rename;
@@ -99,7 +101,10 @@ fn run(args: &[std::ffi::OsString]) -> Result<()> {
         (Some("impact"), _) => return impact::cli(rest),
         (Some("check"), _) => return check::cli(rest),
         (Some("calls"), _) => return calls::cli(rest),
-        (Some("refs"), _) => return calls::refs_cli(rest),
+        (Some("refs"), _) if query::structured(rest) => return calls::refs_cli(rest),
+        (Some("refs"), _) => return query::refs(rest),
+        (Some("callers"), _) => return query::callers(rest),
+        (Some("def"), _) => return query::def(rest),
         (Some("shim"), _) => return shim::run_cli(rest),
         (Some("lsp"), [d, c @ ..]) if d == "--" && !c.is_empty() => return mux::proxy(c.to_vec()),
         (Some("lsp"), _) => return Err("expected lsp -- SERVER [ARGS...]".into()),
@@ -287,6 +292,9 @@ impl McpSession {
         if failed {
             return Ok((data, true, None));
         }
+        if name == "references" {
+            review = take_excluded(&mut data, av);
+        }
         if let Some(options) = options {
             let path = Path::new(tools::string(av, "path")?);
             if options.batch {
@@ -411,6 +419,31 @@ impl McpSession {
             "idle_timeout_secs": self.idle_ttl.map_or(0, |d| d.as_secs()),
             "max_projects": self.max_projects, "projects": projects})
     }
+}
+// Say when a filter removed every reference instead of returning a bare {}.
+fn take_excluded(data: &mut Value, args: &Value) -> Option<Value> {
+    let results = if args["coverage"] == true {
+        &mut data["results"]
+    } else {
+        data
+    };
+    let mut found = json!({});
+    let mut take = |name: &str, row: &mut Value| {
+        if let Some(count) = row
+            .as_object_mut()
+            .and_then(|o| o.remove(symbols::EXCLUDED))
+        {
+            found[name] = count;
+        }
+    };
+    if args.get("names").is_some() {
+        for (name, row) in results.as_object_mut()? {
+            take(name, row);
+        }
+    } else {
+        take(args["name"].as_str().unwrap_or("symbol"), results);
+    }
+    (!found.as_object()?.is_empty()).then(|| json!({"excluded":found}))
 }
 fn check_inside(p: &Path, r: &Path) -> Result<()> {
     let (ok, dp, dr) = (path_starts_with(p, r), disp(p), disp(r));

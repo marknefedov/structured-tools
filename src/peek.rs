@@ -23,7 +23,7 @@ fn language(path: &Path) -> Result<Language> {
     Ok(grammar.into())
 }
 
-fn declaration(node: Node<'_>, source: &str) -> Option<String> {
+fn declaration<'t>(node: Node<'t>, source: &str) -> Option<(String, Node<'t>)> {
     let field = match node.kind() {
         "function_definition"
         | "class_definition"
@@ -45,17 +45,22 @@ fn declaration(node: Node<'_>, source: &str) -> Option<String> {
         | "struct_item"
         | "type_item"
         | "mod_item"
+        | "union_item"
+        | "function_signature"
+        | "abstract_method_signature"
+        | "internal_module"
         | "macro_definition" => "name",
         "impl_item" => "type",
         "method_declaration" => {
             let recv = node.child_by_field_name("receiver")?;
             let ty = recv.named_child(0)?.child_by_field_name("type")?;
             let name = node.child_by_field_name("name")?;
-            return Some(format!(
+            let path = format!(
                 "({}).{}",
                 &source[ty.byte_range()],
                 &source[name.byte_range()]
-            ));
+            );
+            return Some((path, name));
         }
         "variable_declarator" | "public_field_definition" | "field_definition" => {
             let value = node.child_by_field_name("value")?;
@@ -94,11 +99,56 @@ fn declaration(node: Node<'_>, source: &str) -> Option<String> {
                 && owner == text
                 && matches!(action, "setter" | "deleter")
             {
-                return Some(target.to_owned());
+                return Some((target.to_owned(), name));
             }
         }
     }
-    Some(text.to_owned())
+    Some((text.to_owned(), name))
+}
+
+// Constants, fields and variables are too numerous for an outline. Look them
+// up only when a name asks for them, and never inside function bodies.
+fn details<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    let top = |mut n: Node<'t>| {
+        while let Some(p) = n.parent() {
+            match p.kind() {
+                "source_file" | "program" | "module" | "class_body" | "declaration_list" => {
+                    return true;
+                }
+                "block" if p.parent().is_some_and(|c| c.kind() == "class_definition") => {
+                    return true;
+                }
+                "block" | "statement_block" | "function_body" => return false,
+                _ => n = p,
+            }
+        }
+        true
+    };
+    let field = match node.kind() {
+        "const_spec" | "var_spec" | "const_item" | "static_item" | "variable_declarator"
+            if top(node) =>
+        {
+            "name"
+        }
+        "field_declaration" | "method_elem" | "enum_variant" | "associated_type"
+        | "property_signature" | "public_field_definition" | "enum_assignment" => "name",
+        "field_definition" => "property",
+        "required_parameter"
+            if node
+                .named_child(0)
+                .is_some_and(|c| c.kind() == "accessibility_modifier") =>
+        {
+            "pattern"
+        }
+        "assignment" if top(node) => "left",
+        "property_identifier" if node.parent().is_some_and(|p| p.kind() == "enum_body") => {
+            return vec![node];
+        }
+        _ => return vec![],
+    };
+    node.children_by_field_name(field, &mut node.walk())
+        .filter(|n| n.kind().ends_with("identifier"))
+        .collect()
 }
 
 // Include Python decorators and TS exports. Avoid printing unrelated declarations
@@ -122,15 +172,17 @@ fn span(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
-struct Index {
-    partial: bool,
-    names: Vec<Value>,
+pub(crate) struct Index {
+    pub partial: bool,
+    pub names: Vec<Value>,
     spans: Vec<std::ops::Range<usize>>,
-    lines: Vec<(usize, usize)>,
+    pub lines: Vec<(usize, usize)>,
+    /// Byte offset of each declared name.
+    pub at: Vec<usize>,
 }
 
 impl Index {
-    fn parse(path: &Path, text: &str) -> Result<Self> {
+    pub fn parse(path: &Path, text: &str, detail: &dyn Fn(&str) -> bool) -> Result<Self> {
         let mut parser = Parser::new();
         parser
             .set_language(&language(path)?)
@@ -143,18 +195,38 @@ impl Index {
             names: vec![],
             spans: vec![],
             lines: vec![],
+            at: vec![],
         };
         let mut scopes: Vec<(usize, String)> = vec![];
         // Iterate rather than recursing through arbitrary expression nesting.
         loop {
             let node = cursor.node();
-            if let Some(name) = declaration(node, text) {
-                while scopes
-                    .last()
-                    .is_some_and(|(end, _)| *end <= node.start_byte())
-                {
-                    scopes.pop();
+            while scopes
+                .last()
+                .is_some_and(|(end, _)| *end <= node.start_byte())
+            {
+                scopes.pop();
+            }
+            let found = declaration(node, text);
+            if found.is_none() {
+                for item in details(node) {
+                    let name = &text[item.byte_range()];
+                    if index.names.len() >= 16384 || !detail(name) {
+                        continue;
+                    }
+                    let path = match scopes.last() {
+                        Some((_, parent)) => format!("{parent}/{name}"),
+                        None => name.to_owned(),
+                    };
+                    index.names.push(json!({"name":name,"name_path":path,"id":index.names.len(),"broken":false,"detail":true}));
+                    index.spans.push(node.byte_range());
+                    index
+                        .lines
+                        .push((node.start_position().row + 1, node.end_position().row + 1));
+                    index.at.push(item.start_byte());
                 }
+            }
+            if let Some((name, item)) = found {
                 let path = match scopes.last() {
                     Some((_, parent)) => format!("{parent}/{name}"),
                     None => name.clone(),
@@ -171,6 +243,7 @@ impl Index {
                     .names
                     .push(json!({"name":name,"name_path":path,"id":index.names.len(),"broken":range.has_error()}));
                     index.spans.push(range.byte_range());
+                    index.at.push(item.start_byte());
                     index
                         .lines
                         .push((range.start_position().row + 1, range.end_position().row + 1));
@@ -191,6 +264,38 @@ impl Index {
         }
     }
 
+    /// Path, zero-based line and UTF-16 column of the innermost declaration.
+    pub fn scope(&self, text: &str, line: usize, at: usize) -> Option<(&str, usize, usize)> {
+        let covers = |i: &usize| {
+            let (first, last) = self.lines[*i];
+            (first..=last).contains(&line) && self.spans[*i].contains(&at)
+        };
+        let i = (0..self.lines.len()).filter(covers).max_by_key(|i| self.spans[*i].start)?;
+        let name = self.at[i];
+        let start = text[..name].rfind('\n').map_or(0, |i| i + 1);
+        Some((
+            self.names[i]["name_path"].as_str()?,
+            text[..start].matches('\n').count(),
+            text[start..name].encode_utf16().count(),
+        ))
+    }
+
+    pub fn resolve(&self, name: &str) -> Result<Value> {
+        let (small, main): (Vec<Value>, Vec<Value>) = self
+            .names
+            .iter()
+            .cloned()
+            .partition(|row| row["detail"] == true);
+        symbols::resolve_rows(&main, name, true).or_else(|err| {
+            // Keep an ambiguity between real declarations visible.
+            if err.to_string().starts_with("no symbol") {
+                symbols::resolve_rows(&small, name, true).map_err(|_| err)
+            } else {
+                Err(err)
+            }
+        })
+    }
+
     fn show(&self, id: usize, out: &mut impl Write) -> Result<()> {
         let (start, end) = self.lines[id];
         writeln!(
@@ -199,6 +304,14 @@ impl Index {
             self.names[id]["name_path"].as_str().unwrap()
         )?;
         Ok(())
+    }
+
+    // Start at the line, so an indented method can be matched and edited as is.
+    pub fn body<'a>(&self, id: usize, text: &'a str) -> &'a str {
+        let span = self.spans[id].clone();
+        let line = text[..span.start].rfind('\n').map_or(0, |i| i + 1);
+        let indented = text[line..span.start].trim().is_empty();
+        &text[if indented { line } else { span.start }..span.end]
     }
 
     fn outline(&self, filter: &str, out: &mut impl Write) -> Result<()> {
@@ -245,6 +358,45 @@ fn excerpt(body: &str, budget: usize, out: &mut impl Write) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+fn wanted<'a>(names: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
+    move |name| {
+        names.iter().any(|n| {
+            n.strip_suffix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.ends_with(['/', '.', ':', '#']))
+        })
+    }
+}
+
+/// Answer a read from disk syntax alone. None sends the caller to the server
+/// for unsupported languages, broken syntax and names this view cannot settle.
+pub fn local(path: &Path, names: &[&str], filter: Option<&str>) -> Option<String> {
+    language(path).ok()?;
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let index = Index::parse(path, &text, &wanted(names)).ok()?;
+    let mut out = vec![];
+    if names.is_empty() {
+        if index.partial {
+            return None;
+        }
+        index.outline(filter.unwrap_or_default(), &mut out).ok()?;
+        return String::from_utf8(out).ok();
+    }
+    for name in names {
+        let row = index.resolve(name).ok()?;
+        if row["broken"] == true {
+            return None;
+        }
+        let id = row["id"].as_u64()? as usize;
+        index.show(id, &mut out).ok()?;
+        writeln!(out, "{}", index.body(id, &text)).ok()?;
+    }
+    String::from_utf8(out).ok()
 }
 
 pub fn cli(args: &[OsString]) -> Result<()> {
@@ -294,7 +446,7 @@ pub fn cli(args: &[OsString]) -> Result<()> {
         .take(MAX_SOURCE_BYTES + 1)
         .read_to_string(&mut text)?;
     ensure!(text.len() as u64 <= MAX_SOURCE_BYTES, "file exceeds 4 MiB");
-    let index = Index::parse(path, &text)?;
+    let index = Index::parse(path, &text, &wanted(names))?;
     if index.partial {
         eprintln!("partial outline: syntax errors or unsupported syntax, check with read");
     }
@@ -305,7 +457,7 @@ pub fn cli(args: &[OsString]) -> Result<()> {
     let mut failed = false;
     let mut remaining = MAX_SOURCE_BYTES as usize;
     for name in names {
-        let row = match symbols::resolve_rows(&index.names, name, true) {
+        let row = match index.resolve(name) {
             Ok(row) => row,
             Err(e) => {
                 eprintln!("{e}");
@@ -319,7 +471,7 @@ pub fn cli(args: &[OsString]) -> Result<()> {
             continue;
         }
         let id = row["id"].as_u64().unwrap() as usize;
-        let body = &text[index.spans[id].clone()];
+        let body = index.body(id, &text);
         if full {
             remaining = remaining
                 .checked_sub(body.len())

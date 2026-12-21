@@ -467,7 +467,10 @@ impl<'a> Lookup<'a> {
         let Some(program) = spec.command.first().filter(|s| !s.is_empty()) else { return DiscoveryOutcome::NotFound(format!("empty command for {}", spec.name)) };
         let fallback = spec.fallback.filter(|_| self.workspace.is_some());
         let keys = spec.override_keys().take(2).chain(fallback);
+        let lsp = spec.command.get(1).is_some_and(|a| a == "--lsp");
         match self.resolve(program, keys, fallback) {
+            Ok(Some((file, source))) if spec.name == "tsc" && lsp && source != "env" && !native_typescript(&file) =>
+                DiscoveryOutcome::NotFound("tsc --lsp needs TypeScript 7 or later".into()),
             Ok(Some((file, source))) => DiscoveryOutcome::Found(file, source),
             Ok(None) => DiscoveryOutcome::NotFound(format!("cannot find {program} on PATH. Install it or set {}", env_var_name(&spec.name))),
             Err(e) => DiscoveryOutcome::Indeterminate(e),
@@ -543,6 +546,32 @@ impl<'a> Lookup<'a> {
         }
         error.map_or(Ok(None), Err)
     }
+}
+
+// typescript-language-server drives tsserver.js, which TypeScript 7 no longer
+// ships. Its compiler has a server built in. Read the package next to the
+// executable instead of running it.
+fn native_typescript(exe: &Path) -> bool {
+    let real = canonical(exe);
+    let package = real.ancestors().skip(1).take(4).find_map(|dir| {
+        let direct = dir.join("package.json");
+        // Windows and pnpm launchers sit beside node_modules.
+        let nested = dir.join("node_modules/typescript/package.json");
+        [direct, nested].into_iter().find_map(|p| {
+            let data: Value = serde_json::from_slice(&fs::read(p).ok()?).ok()?;
+            (data["name"] == "typescript").then_some(data)
+        })
+    });
+    package
+        .and_then(|p| {
+            p["version"]
+                .as_str()?
+                .split('.')
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .is_some_and(|major| major >= 7)
 }
 
 fn canonical(path: &Path) -> PathBuf {

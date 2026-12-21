@@ -218,7 +218,10 @@ impl Hub {
                     _ = timer.tick() => {
                         r.evict_warm_headless();
                         let dead: Vec<_> = r.groups.iter_mut().filter_map(|(&id, g)| (!g.tick()).then_some(id)).collect();
-                        for id in dead { r.remove_group(id, "language server session stopped"); }
+                        for id in dead {
+                            let why = r.groups[&id].failure.clone();
+                            r.remove_group(id, why.as_deref().unwrap_or("language server session stopped"));
+                        }
                     },
                     _ = r.tasks.join_next(), if !r.tasks.is_empty() => {}
                 }
@@ -329,9 +332,16 @@ async fn serve(gid: Id, mut child: lsp::Child, mut rx: Inbox, tx: mpsc::Sender<E
     let mut input = BufReader::new(child.take_stdout().unwrap());
     let (mut out, mut err) = (child.take_stdin().unwrap(), child.take_stderr().unwrap());
     let ev = tx.clone();
+    let tail = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let log = tail.clone();
     let mut errors = tokio::spawn(async move {
         let mut buf = [0; 8192];
         while let Ok(n @ 1..) = err.read(&mut buf).await {
+            let mut log = log.lock().unwrap();
+            log.extend_from_slice(&buf[..n]);
+            let extra = log.len().saturating_sub(4096);
+            log.drain(..extra);
+            drop(log);
             let c = Arc::new(buf[..n].to_vec());
             let m = act(move |r| {
                 if let Some(g) = r.groups.get(&gid) {
@@ -377,7 +387,21 @@ async fn serve(gid: Id, mut child: lsp::Child, mut rx: Inbox, tx: mpsc::Sender<E
     drop(out);
     _ = tokio::time::timeout(Duration::from_millis(50), &mut errors).await;
     errors.abort();
-    _ = tx.send(act(move |r| _ = r.remove_group(gid, &why))).await;
+    let log = String::from_utf8_lossy(&tail.lock().unwrap()).into_owned();
+    let stop = act(move |r| {
+        // Before initialization the only explanation is on standard error.
+        let early = r.groups.get(&gid).filter(|g| g.result.is_none());
+        let why = match early {
+            None => why,
+            Some(g) => match (&g.failure, log.trim()) {
+                (Some(failure), _) => failure.clone(),
+                (None, "") => g.failed(&why),
+                (None, log) => g.failed(log),
+            },
+        };
+        r.remove_group(gid, &why);
+    });
+    _ = tx.send(stop).await;
     if tokio::time::timeout(GRACE, child.wait()).await.is_err() {
         child.kill_tree();
         _ = child.wait().await;

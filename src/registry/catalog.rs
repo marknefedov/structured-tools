@@ -229,7 +229,8 @@ pub(super) fn servers() -> Vec<ServerSpec> {
         s!("tofu-ls serve", "tofu,tf:opentofu tfvars:opentofu-vars", ".terraform.lock.hcl", 90),
         s!("tombi lsp", "toml", "", 49, filenames: Some(TOML_FILES)),
         s!("ts_query_ls", "", "", 50, filenames: Some(&[("highlights.scm", "tsq"), ("indents.scm", "tsq"), ("injections.scm", "tsq"), ("locals.scm", "tsq"), ("tags.scm", "tsq"), ("textobjects.scm", "tsq")])),
-        s!("tsc --lsp --stdio", JS_TS!(), JS_ROOTS, 105, enabled: false),
+        // Only TypeScript 7 and later. See native_typescript.
+        s!("tsc --lsp --stdio", JS_TS!(), JS_ROOTS, 105),
         s!("tsgo --lsp --stdio", JS_TS!(), JS_ROOTS, 95),
         s!("tsp-server --stdio", "tsp:typespec", "tspconfig.yaml", 50),
         s!("ty server", PYTHON, "ty.toml pyproject.toml", 85),

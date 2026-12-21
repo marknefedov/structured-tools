@@ -35,23 +35,30 @@ pub fn edits(root: &Path, plan: &Plan, name: &str) -> Option<Value> {
         .map(|c| (c.path.as_path(), c.after.as_str()))
         .collect();
     let mut review = scan(root, &path, name, overlay, None);
-    if matches!(plan.kind, crate::edits::Kind::Rename(_)) {
-        let (sites, more) = comment_edits(root, &plan.changes, plan.source.encoding);
-        if !sites.is_empty() {
-            let info = review.get_or_insert_with(|| json!({}));
-            info["possible_comment_edits"] = json!(sites);
-            if more {
-                info["more_comment_edits"] = json!(true);
-            }
-        }
+    if matches!(plan.kind, crate::edits::Kind::Rename(_))
+        && let Some(Value::Object(hints)) = comment_edits(root, plan)
+    {
+        review
+            .get_or_insert_with(|| json!({}))
+            .as_object_mut()?
+            .extend(hints);
     }
     review
+}
+
+pub fn comment_edits(root: &Path, plan: &Plan) -> Option<Value> {
+    let (sites, more) = comment_sites(root, &plan.changes, plan.source.encoding);
+    let mut info = json!({"possible_comment_edits":sites});
+    if more {
+        info["more_comment_edits"] = json!(true);
+    }
+    (!sites.is_empty()).then_some(info)
 }
 
 // A server may also rename an unrelated method in a documentation example.
 // Sample edited qualified names on comment lines, in the pre-edit buffer.
 // This is a hint only. Never remove edits from the server's validated plan.
-fn comment_edits(
+fn comment_sites(
     root: &Path,
     changes: &[crate::edits::Change],
     enc: PositionEncoding,
@@ -677,7 +684,7 @@ mod tests {
                 before: before.clone(),
                 ..Default::default()
             };
-            let (sites, more) = comment_edits(&root, &[change], enc);
+            let (sites, more) = comment_sites(&root, &[change], enc);
             assert!(more);
             assert_eq!(sites, ["int.go:2", "int.go:5", "int.go:8", "int.go:11"]);
         }

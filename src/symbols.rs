@@ -52,15 +52,50 @@ fn receiver_method(name: &str, target: &str) -> bool {
     !owner.is_empty() && (owner == bare || owner == recv) && method == member
 }
 
+// rust-analyzer nests methods under "impl Trait for Type<T>". Accept the
+// Type/method spelling used everywhere else.
+fn impl_method(path: &str, target: &str) -> bool {
+    let Some((owner, method)) = target.split_once('/') else {
+        return false;
+    };
+    let Some((parent, member)) = path.rsplit_once('/') else {
+        return false;
+    };
+    if member != method {
+        return false;
+    }
+    let block = parent.rsplit('/').next().unwrap_or(parent);
+    let Some(mut rest) = block.strip_prefix("impl") else {
+        return false;
+    };
+    if rest.starts_with('<') {
+        let mut depth = 0;
+        let end = rest.char_indices().find_map(|(i, c)| {
+            depth += i32::from(c == '<') - i32::from(c == '>' && !rest[..i].ends_with('-'));
+            (depth == 0).then_some(i + 1)
+        });
+        rest = &rest[end.unwrap_or(rest.len())..];
+    } else if !rest.starts_with(' ') {
+        return false;
+    }
+    let ty = rest.rsplit(" for ").next().unwrap_or(rest).trim();
+    let ty = ty.trim_start_matches(['&', '*']).trim_start_matches("mut ");
+    let bare = ty.split(['<', ' ']).next().unwrap_or(ty);
+    owner == ty || owner == bare || bare.rsplit("::").next() == Some(owner)
+}
+
 pub(crate) fn resolve_rows(list: &[V], target: &str, allow_short: bool) -> Reply {
     let mut hits: Vec<_> = list
         .iter()
         .filter(|s| {
             matches(s, target)
                 || (allow_short
-                    && s["name"]
+                    && (s["name"]
                         .as_str()
-                        .is_some_and(|name| receiver_method(name, target)))
+                        .is_some_and(|name| receiver_method(name, target))
+                        || s["name_path"]
+                            .as_str()
+                            .is_some_and(|path| impl_method(path, target))))
         })
         .take(10)
         .collect();
@@ -91,6 +126,19 @@ pub(crate) fn resolve_rows(list: &[V], target: &str, allow_short: bool) -> Reply
                 .is_some_and(|name| receiver_method(name, &path))
         }) {
             return resolve_rows(list, &path, true);
+        }
+    }
+    // Type.method, Type::method and Type#method name the same path. Try them
+    // only when the literal spelling has no match.
+    if allow_short && hits.is_empty() && !target.contains(['/', '(']) {
+        let path = target.replace("::", "/").replace(['.', '#'], "/");
+        if path != target && !path.split('/').any(str::is_empty) {
+            return resolve_rows(list, &path, true).map_err(|e| {
+                let missing = format!("no symbol named {path}");
+                e.to_string()
+                    .replace(&missing, &format!("no symbol named {target}"))
+                    .into()
+            });
         }
     }
     if hits.len() > 1 {
@@ -361,6 +409,7 @@ pub async fn reference_rows(
         return Ok(data);
     }
     let mut files = BTreeMap::<String, BTreeMap<u64, BTreeSet<u64>>>::new();
+    let mut excluded = 0;
     // Decode alternate URI spellings once per file, never per occurrence.
     let mut keys = HashMap::new();
     for row in data.as_array().ok_or("invalid reference list")? {
@@ -369,6 +418,7 @@ pub async fn reference_rows(
             let uri = uri_key(raw);
             accepts(&uri).then_some(uri)
         }) else {
+            excluded += 1;
             continue;
         };
         if *uri == src.uri && declaration == Some(&row["range"]) {
@@ -392,7 +442,21 @@ pub async fn reference_rows(
             }
             result[display_path(&pool.root, &uri)] = json!(numbers);
         }
-        return Ok(result);
+        return Ok(note_excluded(result, excluded));
+    }
+    if format.starts_with("lines") {
+        let wanted: Vec<_> = files.keys().filter(|u| **u != src.uri).cloned().collect();
+        let mut texts = pool.texts(wanted, src.revision).await?;
+        texts.insert(src.uri.clone(), src.text.clone());
+        let (root, encoding, scopes) = (pool.root.clone(), src.encoding, format == "lines_scope");
+        let rows = move || Ok(lines(&root, encoding, files, &texts, scopes));
+        let rows = tokio::task::spawn_blocking(rows);
+        let rows = rows.await.map_err(|e| crate::Error::from(e.to_string()))?;
+        let mut out = json!({"rows":rows?});
+        if excluded > 0 {
+            out[EXCLUDED] = json!(excluded);
+        }
+        return Ok(out);
     }
     let usage = matches!(format, "usage" | "usage_source");
     let mut result = if usage {
@@ -402,27 +466,24 @@ pub async fn reference_rows(
     };
     let mut sample = crate::impact::Sample::default();
     let mut omitted = 0;
-    let mut remaining = 120;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let deadline = src.deadline.map_or(deadline, |end| end.min(deadline));
-    for (i, (uri, lines)) in files.into_iter().enumerate() {
+    // Line numbers are cheap to list in full. Only quoted source is capped.
+    let quoted = matches!(format, "sites" | "usage_source");
+    let mut remaining = if format == "sites" {
+        QUOTED
+    } else {
+        usize::MAX
+    };
+    let mut quotes = QUOTED;
+    let wanted = files.keys().filter(|uri| **uri != src.uri).cloned();
+    let texts = pool.texts(wanted.collect(), src.revision).await?;
+    for (uri, lines) in files {
         let count = lines.len();
-        if remaining == 0 || i >= 48 || std::time::Instant::now() >= deadline {
-            omitted += count;
-            continue;
-        }
         let source = if uri == src.uri {
-            Some(src.clone())
-        } else if let Ok(path) = uri_path(&pool.root, &uri) {
-            let time = deadline.saturating_duration_since(std::time::Instant::now());
-            tokio::time::timeout(time, pool.source_in_group(&path, src.group))
-                .await
-                .ok()
-                .and_then(Result::ok)
+            Some(&src.text)
         } else {
-            None
+            texts.get(&uri)
         };
-        let Some(source) = source.filter(|s| s.revision == src.revision) else {
+        let Some(source) = source.filter(|_| remaining > 0) else {
             omitted += count;
             continue;
         };
@@ -430,7 +491,7 @@ pub async fn reference_rows(
         let (mut calls, mut other) = (vec![], vec![]);
         let mut seen = 0;
         let path = display_path(&pool.root, &uri);
-        let mut iter = source.text.lines().enumerate();
+        let mut iter = source.lines().enumerate();
         while let Some((n, line)) = iter.next() {
             if seen == remaining || seen == count {
                 break;
@@ -456,8 +517,13 @@ pub async fn reference_rows(
                             other.push(n + 1);
                         }
                     }
-                    if format == "usage_source" && before != other.len() {
-                        rows.push(json!([n + 1, line]));
+                    if quoted && before != other.len() {
+                        if quotes == 0 {
+                            omitted += 1;
+                        } else {
+                            quotes -= 1;
+                            rows.push(json!([n + 1, line]));
+                        }
                     }
                 } else {
                     rows.push(json!([n + 1, bytes, line]));
@@ -483,7 +549,104 @@ pub async fn reference_rows(
     if omitted != 0 {
         result["omitted"] = json!(omitted);
     }
-    Ok(result)
+    Ok(note_excluded(result, excluded))
+}
+
+// Rows of path, one-based line and byte column, whether the use is a call, the
+// source line, and on request the innermost enclosing declaration.
+fn lines(
+    root: &Path,
+    encoding: PositionEncoding,
+    files: BTreeMap<String, BTreeMap<u64, BTreeSet<u64>>>,
+    texts: &HashMap<String, std::sync::Arc<String>>,
+    scopes: bool,
+) -> Vec<V> {
+    let mut out = vec![];
+    for (uri, positions) in files {
+        let path = display_path(root, &uri);
+        let text = texts.get(&uri).map(|t| t.as_str()).unwrap_or_default();
+        let index = scopes
+            .then(|| crate::peek::Index::parse(Path::new(&path), text, &|_| false).ok())
+            .flatten();
+        let mut wanted = positions.into_iter().peekable();
+        let mut start = 0;
+        for (n, raw) in text.split_inclusive('\n').enumerate() {
+            let Some((_, cols)) = wanted.next_if(|(line, _)| *line == n as u64) else {
+                start += raw.len();
+                continue;
+            };
+            let line = raw.trim_end_matches(['\n', '\r']);
+            for col in cols {
+                let at = json!({"line":0,"character":col});
+                let byte = encoding.offset(line, &at).unwrap_or(0);
+                let shown: String = if line.len() > 400 {
+                    let from = line.floor_char_boundary(byte.saturating_sub(120));
+                    line[from..].chars().take(300).collect()
+                } else {
+                    line.to_owned()
+                };
+                let call = call_syntax(&line[byte..]);
+                let mut row = json!([path, n + 1, byte + 1, call, shown]);
+                if let Some(scope) = index.as_ref().and_then(|i| i.scope(text, n + 1, start + byte))
+                {
+                    row.as_array_mut().unwrap().push(json!(scope));
+                }
+                out.push(row);
+            }
+            start += raw.len();
+        }
+        // Keep positions in files that could not be read back.
+        for (line, cols) in wanted {
+            out.extend(cols.iter().map(|_| json!([path, line + 1, 1, false, ""])));
+        }
+    }
+    out
+}
+
+// Direct calls, including f<T>(x), f::<T>(x), f[T](x), f?.(x) and f!(x).
+fn call_syntax(tail: &str) -> bool {
+    let word = |c: char| c == '_' || c == '$' || c == '#' || c.is_alphanumeric();
+    let mut rest = tail.trim_start_matches(word);
+    if rest.len() == tail.len() {
+        return false;
+    }
+    rest = rest.strip_prefix("::").filter(|r| r.starts_with('<')).unwrap_or(rest);
+    if let Some(open) = rest.chars().next().filter(|c| matches!(c, '<' | '[')) {
+        let close = if open == '<' { '>' } else { ']' };
+        let mut depth = 0;
+        let end = rest.char_indices().find_map(|(i, c)| {
+            depth += i32::from(c == open) - i32::from(c == close && !rest[..i].ends_with(['-', '=']));
+            (depth == 0).then_some(i + 1)
+        });
+        rest = &rest[end.unwrap_or(rest.len())..];
+    }
+    let rest = rest.strip_prefix("?.").or_else(|| rest.strip_prefix('!')).unwrap_or(rest);
+    rest.trim_start().starts_with('(')
+}
+
+#[test]
+fn call_syntax_by_language() {
+    for tail in ["f(a)", "f (a)", "f<T>(a)", "f::<Vec<u8>>()", "f[int](a)", "f?.(a)", "f!(a)", "#f()"] {
+        assert!(call_syntax(tail), "{tail}");
+    }
+    for tail in ["f, g()", "f)", "f<T> = (", "f::g()", "(f)()", "f: (a) => b", "f::<Fn() -> T>;"] {
+        assert!(!call_syntax(tail), "{tail}");
+    }
+}
+
+// An empty answer after filtering must not read as "no uses". The caller
+// moves this marker out of the result before showing it.
+pub(crate) const EXCLUDED: &str = "_excluded";
+const QUOTED: usize = 400;
+fn note_excluded(mut result: V, excluded: usize) -> V {
+    let empty = result.as_object().is_some_and(|o| {
+        o.values()
+            .all(|v| v.as_object().is_some_and(serde_json::Map::is_empty))
+    });
+    if excluded > 0 && empty {
+        result[EXCLUDED] = json!(excluded);
+    }
+    result
 }
 
 // This is a spelling hint at the precise reference column, not a parser.
@@ -692,7 +855,9 @@ fn dotted_receiver_preserves_literal_names() {
         }
     }
     let nested = rows(&json!([{"name":"Int","children":[{"name":"Add"}]}]));
-    assert!(resolve_rows(&nested, "Int.Add", true).is_err());
+    let add = resolve_rows(&nested, "Int.Add", true).unwrap();
+    assert_eq!(add["name_path"], "Int/Add");
+    assert!(resolve_rows(&nested, "Int.Add", false).is_err());
 }
 
 #[test]
@@ -725,4 +890,46 @@ fn short_reads_preserve_exact_and_ambiguous_names() {
         resolve_rows(&list[..3], "Get", true).unwrap()["name"],
         "(T).Get"
     );
+}
+
+#[test]
+fn rust_impl_spellings() {
+    let row = |path: &str| json!({"name":leaf(path),"name_path":path});
+    let list = [
+        row("impl Function/name"),
+        row("impl<'a, F: Fn() -> T, T> Heap<T>/push"),
+        row("tests/impl fmt::Display for Wrapper<'_>/fmt"),
+        row("impl From<Heap<u8>> for io::Error/from"),
+        row("implement/name"),
+        row("Class/run"),
+    ];
+    for (query, path) in [
+        ("Function/name", 0),
+        ("Function::name", 0),
+        ("Heap::push", 1),
+        ("Heap<T>/push", 1),
+        ("Wrapper.fmt", 2),
+        ("Error/from", 3),
+        ("Class.run", 5),
+        ("Class#run", 5),
+    ] {
+        let hit = resolve_rows(&list, query, true).unwrap();
+        assert_eq!(hit["name_path"], list[path]["name_path"], "{query}");
+        assert!(resolve_rows(&list, query, false).is_err(), "{query}");
+    }
+    let err = resolve_rows(&list, "Heap.pop", true).unwrap_err();
+    assert_eq!(err.to_string(), "no symbol named Heap.pop");
+    let twice = [row("impl A/f"), row("impl T for A/f")];
+    let err = resolve_rows(&twice, "A::f", true).unwrap_err().to_string();
+    assert!(err.contains("/impl T for A/f"), "{err}");
+}
+
+#[test]
+fn only_empty_results_mention_the_filter() {
+    let empty = json!({"call_like":{},"other":{}});
+    assert_eq!(note_excluded(empty.clone(), 0), empty);
+    assert_eq!(note_excluded(empty, 21)[EXCLUDED], 21);
+    assert_eq!(note_excluded(json!({}), 2)[EXCLUDED], 2);
+    let some = json!({"call_like":{"a":[1]},"other":{}});
+    assert_eq!(note_excluded(some.clone(), 2), some);
 }

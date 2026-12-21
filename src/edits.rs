@@ -462,6 +462,7 @@ pub struct Rename {
     pub verify: bool,
     // None leaves the server plan intact. Some counts skipped Go comment edits.
     pub skipped_comments: Option<usize>,
+    pub at: V,
 }
 pub enum Kind {
     Structural,
@@ -532,14 +533,19 @@ pub fn plan(p: &Pool, src: &Source, ws: V, dry: bool, at: Time, v: i64, g: Guard
     })
 }
 impl Plan {
-    pub fn review(&self, root: &Path) -> Result<Option<V>> {
+    pub fn review(&self, root: &Path) -> Result<(Option<V>, Option<crate::audit::Audit>)> {
         match &self.kind {
             Kind::Rename(r) if r.verify => {
-                let mut review = crate::review::edits(root, self, &r.old);
+                let audit = self.audit(root, &r.old);
+                // Fall back to a plain text scan for other languages.
+                let mut review = match &audit {
+                    Some(_) => crate::review::comment_edits(root, self),
+                    None => crate::review::edits(root, self, &r.old),
+                };
                 if let Some(count) = r.skipped_comments {
                     review.get_or_insert_with(|| json!({}))["skipped_comment_edits"] = json!(count);
                 }
-                Ok(review)
+                Ok((review, audit))
             }
             Kind::Delete(name) => {
                 // Incomplete workspace indexes can return just the declaration.
@@ -547,10 +553,25 @@ impl Plan {
                 if let Some(report) = crate::review::edits(root, self, name) {
                     return Err(format!("cannot verify deletion, review possible references or incomplete scan: {report}").into());
                 }
-                Ok(None)
+                Ok((None, None))
             }
-            _ => Ok(None),
+            _ => Ok((None, None)),
         }
+    }
+
+    // Compare the text before the edit with the edits themselves.
+    fn audit(&self, root: &Path, name: &str) -> Option<crate::audit::Audit> {
+        let source = file_path(&self.source.uri)?;
+        let mut known = crate::audit::Known::new();
+        let mut overlay = std::collections::HashMap::new();
+        for change in &self.changes {
+            let rel = crate::rel_str(change.path.strip_prefix(root).ok()?).ok()?;
+            let ranges = items(&change.edits).iter().map(|e| &e["range"]);
+            crate::audit::insert(&mut known, rel.clone(), ranges);
+            overlay.insert(rel, change.before.clone());
+        }
+        let enc = self.source.encoding;
+        crate::audit::scan(root, &source, name, &known, enc, &overlay, |_| true)
     }
 
     pub fn validate(&mut self, open: &[Option<V>], get: impl Fn(&str) -> Option<i64>) -> Reply {
@@ -680,6 +701,7 @@ fn edit_validation() {
         new: "x".into(),
         verify: false,
         skipped_comments: None,
+        at: V::Null,
     };
     let exact =
         |text, edit: V| transform(text, &json!([edit]), PositionEncoding::Utf16, Some(&rename));
@@ -769,6 +791,7 @@ fn keep_go_comments_filters_the_preview_and_disk_plan_identically() {
                 new: "Bar".into(),
                 verify: true,
                 skipped_comments: Some(0),
+                at: V::Null,
             }),
         };
         let payload = plan.validate(&open, |_| Some(1)).unwrap();

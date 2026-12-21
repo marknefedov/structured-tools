@@ -25,7 +25,7 @@ fn limit(key: &str, fallback: u64, max: u64) -> Duration {
 }
 pub(crate) const INDEXING: &str = "workspace still indexing, retry shortly";
 pub(crate) fn request_limit() -> Duration {
-    limit("STRUCTURED_TOOLS_TIMEOUT_SECS", 40, 90)
+    limit("STRUCTURED_TOOLS_TIMEOUT_SECS", 100, 3600)
 }
 pub(super) fn array(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
@@ -211,6 +211,7 @@ pub(super) struct Group {
     warmup: Option<(Instant, bool)>,
     quiescent: Option<bool>,
     health: Option<String>,
+    pub failure: Option<String>,
 }
 impl Group {
     pub fn new(gid: Id, out: Out, cmd: Vec<OsString>, pid: u32, root: PathBuf, rev: Rev) -> Self {
@@ -236,6 +237,7 @@ impl Group {
             warmup: None,
             quiescent: None,
             health: None,
+            failure: None,
             peers: BTreeMap::new(),
             requests: BTreeMap::new(),
             registrations: BTreeMap::new(),
@@ -685,6 +687,10 @@ impl Group {
                 p.out.send(msg.clone());
             }
             if self.out.3 {
+                let why = msg["error"]["message"]
+                    .as_str()
+                    .unwrap_or("no reason given");
+                self.failure = Some(self.failed(why));
                 return;
             }
             self.result = Some(msg["result"].take());
@@ -935,6 +941,15 @@ impl Group {
         self.send_callback(id, m, true, Callback::Edit(reply, fs, g));
         rx
     }
+    // Name the server and keep its own words. The next step is usually there.
+    pub fn failed(&self, why: &str) -> String {
+        let server = self.server_name().unwrap_or("language server");
+        let why: String = why.split_whitespace().collect::<Vec<_>>().join(" ");
+        format!(
+            "{server} failed to start: {}",
+            why.chars().take(400).collect::<String>()
+        )
+    }
     pub fn stopped(&mut self, reason: &str) {
         if !self.headless() {
             self.bump(None);
@@ -1130,7 +1145,8 @@ impl Group {
         let idle_lim = limit("STRUCTURED_TOOLS_LSP_IDLE_SECS", 600, u64::MAX);
         self.keep_warm &= !(self.idle() && self.last_used.elapsed() >= idle_lim);
         !self.out.3
-            && (self.initialized || self.started.elapsed().as_secs() < 90)
+            && (self.initialized
+                || self.started.elapsed() < request_limit().max(Duration::from_secs(90)))
             && (!self.headless() || self.keep_warm && !self.private)
     }
 }

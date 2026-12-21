@@ -566,7 +566,9 @@ fn remove(reg: Option<&Registry>, data: &Manifest, args: &[OsString]) -> Result<
 fn sync(reg: &Registry, data: &Manifest, prune: bool) -> Plan {
     let mut found: BTreeMap<_, (&ServerSpec, PathBuf)> = BTreeMap::new();
     let mut errors = BTreeMap::new();
-    for spec in reg.server_specs().values().filter(|s| s.enabled) {
+    // tsc is mostly run as a compiler. Only add its launcher on request.
+    let shared = |s: &&ServerSpec| s.enabled && s.name != "tsc";
+    for spec in reg.server_specs().values().filter(shared) {
         let Some(name) = eligible(&spec.name, &spec.command) else {
             continue;
         };

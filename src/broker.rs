@@ -12,7 +12,7 @@ const LOCAL: std::net::Ipv4Addr = std::net::Ipv4Addr::LOCALHOST;
 pub const MAX_KEEP_WARM: u64 = 3600;
 const HELLO: Duration = Duration::from_secs(2);
 const MAX_LINE: u64 = MAX_FRAME_BYTES as u64 + 1;
-fn endpoint(root: &Path) -> Result<PathBuf> {
+pub fn private_dir() -> Result<PathBuf> {
     #[cfg(unix)]
     let dir = {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -29,9 +29,13 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
     let dir = env::temp_dir().join("structured-tools");
     #[cfg(not(unix))]
     fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+fn endpoint(root: &Path) -> Result<PathBuf> {
+    let dir = private_dir()?;
     let mut h = std::hash::DefaultHasher::new();
-    // Older brokers would silently ignore the Go comment preservation option.
-    std::hash::Hash::hash(&(root, VERSION, 12), &mut h);
+    // Older brokers would silently ignore audit requests.
+    std::hash::Hash::hash(&(root, VERSION, 13), &mut h);
     Ok(dir.join(format!("{:016x}.addr", std::hash::Hasher::finish(&h))))
 }
 fn connect(path: &Path) -> Result<TcpStream> {
@@ -46,7 +50,9 @@ fn connect(path: &Path) -> Result<TcpStream> {
     c.read_exact(&mut proof)?;
     ensure!(proof == rec[2..18], "wrong broker");
     c.write_all(&rec[18..])?;
-    c.set_read_timeout(Some(secs(180)))?;
+    // Leave room for a slow request, its retries and the audit after it.
+    let wait = crate::mux::request_limit() + secs(80);
+    c.set_read_timeout(Some(wait.max(secs(180))))?;
     c.set_write_timeout(Some(secs(30)))?;
     Ok(c)
 }
@@ -135,6 +141,14 @@ pub struct Client(PathBuf, BufReader<TcpStream>);
 impl Client {
     pub fn open(root: PathBuf) -> Result<Self> {
         Ok(Self(root.clone(), BufReader::new(socket(&root, &[])?)))
+    }
+    /// Reach a running broker without ever starting one.
+    pub fn existing(root: &Path) -> Option<Self> {
+        let mut sock = connect(&endpoint(root).ok()?).ok()?;
+        let header = b"[]";
+        sock.write_all(&(header.len() as u32).to_be_bytes()).ok()?;
+        sock.write_all(header).ok()?;
+        Some(Self(root.to_owned(), BufReader::new(sock)))
     }
     pub fn call_or_reconnect(&mut self, params: &Value) -> Result<(Value, bool)> {
         self.call_existing(params).or_else(|err| {
@@ -269,7 +283,9 @@ async fn session(
             _ = stream.fill_buf() => return Ok(()),
             res = tools::run(&pool, call) => res.map_or_else(|e| json!({"error": e.to_string()}), |d| json!({"result": d})),
         };
-        if reply.get("result").is_some() && secs > 0 {
+        // A timeout during indexing must not throw the index away.
+        let busy = reply["error"] == crate::mux::INDEXING;
+        if (busy || reply.get("result").is_some()) && secs > 0 {
             *grace = Duration::from_secs(secs);
         }
         let bytes = format!("{reply}\n");

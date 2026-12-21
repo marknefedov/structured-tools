@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Use shell locally. Batch related methods with read_symbol(name=[...]). For collisions try references(names,format=usage). Batch incoming_calls(names), inspect multiple for repeats. Check index gaps. Review feedback, run project tests and type checks.";
+pub const GUIDE: &str = "Paths absolute or project-relative. Lines one-based. Use shell locally. Batch related methods with read_symbol(name=[...]). For exact uses try references(names,format=usage,audit=true): it explains every other same-spelled match, so only unaccounted entries need a text search. Batch incoming_calls(names), inspect multiple for repeats. Review feedback, run project tests and type checks.";
 
+#[derive(Clone)]
 pub struct Options {
     pub batch: bool,
     pub within: Option<PathBuf>,
@@ -203,7 +204,7 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
     let path = args.next().ok_or(usage)??;
     if matches!(path, "--help" | "-h") {
         println!(
-            "{usage}\nUse a project-relative directory for --within. Inspect results and any review hints. A failed symbol sets a nonzero exit code."
+            "{usage}\n--within takes a directory relative to the current one, like FILE. Inspect results and any review hints. A failed symbol sets a nonzero exit code."
         );
         return Ok(());
     }
@@ -224,8 +225,10 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
     }
     ensure!(!names.is_empty(), "{usage}");
     options["names"] = json!(names);
+    let mut session = crate::McpSession::cli()?;
+    rebase(&session, &mut options)?;
     let params = json!({"name":"incoming_calls","arguments":options});
-    let (data, review) = query_cli(&params)?;
+    let (data, review) = query_session(&mut session, &params)?;
     let errors = data
         .as_object()
         .is_some_and(|rows| rows.values().any(|r| r.get("error").is_some()));
@@ -239,14 +242,14 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
 }
 
 pub fn refs_cli(args: &[std::ffi::OsString]) -> Result<()> {
-    let usage = "usage: structured-tools refs FILE NAME... [--root DIR] [--within DIR] [--exclude-tests] [--coverage] [--source | --usage | --usage-source]";
+    let usage = "usage: structured-tools refs FILE NAME... [--root DIR] [--within DIR] [--exclude-tests] [--audit] [--coverage] [--json | --source | --usage | --usage-source]";
     let mut args = args
         .iter()
         .map(|arg| arg.to_str().ok_or("expected UTF-8 argument"));
     let path = args.next().ok_or(usage)??;
     if matches!(path, "-h" | "--help") {
         println!(
-            "{usage}\nOne-based occurrences for 1 to 16 symbols in one file. Multiple names return a map keyed by name. --source shows [line, byte columns, text]. --usage requests no declaration and separates call-like syntax from other references. --usage-source also shows [line, text] for other uses.\nReferences come from the language server for the active build. --coverage wraps results with server, root and indexing state (null if unavailable). An idle index can still miss uses."
+            "{usage}\nExact references by file and one-based line for 1 to 16 symbols declared in FILE. Names are unique names or Type/method. Several names return a map.\n--audit   also account for every other whole-word match of the name: other symbols, comments, strings, and an unaccounted list with the reason the server could not see each one (build tags, cfg, macros, untyped receivers). An empty list means no text search is needed. Implies --usage.\n--usage   split calls from other uses. --usage-source adds the text of other uses. --source shows [line, byte columns, text].\n--within  directory relative to the current one, like FILE. --root changes the base for both.\n--coverage adds the server, root and indexing state."
         );
         return Ok(());
     }
@@ -256,10 +259,12 @@ pub fn refs_cli(args: &[std::ffi::OsString]) -> Result<()> {
     let mut format = "occurrences";
     while let Some(arg) = args.next() {
         match arg? {
+            "--json" => {}
             "--source" if format == "occurrences" => format = "sites",
             "--usage" if format == "occurrences" => format = "usage",
             "--usage-source" if format == "occurrences" => format = "usage_source",
             "--coverage" if options.get("coverage").is_none() => options["coverage"] = json!(true),
+            "--audit" if options.get("audit").is_none() => options["audit"] = json!(true),
             "--exclude-tests" if options.get("exclude_tests").is_none() => {
                 options["exclude_tests"] = json!(true)
             }
@@ -280,9 +285,19 @@ pub fn refs_cli(args: &[std::ffi::OsString]) -> Result<()> {
     } else {
         options["name"] = json!(names[0]);
     }
+    if options["audit"] == true && format == "occurrences" {
+        format = "usage";
+    }
     options["format"] = json!(format);
+    let mut session = crate::McpSession::cli()?;
+    rebase(&session, &mut options)?;
     let params = json!({"name":"references","arguments":options});
-    let (data, _) = query_cli(&params)?;
+    let (data, review) = query_session(&mut session, &params)?;
+    if let Some(excluded) = review.as_ref().and_then(|r| r["excluded"].as_object()) {
+        for (name, count) in excluded {
+            eprintln!("{name}: no uses in scope, {count} elsewhere in the project");
+        }
+    }
     crate::write_json(&mut std::io::stdout().lock(), &data)?;
     let data = if params["arguments"]["coverage"] == true {
         &data["results"]
@@ -301,6 +316,35 @@ pub fn refs_cli(args: &[std::ffi::OsString]) -> Result<()> {
         !partial,
         "partial reference results, check errors and omitted lines"
     );
+    Ok(())
+}
+
+// FILE and --within read the same way: from --root when given, otherwise from
+// the current directory. A project-relative directory still works when the
+// current directory has no such entry.
+fn rebase(session: &crate::McpSession, options: &mut Value) -> Result<()> {
+    let Some(raw) = options["within"].as_str().map(str::to_owned) else {
+        return Ok(());
+    };
+    if options.get("root").is_some() {
+        return Ok(());
+    }
+    let (root, _) = session.resolve(options["path"].as_str(), None)?;
+    let local = session.cwd.join(&raw);
+    if local.is_dir() {
+        let local = local.canonicalize()?;
+        let rel = local
+            .strip_prefix(&root)
+            .map_err(|_| format!("{raw} is outside project root {}", crate::lsp::disp(&root)))?;
+        let rel = crate::rel_str(rel)?;
+        options["within"] = json!(if rel.is_empty() { "." } else { &rel });
+    } else {
+        ensure!(
+            root.join(&raw).is_dir(),
+            "no directory {raw} here or in project root {}",
+            crate::lsp::disp(&root)
+        );
+    }
     Ok(())
 }
 
@@ -324,7 +368,7 @@ pub(crate) fn query_session(
         let remaining = deadline.saturating_duration_since(Instant::now());
         ensure!(
             remaining > std::time::Duration::from_secs(1),
-            "workspace still indexing, try STRUCTURED_TOOLS_TIMEOUT_SECS=90"
+            "workspace still indexing. It continues in the background, so run the same command again. STRUCTURED_TOOLS_TIMEOUT_SECS sets a longer wait"
         );
         std::thread::sleep(std::time::Duration::from_secs(1));
     };

@@ -4,51 +4,77 @@ use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::path::Path;
 
-const USAGE: &str =
-    "usage: structured-tools rename FILE NAME NEW [--apply] [--keep-comments] [--full]";
+const USAGE: &str = "usage: structured-tools rename FILE NAME=NEW... [FILE NAME=NEW...] [--apply] [--keep-comments] [--full]\n       structured-tools rename FILE NAME NEW [--apply] [--keep-comments] [--full]";
 const SAMPLE: usize = 4;
+const LIMIT: usize = 32;
 
-fn request(args: &[&str]) -> Result<(Value, bool)> {
-    let [path, name, new, options @ ..] = args else {
-        return Err(USAGE.into());
-    };
-    ensure!(
-        args[..3]
-            .iter()
-            .all(|s| !s.starts_with('-') && !s.trim().is_empty()),
-        "{USAGE}"
-    );
-    let (mut apply, mut full, mut keep) = (false, false, false);
-    for option in options {
-        match *option {
-            "--apply" if !apply => apply = true,
-            "--full" if !full => full = true,
-            "--keep-comments" if !keep && path.ends_with(".go") => keep = true,
+#[derive(Debug, PartialEq)]
+struct Job<'a> {
+    path: &'a str,
+    name: &'a str,
+    new: &'a str,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Request<'a> {
+    jobs: Vec<Job<'a>>,
+    apply: bool,
+    full: bool,
+    keep: bool,
+}
+
+fn request<'a>(args: &[&'a str]) -> Result<Request<'a>> {
+    let mut out = Request::default();
+    let mut words = vec![];
+    for arg in args {
+        match *arg {
+            "--apply" if !out.apply => out.apply = true,
+            "--full" if !out.full => out.full = true,
+            "--keep-comments" if !out.keep => out.keep = true,
+            word if !word.starts_with('-') && !word.trim().is_empty() => words.push(word),
             _ => return Err(USAGE.into()),
         }
     }
-    let mut params = json!({
-        "name": if apply { "rename_symbol" } else { "rename_preview" },
-        "arguments": {"path":path, "name":name, "new_name":new}
-    });
-    if keep {
-        params["arguments"]["_keep_comments"] = json!(true);
+    if let [path, name, new] = words[..]
+        && !name.contains('=')
+        && !new.contains('=')
+    {
+        out.jobs.push(Job { path, name, new });
+    } else {
+        let mut file = None;
+        let mut used = true;
+        for word in words {
+            // The new name is an identifier, so split at the last sign.
+            if let Some((name, new)) = word.rsplit_once('=') {
+                let path = file.ok_or(USAGE)?;
+                ensure!(!name.is_empty() && !new.is_empty(), "{USAGE}");
+                out.jobs.push(Job { path, name, new });
+                used = true;
+            } else {
+                ensure!(used, "{USAGE}");
+                (file, used) = (Some(word), false);
+            }
+        }
+        ensure!(used && !out.jobs.is_empty(), "{USAGE}");
     }
-    if apply && full {
-        params["arguments"]["format"] = json!("full");
-    }
-    Ok((params, full))
+    ensure!(out.jobs.len() <= LIMIT, "expected up to {LIMIT} renames");
+    ensure!(
+        !out.keep || out.jobs.iter().all(|j| j.path.ends_with(".go")),
+        "--keep-comments requires Go files"
+    );
+    Ok(out)
 }
 
-// Resolve a receiver-qualified Go spelling before the single rename request.
+// Resolve Type/method and similar spellings before the single rename request.
 // The broker must still find this exact, absolute path in its current outline.
-// A bare method name can suggest a qualified spelling but never select it.
-fn go_target(outline: &Value, requested: &str) -> Result<String> {
+pub(crate) fn target(outline: &Value, requested: &str) -> Result<String> {
     let rows = symbols::rows(outline);
     let symbol = symbols::resolve_rows(&rows, requested, true)?;
     let path = tools::string(&symbol, "name_path")?;
+    // A bare method name can suggest a qualified spelling, never select it.
+    let bare = !requested.contains(['/', '.', ':', '#']);
     ensure!(
-        path == requested || requested.contains(['/', '.']),
+        !bare || symbol["name"] == requested,
         "use the qualified server name {path:?}"
     );
     Ok(format!("/{path}"))
@@ -107,29 +133,33 @@ fn sample(review: &mut Value) {
     }
 }
 
-pub fn cli(args: &[OsString]) -> Result<()> {
-    let args = args
-        .iter()
-        .map(|arg| arg.to_str().ok_or("expected UTF-8 argument"))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if matches!(args.as_slice(), ["-h" | "--help"]) {
-        println!(
-            "{USAGE}\nPreview by default. Use the exact symbol or parent/child name from read. Go also accepts Type/Method. Use --keep-comments with gopls to leave all comments unchanged, including doc headers. --apply requests a fresh rename. Preview sites use project-relative paths and one-based lines. --full shows the complete plan or changed files and all available review hints. Inspect remaining matches, gaps and the diff. Run tests."
-        );
-        return Ok(());
+fn run(session: &mut McpSession, job: &Job<'_>, req: &Request<'_>, last: bool) -> Result<Value> {
+    let mut params = json!({
+        "name": if req.apply { "rename_symbol" } else { "rename_preview" },
+        "arguments": {"path":job.path, "name":job.name, "new_name":job.new}
+    });
+    if req.keep {
+        params["arguments"]["_keep_comments"] = json!(true);
     }
-    let (mut params, full) = request(&args)?;
-    let mut session = McpSession::cli()?;
-    if args[0].ends_with(".go") && !args[1].starts_with(['/', '(']) {
-        let symbols = json!({"name":"symbols","arguments":{"path":args[0]}});
-        let (outline, _) = calls::query_session(&mut session, &symbols)?;
-        params["arguments"]["name"] = json!(go_target(&outline, args[1])?);
+    if req.apply {
+        if req.full {
+            params["arguments"]["format"] = json!("full");
+        }
+        // Later renames in the batch can fix what an earlier one reports.
+        if !last {
+            params["arguments"]["feedback"] = json!(false);
+        }
     }
-    let (mut data, review) = calls::query_session(&mut session, &params)?;
-    if params["name"] == "rename_preview" {
-        if !full {
+    if !job.name.starts_with(['/', '(']) {
+        let symbols = json!({"name":"symbols","arguments":{"path":job.path}});
+        let (outline, _) = calls::query_session(session, &symbols)?;
+        params["arguments"]["name"] = json!(target(&outline, job.name)?);
+    }
+    let (mut data, review) = calls::query_session(session, &params)?;
+    if !req.apply {
+        if !req.full {
             // Review paths use the project root even for invocations in a subdirectory.
-            let (root, _) = session.resolve(Some(args[0]), None)?;
+            let (root, _) = session.resolve(Some(job.path), None)?;
             data = preview(&root, &data)?;
         }
     } else {
@@ -139,12 +169,56 @@ pub fn cli(args: &[OsString]) -> Result<()> {
         );
     }
     if let Some(mut review) = review {
-        if !full {
+        if let Some(audit) = review.as_object_mut().and_then(|r| r.remove("audit")) {
+            data["audit"] = audit;
+        }
+        if !req.full {
             sample(&mut review);
         }
-        data["review"] = review;
+        if review.as_object().is_some_and(|r| !r.is_empty()) {
+            data["review"] = review;
+        }
     }
-    crate::write_json(&mut std::io::stdout().lock(), &data)?;
+    Ok(data)
+}
+
+pub fn cli(args: &[OsString]) -> Result<()> {
+    let args = args
+        .iter()
+        .map(|arg| arg.to_str().ok_or("expected UTF-8 argument"))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if matches!(args.as_slice(), ["-h" | "--help"]) {
+        println!(
+            "{USAGE}\nRename declarations and every reference across files with the language server. Example\n  rename src/map.ts Map/clear=reset Map/values=items src/base.ts Base/_add=_track --apply\nNAME is a unique name or Type/method declared in FILE. Without --apply nothing is written, so go straight to --apply in a Git checkout and read git diff.\naudit accounts for every other whole-word match of the old name: other symbols, comments, strings, and an unaccounted list with the reason the server could not see each one. An empty list means no text search is needed.\n--keep-comments leaves Go comments unchanged. --full lists every edit or changed file."
+        );
+        return Ok(());
+    }
+    let req = request(&args)?;
+    let mut session = McpSession::cli()?;
+    let mut out = std::io::stdout().lock();
+    if let [job] = req.jobs.as_slice() {
+        let data = run(&mut session, job, &req, true)?;
+        crate::write_json(&mut out, &data)?;
+        return Ok(());
+    }
+    // One line per rename. Stop at the first failure and say what was written.
+    for (i, job) in req.jobs.iter().enumerate() {
+        match run(&mut session, job, &req, i + 1 == req.jobs.len()) {
+            Ok(mut data) => {
+                data["name"] = json!(job.name);
+                data["new_name"] = json!(job.new);
+                crate::write_json(&mut out, &data)?;
+            }
+            Err(e) => {
+                let left = req.jobs.len() - i - 1;
+                let done = if req.apply { "applied" } else { "previewed" };
+                return Err(e.context(format!(
+                    "{} {}: {i} {done}, this one failed, {left} not attempted",
+                    job.path, job.name
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -153,47 +227,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn go_requires_an_unambiguous_qualified_method() {
+    fn targets_require_an_unambiguous_qualified_method() {
         let one = json!([{"name":"(*N).Sign"},{"name":"Zero"}]);
-        assert_eq!(go_target(&one, "N/Sign").unwrap(), "/(*N).Sign");
-        assert_eq!(go_target(&one, "N.Sign").unwrap(), "/(*N).Sign");
-        assert_eq!(go_target(&one, "Zero").unwrap(), "/Zero");
-        assert!(
-            go_target(&one, "Sign")
-                .unwrap_err()
-                .to_string()
-                .contains("(*N).Sign")
-        );
-        assert!(go_target(&one, "M/Sign").is_err());
+        assert_eq!(target(&one, "N/Sign").unwrap(), "/(*N).Sign");
+        assert_eq!(target(&one, "N.Sign").unwrap(), "/(*N).Sign");
+        assert_eq!(target(&one, "Zero").unwrap(), "/Zero");
+        let err = target(&one, "Sign").unwrap_err().to_string();
+        assert!(err.contains("(*N).Sign"), "{err}");
+        assert!(target(&one, "M/Sign").is_err());
         let ambiguous = json!([{"name":"(*N).Sign"},{"name":"(N).Sign"}]);
-        assert!(go_target(&ambiguous, "N/Sign").is_err());
+        assert!(target(&ambiguous, "N/Sign").is_err());
+        let rust = json!([{"name":"impl N","children":[{"name":"sign"}]}]);
+        assert_eq!(target(&rust, "N::sign").unwrap(), "/impl N/sign");
+        assert_eq!(target(&rust, "sign").unwrap(), "/impl N/sign");
     }
 
     #[test]
-    fn require_explicit_apply() {
-        let mut args = vec!["a.go", "(*Int).Add", "Sum"];
-        let (p, full) = request(&args).unwrap();
+    fn parse_single_and_batch_requests() {
+        let job = |path, name, new| Job { path, name, new };
+        let r = request(&["a.go", "(*Int).Add", "Sum"]).unwrap();
+        assert_eq!(r.jobs, [job("a.go", "(*Int).Add", "Sum")]);
+        assert!(!r.apply && !r.full && !r.keep);
+        let r = request(&["--apply", "a.go", "N/F", "G", "--full", "--keep-comments"]).unwrap();
+        assert!(r.apply && r.full && r.keep);
+        let r = request(&["a.ts", "A/b=c", "d=e", "b.ts", "f=g", "--apply"]).unwrap();
         assert_eq!(
-            p,
-            json!({"name":"rename_preview","arguments":{"path":"a.go","name":"(*Int).Add","new_name":"Sum"}})
+            r.jobs,
+            [
+                job("a.ts", "A/b", "c"),
+                job("a.ts", "d", "e"),
+                job("b.ts", "f", "g")
+            ]
         );
-        assert!(!full);
-        assert_eq!(
-            request(&["a.go", "N/F", "G", "--keep-comments"]).unwrap().0["arguments"]["_keep_comments"],
-            true
-        );
-        assert!(request(&["a.rs", "f", "g", "--keep-comments"]).is_err());
-        args.push("--full");
-        assert_eq!(request(&args).unwrap().0, p);
-        args.push("--apply");
-        let (p, full) = request(&args).unwrap();
-        assert!(full);
-        assert_eq!(p["name"], "rename_symbol");
-        assert_eq!(p["arguments"]["format"], "full");
-        args.push("--apply");
-        assert!(request(&args).is_err());
-        assert!(request(&["a.go", "f", "--apply"]).is_err());
-        assert!(request(&["a.go", "f", "g", "--apply", "--typo"]).is_err());
+        for bad in [
+            &["a.go", "f"][..],
+            &["a.go", "f", "g", "--typo"],
+            &["a.go", "f", "g", "--apply", "--apply"],
+            &["a.rs", "f", "g", "--keep-comments"],
+            &["a=b"],
+            &["a.go", "a=b", "c.go"],
+            &["a.go", "b.go", "a=b"],
+            &["a.go", "=b"],
+            &["a.go", "a="],
+            &[],
+        ] {
+            assert!(request(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

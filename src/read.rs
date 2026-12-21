@@ -85,6 +85,26 @@ fn outline(data: &Value, filter: Option<&str>, out: &mut impl Write) -> Result<(
     Ok(())
 }
 
+// An attached editor may hold unsaved text. Anything short of a clear answer
+// from a running broker means disk is the only copy we know about.
+fn shared(file: &str) -> bool {
+    let root = crate::McpSession::cli()
+        .and_then(|s| s.resolve(Some(file), None))
+        .map(|(root, _)| root);
+    let Ok(root) = root else {
+        return false;
+    };
+    let Some(mut broker) = crate::broker::Client::existing(&root) else {
+        return false;
+    };
+    let status = json!({"name":"status","arguments":{"include_available":false}});
+    broker.call_existing(&status).is_ok_and(|(data, _)| {
+        crate::tools::items(&data["sessions"])
+            .iter()
+            .any(|s| s["editors"].as_u64().is_some_and(|n| n > 0))
+    })
+}
+
 pub fn cli(args: &[OsString]) -> Result<()> {
     let args = args
         .iter()
@@ -95,12 +115,27 @@ pub fn cli(args: &[OsString]) -> Result<()> {
     };
     if matches!(file, "-h" | "--help") {
         println!(
-            "{USAGE}\nList top-level symbols and methods with one-based lines. --match filters names by substring (include / for paths). Pass 1 to 16 unique names or parent/child paths for source."
+            "{USAGE}\nPrint whole declarations by name, or list the file's symbols with one-based lines when no name is given. NAME is a unique name or Type/method, up to 16. --match filters the list by substring. Go, Python, Rust, JS and TS are read from disk in milliseconds. Other languages, and files open in a connected editor, go through the language server."
         );
         return Ok(());
     }
     ensure!(!file.starts_with('-') && !file.is_empty(), "{USAGE}");
     let mut out = io::stdout().lock();
+    let request = match rest {
+        [] => Some((&[][..], None)),
+        ["--match", s] if !s.is_empty() => Some((&[][..], Some(*s))),
+        names if names.len() <= 16 && names.iter().all(|s| !s.starts_with('-')) => {
+            Some((names, None))
+        }
+        _ => None,
+    };
+    if let Some((names, filter)) = request
+        && !shared(file)
+        && let Some(text) = crate::peek::local(std::path::Path::new(file), names, filter)
+    {
+        out.write_all(text.as_bytes())?;
+        return Ok(());
+    }
     if rest.is_empty() || rest.first() == Some(&"--match") {
         let filter = match rest {
             [] => None,

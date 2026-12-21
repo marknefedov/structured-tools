@@ -1,5 +1,6 @@
 use super::*;
 use crate::{
+    audit::{Answer, Audit, Site},
     edits::Plan,
     feedback::Feedback,
     lsp::{MAX_SOURCE_BYTES, PositionEncoding, file_path, file_uri},
@@ -7,9 +8,13 @@ use crate::{
     tools::{Query, Source},
 };
 use group::{CHANGED, Wait, extension};
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Instant,
+};
 use tokio::sync::{Mutex, oneshot};
 
+const PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4);
 const SESSION: &str = "session changed, retry";
 const AMBIGUOUS: &str = "ambiguous language server sessions, pass 'server' to select one";
 type FileOpt = (Option<Id>, bool, bool);
@@ -111,6 +116,113 @@ impl Pool {
             source.outline(self).await?;
         }
         Ok(())
+    }
+    // Read many files at once without opening each one on the server. Editor
+    // buffers win over disk. Unreadable files are simply absent.
+    pub async fn texts(
+        &self,
+        uris: Vec<String>,
+        revision: u64,
+    ) -> Result<HashMap<String, Arc<String>>> {
+        let (mut out, rest) = self
+            .call(move |r| {
+                ensure!(r.revision() == revision, "{CHANGED}");
+                let (mut open, mut rest) = (HashMap::new(), vec![]);
+                for uri in uris {
+                    let mut text = None;
+                    for g in r.groups.values() {
+                        if let Some(doc) = g.document(&uri)? {
+                            text = doc["text"].as_str().map(|s| Arc::new(s.to_owned()));
+                        }
+                    }
+                    match text {
+                        Some(text) => _ = open.insert(uri, text),
+                        None => rest.push(uri),
+                    }
+                }
+                Ok((open, rest))
+            })
+            .await?;
+        let root = self.root.clone();
+        let disk = blocking(move || {
+            Ok(rest
+                .into_iter()
+                .filter_map(|uri| {
+                    let path = crate::lsp::uri_path(&root, &uri).ok()?;
+                    let text = std::fs::read_to_string(path).ok()?;
+                    Some((uri, Arc::new(text)))
+                })
+                .collect::<Vec<_>>())
+        })
+        .await?;
+        out.extend(disk);
+        Ok(out)
+    }
+    /// Ask where uncertain matches lead, within a fixed budget.
+    pub async fn settle(&self, src: &Source, target: &Value, audit: &mut Audit) {
+        let deadline = Instant::now() + PROBE_BUDGET;
+        let sites: Vec<_> = audit.sites.iter().filter(|s| s.probe).cloned().collect();
+        let mut answers = vec![];
+        for chunk in sites.chunks(4) {
+            let mut tasks = tokio::task::JoinSet::new();
+            for (i, site) in chunk.iter().cloned().enumerate() {
+                let (pool, src, target) = (self.clone(), src.clone(), target.clone());
+                tasks.spawn(async move { (i, pool.probe(&src, &target, &site, deadline).await) });
+            }
+            let mut batch = vec![None; chunk.len()];
+            while let Some(done) = tasks.join_next().await {
+                if let Ok((i, answer)) = done {
+                    batch[i] = answer;
+                }
+            }
+            answers.extend(batch);
+        }
+        audit.settle(answers);
+    }
+    async fn probe(
+        &self,
+        src: &Source,
+        target: &Value,
+        site: &Site,
+        deadline: Instant,
+    ) -> Option<Answer> {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        let ask = async {
+            let path = self.root.join(&site.path);
+            let file = self.source_in_group(&path, src.group).await.ok()?;
+            let start: usize = file
+                .text
+                .split_inclusive('\n')
+                .take(site.line - 1)
+                .map(str::len)
+                .sum();
+            let at = file.encoding.position(&file.text, start + site.column)?;
+            let params = json!({"textDocument":{"uri":file.uri},"position":at});
+            let request = file.request(self, "textDocument/definition", params);
+            let data = request.await.ok()?;
+            let rows = match &data {
+                Value::Array(rows) => rows.as_slice(),
+                Value::Object(_) => std::slice::from_ref(&data),
+                _ => &[],
+            };
+            let same = |row: &Value| {
+                let (uri, range) = match row.get("targetUri") {
+                    Some(uri) => (uri, &row["targetSelectionRange"]),
+                    None => (&row["uri"], &row["range"]),
+                };
+                uri.as_str()
+                    .is_some_and(|u| crate::lsp::uri_key(u) == src.uri)
+                    && range["start"]["line"] == target["line"]
+            };
+            Some(if rows.is_empty() {
+                Answer::Nothing
+            } else if rows.iter().any(same) {
+                Answer::Same
+            } else {
+                Answer::Other
+            })
+        };
+        tokio::time::timeout(left, ask).await.ok().flatten()
     }
     pub async fn source_in_group(&self, path: &Path, gid: Id) -> Result<Source> {
         let mut s = self.file(path, None, (Some(gid), false, false)).await?;
@@ -326,7 +438,7 @@ impl Pool {
     ) -> Result<(Value, Option<Feedback>)> {
         let editor = s.0;
         let root = self.root.clone();
-        let (plan, payload, review) = blocking(move || {
+        let (plan, payload, mut review, audit) = blocking(move || {
             for (uri, text) in s.3 {
                 let path = file_path(&uri).ok_or("invalid file URI")?;
                 let ok = std::fs::read_to_string(path)? == *text
@@ -337,10 +449,19 @@ impl Pool {
                 }
             }
             let payload = plan.validate(&s.1, |uri| s.2.get(uri).copied())?;
-            let review = plan.review(&root)?;
-            Ok((plan, payload, review))
+            let (review, audit) = plan.review(&root)?;
+            Ok((plan, payload, review, audit))
         })
         .await?;
+        // Ask while the old name still resolves. Nothing here can change the plan.
+        if let Some(mut audit) = audit {
+            let target = match &plan.kind {
+                crate::edits::Kind::Rename(r) => r.at.clone(),
+                _ => Value::Null,
+            };
+            self.settle(&plan.source, &target, &mut audit).await;
+            review.get_or_insert_with(|| json!({}))["audit"] = audit.json(true);
+        }
         let check = if feedback && !plan.preview {
             Some(Feedback::capture(self, &plan).await)
         } else {
@@ -361,6 +482,11 @@ impl Pool {
                     && !r.groups.values().any(Group::transitioning);
                 ensure!(ok, "{CHANGED}");
                 let files: Vec<_> = plan.changes.iter().map(|c| c.uri.clone()).collect();
+                let edits: usize = plan
+                    .changes
+                    .iter()
+                    .map(|c| c.edits.as_array().map_or(0, Vec::len))
+                    .sum();
                 let g = r.groups.get_mut(&plan.source.group).ok_or(SESSION)?;
                 if plan.preview {
                     return Ok(Ok(payload));
@@ -383,7 +509,9 @@ impl Pool {
                     .values_mut()
                     .for_each(|g| g.notify_watched_files(&files));
                 drop(plan);
-                Ok(Ok(json!({"applied":true,"via":"disk","files":files})))
+                Ok(Ok(
+                    json!({"applied":true,"via":"disk","files":files,"edit_count":edits}),
+                ))
             })
             .await?;
         let mut result = match out {
