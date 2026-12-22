@@ -48,7 +48,7 @@ To use another server or change its settings, create `~/.config/structured-tools
 
 ```json
 {"servers": {
-  "ty": {"command": ["ty", "server"], "languages": {"py": "python"}, "roots": ["pyproject.toml"]},
+  "pyrefly": {"command": ["pyrefly", "lsp"], "languages": {"py": "python"}, "roots": ["pyproject.toml"]},
   "gopls": {"options": {"buildFlags": ["-tags=integration"]}},
   "jdtls": {"enabled": false}
 }}
@@ -58,7 +58,7 @@ A new server is preferred over the built-in ones for its file types. `ST_CONFIG`
 
 ## How it runs
 
-The first `refs`, `callers`, `rename` or `check` starts one background process for the repository, which keeps the language servers loaded. On Kubernetes, VS Code and rust-analyzer that first query took 12 to 55 seconds, and later ones 0.5 to 2 seconds. File changes made by other programs are picked up on every query. The process ends after 15 minutes without use, or with `st stop`. `st status` shows it.
+The first `refs`, `callers`, `rename` or `check` starts one background process for the repository, which keeps the language servers loaded. On Kubernetes, VS Code and rust-analyzer that first query took 12 to 55 seconds, and later ones 0.5 to 2 seconds. File changes made by other programs are picked up on every query. When another program needs the memory, it unloads the servers. It ends after 15 minutes without use, or with `st stop`. `st status` shows it.
 
 Set `ST_TIMEOUT` (seconds, default 100) if a first query needs longer, and `ST_IDLE` to change the idle time.
 

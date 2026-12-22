@@ -11,6 +11,7 @@ mod check;
 mod daemon;
 mod index;
 mod lsp;
+mod memory;
 mod query;
 mod registry;
 mod rename;

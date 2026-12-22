@@ -15,6 +15,7 @@ use std::{env, fs, thread};
 
 const IDLE: u64 = 900;
 const WAIT: u64 = 100;
+const GROWTH: u64 = 256 << 20;
 
 pub fn seconds(name: &str, default: u64) -> Duration {
     let value = env::var(name).ok().and_then(|v| v.parse().ok());
@@ -470,12 +471,25 @@ pub fn serve(root: &Path) -> Result<()> {
         }
     });
     let idle = seconds("ST_IDLE", IDLE);
+    let mut rest = 0;
     loop {
-        thread::sleep(Duration::from_millis(500).min(idle));
-        let quiet = daemon.active.load(Ordering::SeqCst) == 0
-            && daemon.used.lock().unwrap().elapsed() >= idle;
-        if quiet || !root.is_dir() {
+        thread::sleep(Duration::from_millis(250).min(idle));
+        if daemon.active.load(Ordering::SeqCst) > 0 {
+            rest = 0;
+            continue;
+        }
+        if daemon.used.lock().unwrap().elapsed() >= idle || !root.is_dir() {
             break;
+        }
+        // Loaded servers can hold gigabytes. When another program, such as a
+        // build, starts to need that memory, it matters more.
+        if let Some(memory) = crate::memory::read() {
+            rest = memory.free.max(rest);
+            if memory.short() && rest - memory.free > GROWTH {
+                let mut servers = daemon.servers.lock().unwrap();
+                servers.retain(|_, server| Arc::strong_count(server) > 1);
+                rest = 0;
+            }
         }
     }
     let _ = fs::remove_file(&path);
