@@ -15,8 +15,8 @@ use tree_sitter::Node;
 const USAGE: &str = "st show NAME|FILE|path:line... [-s] [--within DIR]";
 const TEXT: &str = "Print whole declarations with line numbers, then by name where each is used, the tests that mention it, and what it uses: short declarations in full, others as signatures. NAME can be qualified (Heap.Delete) or use * (Heap.*). With a FILE, list what it declares.\n-s  only the source";
 /// Longer functions are shown in part.
-const BODY: usize = 260;
-const PART: usize = 200;
+const BODY: usize = 420;
+const PART: usize = 300;
 const USES: usize = 12;
 const TESTS: usize = 6;
 const PARTS: usize = 16;

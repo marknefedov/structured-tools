@@ -415,17 +415,19 @@ fn find_by_keywords() {
     let found = r
         .ok(&["find", "retrying", "a", "send", "to", "the", "server"])
         .out;
-    assert!(
-        found.starts_with("net/upload.py:3-4 Client.send_with_retries\n3\t"),
-        "{found}"
-    );
-    has(&found, "net/upload.py:7-9 noise");
-    let short = r.ok(&["find", "-l", "retry", "send"]).out;
+    let best =
+        "net/upload.py:3-4 def send_with_retries(self, part):\nnet/upload.py:7-9 def noise():\n";
+    assert!(found.starts_with(best), "{found}");
     has(
-        &short,
-        "  net/upload.py:3-4 def send_with_retries(self, part)",
+        &found,
+        "net/upload.py:3-4 Client.send_with_retries\n3\t    def send",
     );
-    assert!(!short.contains("return part"), "{short}");
+    has(&found, "net/upload.py:7-9 noise\n7\t");
+    let short = r.ok(&["find", "-l", "retry", "send"]).out;
+    assert_eq!(short, best);
+    // A whole identifier outweighs its words.
+    let exact = r.ok(&["find", "-l", "send_with_retries", "retry"]).out;
+    assert!(exact.starts_with(best), "{exact}");
     assert_eq!(r.st(&["find", "zebra"]).code, 1);
     assert_eq!(r.st(&["find", "retry", "--within", "lib"]).code, 1);
     // A file name in front of a function works like a module name.

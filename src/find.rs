@@ -8,24 +8,30 @@ use crate::scan::search;
 use crate::show::{short, signature};
 use crate::target::{Base, Scope, is_test};
 use crate::{Options, Result};
+use aho_corasick::AhoCorasick;
 use std::io::{self, BufWriter};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const USAGE: &str = "st find WORDS... [-l] [--within DIR] [--no-tests]";
-const TEXT: &str = "Rank declarations by how well their names, comments and code match a description, such as: st find retry upload after timeout. Prints the best ones with line numbers, long ones in part, and the next ones in a line each.\n-l  only path:line of each";
+const TEXT: &str = "Rank declarations by how well their names, comments and code match a description, such as: st find retry upload after timeout. Lists the best ones, then prints the first in full with line numbers and the matching lines of the next.\n-l  only path:line of each";
 /// Files worth parsing.
 const PARSED: usize = 60;
 /// Lines in one block when judging a file before parsing it.
 const BLOCK: usize = 40;
-/// Declarations printed with their code, and in one line.
-const CODE: usize = 4;
-const ROWS: usize = 12;
+/// Declarations listed, with -l and without, and those printed with code.
+const LIST: usize = 30;
+const ROWS: usize = 14;
+const CODE: usize = 5;
 const TESTS: usize = 4;
-/// Lines of code printed for one declaration.
-const WHOLE: usize = 45;
-const PART: usize = 34;
+/// Lines of whole declarations to print, the most for one that is not the
+/// best, and how close to the best it must score.
+const TOTAL: usize = 180;
+const SHORT_ENOUGH: usize = 60;
+const CLOSE: f64 = 0.75;
+/// Matching lines printed of the others.
+const PART: usize = 6;
 
 const COMMON: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does", "for", "from",
@@ -154,6 +160,9 @@ pub fn words(text: &str, mut visit: impl FnMut(usize, &[u8])) {
 
 struct Query {
     terms: Vec<Term>,
+    /// Identifiers of several words, which also count as a whole.
+    names: Vec<String>,
+    whole: AhoCorasick,
     /// Which words can start with a byte.
     starts: [u32; 256],
 }
@@ -164,7 +173,7 @@ impl Query {
         let text = words.join(" ");
         self::words(&text, |_, part| {
             let word = String::from_utf8_lossy(part).to_lowercase();
-            if COMMON.contains(&word.as_str()) || word.len() < 2 || terms.len() == 32 {
+            if COMMON.contains(&word.as_str()) || word.len() < 2 || terms.len() == 24 {
                 return;
             }
             let term = Term::new(&word);
@@ -180,11 +189,44 @@ impl Query {
                 starts[usize::from(first.to_ascii_uppercase())] |= 1 << i;
             }
         }
-        Self { terms, starts }
+        let mut names: Vec<String> = vec![];
+        for name in text.split(|c: char| !identifier(c)) {
+            let mut count = 0;
+            self::words(name, |_, _| count += 1);
+            if count > 1 && !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        }
+        names.truncate(32 - terms.len());
+        Self {
+            terms,
+            whole: AhoCorasick::new(&names).expect("a few short names"),
+            names,
+            starts,
+        }
     }
 
+    fn len(&self) -> usize {
+        self.terms.len() + self.names.len()
+    }
+
+    /// Every match in order: its offset and the number of the word.
     fn matches(&self, text: &str, mut visit: impl FnMut(usize, usize)) {
+        let inside = |i: Option<char>| i.is_some_and(identifier);
+        let mut whole = self
+            .whole
+            .find_iter(text)
+            .filter(|m| {
+                !self.names.is_empty()
+                    && !inside(text[..m.start()].chars().next_back())
+                    && !inside(text[m.end()..].chars().next())
+            })
+            .map(|m| (m.start(), self.terms.len() + m.pattern().as_usize()))
+            .peekable();
         words(text, |at, part| {
+            while let Some((at, name)) = whole.next_if(|(start, _)| *start <= at) {
+                visit(at, name);
+            }
             let mut left = self.starts[usize::from(part[0])];
             while left != 0 {
                 let i = left.trailing_zeros() as usize;
@@ -201,6 +243,10 @@ impl Query {
         self.matches(text, |_, t| mask |= 1 << t);
         mask
     }
+}
+
+fn identifier(c: char) -> bool {
+    c == '_' || c == '$' || c.is_alphanumeric()
 }
 
 fn weigh(mask: u32, weights: &[f64]) -> f64 {
@@ -419,8 +465,13 @@ impl Traits {
 /// on commits of two repositories (docs/benchmarks.md).
 const P: [f64; 11] = [1.5, 0.45, 0.3, 1.6, 3.5, 1500.0, 1.2, 2.6, 0.4, 0.15, 0.65];
 
-/// Declarations from the best match down, and whether files were skipped.
-pub fn ranked(base: &Base, words: &[String], scope: &Scope) -> Result<(Vec<Found>, bool)> {
+/// Declarations from the best match down, the weight of each word, and
+/// whether files were skipped.
+pub fn ranked(
+    base: &Base,
+    words: &[String],
+    scope: &Scope,
+) -> Result<(Vec<Found>, Vec<f64>, bool)> {
     let query = Query::new(words);
     ensure!(!query.terms.is_empty(), "describe the code in a few words");
     let (seen, partial) = search(
@@ -434,7 +485,7 @@ pub fn ranked(base: &Base, words: &[String], scope: &Scope) -> Result<(Vec<Found
     );
     let total: usize = seen.iter().map(|s| s.0).sum();
     let mut files: Vec<Sketch> = seen.into_iter().flat_map(|s| s.1).collect();
-    let weights: Vec<f64> = (0..query.terms.len())
+    let weights: Vec<f64> = (0..query.len())
         .map(|t| {
             let with = files.iter().filter(|f| f.all & (1 << t) != 0).count() as f64;
             (1.0 + total as f64 / (with + 0.5)).ln()
@@ -472,43 +523,20 @@ pub fn ranked(base: &Base, words: &[String], scope: &Scope) -> Result<(Vec<Found
             .total_cmp(&a.score)
             .then_with(|| place(a).cmp(&place(b)))
     });
-    Ok((out, partial))
+    Ok((out, weights, partial))
 }
 
-/// The lines worth printing: all of a short declaration, else its head and the
-/// places where most words meet.
-fn lines(f: &Found) -> Vec<usize> {
-    let (first, last) = f.decl.lines;
-    if last + 1 - first <= WHOLE {
-        return (first..=last).collect();
-    }
-    let head = f.text[f.decl.span.start..f.decl.head.max(f.decl.at)]
-        .matches('\n')
-        .count();
-    let mut keep: Vec<usize> = (first..=first + head.min(8)).collect();
-    let near = |line: usize| {
-        let marks = f.marks.iter().filter(|(l, _)| l.abs_diff(line) <= 3);
-        let mask = marks.fold(0, |all, (_, m)| all | m);
-        mask.count_ones()
-    };
-    let mut spots: Vec<_> = f
-        .marks
-        .iter()
-        .map(|(l, _)| *l)
-        .filter(|l| *l >= first)
-        .collect();
-    spots.sort_by_key(|l| (std::cmp::Reverse(near(*l)), *l));
-    for spot in spots {
-        if keep.len() >= PART {
-            break;
-        }
-        for line in spot.saturating_sub(3).max(first)..=(spot + 4).min(last) {
-            if !keep.contains(&line) {
-                keep.push(line);
-            }
-        }
-    }
+/// The lines of a long declaration where most words meet, rare words first.
+fn lines(f: &Found, weights: &[f64]) -> Vec<usize> {
+    let first = f.decl.lines.0;
+    let mut spots: Vec<(usize, u32)> = f.marks.clone();
+    spots.retain(|(line, _)| *line >= first);
+    let value = |mask: u32| (weigh(mask, weights) * 1000.0) as i64;
+    spots.sort_by_key(|(line, mask)| (std::cmp::Reverse(value(*mask)), *line));
+    let mut keep: Vec<usize> = spots.into_iter().map(|(line, _)| line).take(PART).collect();
+    keep.push(first);
     keep.sort_unstable();
+    keep.dedup();
     keep
 }
 
@@ -519,7 +547,7 @@ pub fn cli(args: &[String]) -> Result<()> {
     };
     let base = Base::find()?;
     let scope = options.scope(&base)?;
-    let (list, partial) = ranked(&base, &options.words, &scope)?;
+    let (list, weights, partial) = ranked(&base, &options.words, &scope)?;
     ensure!(!list.is_empty(), "nothing matches these words");
     let (tests, code): (Vec<_>, Vec<_>) = list.into_iter().partition(Found::test);
     let mut out = BufWriter::new(io::stdout().lock());
@@ -532,40 +560,47 @@ pub fn cli(args: &[String]) -> Result<()> {
             short(&sign, 130)
         )
     };
-    let shown = if options.lines { 0 } else { CODE };
-    for f in code.iter().take(shown) {
-        let (first, last) = f.decl.lines;
-        emit(
-            &mut out,
-            &format!("{}:{first}-{last} {}", base.show(&f.path), f.decl.label()),
-        )?;
-        let all: Vec<&str> = f.text.lines().collect();
-        let mut before = first - 1;
-        for line in lines(f) {
-            if line > before + 1 {
-                emit(&mut out, "…")?;
-            }
-            before = line;
-            if !emit(
-                &mut out,
-                &format!("{line}\t{}", all.get(line - 1).unwrap_or(&"")),
-            )? {
-                return Ok(());
-            }
-        }
-        if before < last {
-            emit(&mut out, "…")?;
-        }
-    }
-    for (title, list, limit) in [
-        ("also:", &code[shown.min(code.len())..], ROWS),
-        ("tests:", &tests[..], TESTS),
-    ] {
-        if !list.is_empty() {
+    let rows = if options.lines { LIST } else { ROWS };
+    for (title, list, limit) in [("", &code[..], rows), ("tests:", &tests[..], TESTS)] {
+        if !list.is_empty() && !title.is_empty() {
             emit(&mut out, title)?;
         }
         for f in list.iter().take(limit) {
-            emit(&mut out, &format!("  {}", row(f)))?;
+            if !emit(&mut out, &row(f))? {
+                return Ok(());
+            }
+        }
+    }
+    let shown = if options.lines { 0 } else { CODE };
+    let mut left = TOTAL;
+    for (i, f) in code.iter().take(shown).enumerate() {
+        let (first, last) = f.decl.lines;
+        let count = last + 1 - first;
+        // A part of the right function only makes the reader ask for the rest.
+        let whole = count <= left
+            && (i == 0
+                || count <= SHORT_ENOUGH && f.score > code[0].score * CLOSE
+                || count <= PART + 2);
+        let title = format!("{}:{first}-{last} {}", base.show(&f.path), f.decl.label());
+        let keep = if whole {
+            left -= count;
+            emit(&mut out, &title)?;
+            (first..=last).collect()
+        } else {
+            emit(&mut out, &format!("{title}, matching lines:"))?;
+            lines(f, &weights)
+        };
+        let all: Vec<&str> = f.text.lines().collect();
+        for line in keep {
+            let text = all.get(line - 1).unwrap_or(&"");
+            let text = if whole {
+                (*text).to_owned()
+            } else {
+                short(text, 140)
+            };
+            if !emit(&mut out, &format!("{line}\t{text}"))? {
+                return Ok(());
+            }
         }
     }
     finish(&mut out)?;
