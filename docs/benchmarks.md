@@ -1,12 +1,16 @@
 # Benchmarks
 
-**In codebases it does not know, Claude Opus 5.6 used 15.7% fewer tokens with `st` listed (p = 0.015).** Correctness did not change: every run was right, with and without it. The gain comes from tasks where the model has to explore. Where the task names the function, there is none.
+**Claude Opus 5.6 used 15.7% fewer tokens with `st` listed on six tasks in two codebases, which also informed the development of `st` (p = 0.015).** Correctness did not change: every run was right, with and without it. Five of the six runs with the final build used `st`. A trial on new tasks is under way.
 
 ## Unfamiliar codebases, December 2026
 
 Six merged changes from two large projects: [T3 Code](https://github.com/pingdotgg/t3code) (TypeScript, 7 million lines) and [Forge](https://github.com/0xtlt/forge) (a Rust compiler backend, 0.6 million lines). Five are bug fixes and one is a feature. The projects' own new tests graded them. The tests were hidden, and the checkouts held a single commit from before the change.
 
-The prompts were the same, except that one arm had [this line](../README.md#tell-your-agent) at the end of its list of installed programs. Nothing suggested using `st`. Both arms worked through the shell only.
+The prompts were the same, except that one arm had this text at the end of its list of installed programs:
+
+> st (code search and reading by name: st find WORDS ranks the functions and types that match keywords and prints the best one; st show -s NAME... prints whole functions or types, and without -s also what they use, their callers and tests; st refs NAME lists every use; st rename Type.old=new edits every file)
+
+Nothing suggested using `st`. Both arms worked through the shell only.
 
 | | Without `st` | With `st` listed | |
 |---|---:|---:|---|
@@ -31,13 +35,14 @@ The comparison is within tasks, with an exact two-sided permutation test over th
 
 - **`st` was improved between runs on these same six tasks.** The first six runs without it showed where the tokens go, and six development runs with changing builds followed. They are in the rows but not in the table. A test on tasks that nobody has seen is still to be done.
 - One run per task with the final build, one model, and a small number of tasks.
-- In the webhook task `st` was not used at all, so that 8.9% is chance.
+- In the webhook task `st` was not used at all, so the tool cannot explain its 8.9% directly.
+- The three tasks with the largest drops are those whose text does not name the function to change, or only partly. That fits the idea that `st` saves on exploring, but nothing here tests it.
 - Compared only with the six later runs without `st`, the difference is −14.0% (p = 0.063, the lowest value but one that six pairs can give).
 - One run without `st` lost ten minutes to a command that waited for input, which affects its time only. A restart interrupted two development runs.
 
 ### Where the tokens go
 
-About 49,000 tokens of each run are fixed. Most of the rest is reading. The model finds a file to change by its first to fourth call, runs four to ten commands in each call, seldom reads anything twice, and edits with a few scripts. So `st` can only save on reading: the right functions first, whole, and without the file around them.
+About 49,000 tokens of each run are fixed. Most of the rest is reading. The model finds a file to change by its first to fourth call, runs four to ten commands in each call, seldom reads anything twice, and edits with a few scripts. That leaves reading as the part that `st` can reduce.
 
 ## Does `find` rank the right code first?
 
@@ -50,11 +55,11 @@ Measured without a model. The query is the title of a merged commit, the right a
 | Django | 50 | 48% | 74% |
 | Go | 50 | 44% | 66% |
 
-The weights were tuned on other commits of Forge and T3 Code. The queries for Django and Go were chosen and scored independently, on two languages that were not used for tuning, and count functions only ([method and all rows](https://github.com/marknefedov/structured-tools/blob/benchmarks-frontier/benchmarks/frontier/results/retrieval-1d14d2f.md)).
+The weights were tuned on other commits of Forge and T3 Code. The queries for Django and Go were chosen and scored independently, on two languages that were not used for tuning, and count functions only. All rows are in the order of the score, for build 989cf7a (Forge, T3 Code) and 1d14d2f (Django, Go) ([method and all rows](https://github.com/marknefedov/structured-tools/blob/benchmarks-frontier/benchmarks/frontier/results/retrieval-1d14d2f.md)).
 
-The build in the trials listed 14 results. Now `find` lists 40 names, grouped by file, in about the same space. That raises the share of queries with a right one on screen from 66% to about 75% on the held-back Forge commits. No model has been tested with it.
+Since bc7428f `find` lists 40 names in about the space that 14 results took. On the same 100 held-out Go and Django titles that list includes a changed function for 85 ([report](https://github.com/marknefedov/structured-tools/blob/benchmarks-frontier/benchmarks/frontier/results/retrieval-bc7428f.md)).
 
-**It does not find bugs from symptoms.** For six bug reports that name no symbol, file or subsystem, `st find` and a plain count of `rg` matches per function found changed code for the same two, and the count ranked it higher ([report](https://github.com/marknefedov/structured-tools/blob/benchmarks-frontier/benchmarks/frontier/results/symptoms.md)).
+**No advantage over `rg` on symptoms.** For six bug reports that name no symbol, file or subsystem, `st find` and a plain count of `rg` matches per function found changed code for the same two, and the count ranked it higher ([report](https://github.com/marknefedov/structured-tools/blob/benchmarks-frontier/benchmarks/frontier/results/symptoms.md)).
 
 ## Well-known repositories, December 2026
 

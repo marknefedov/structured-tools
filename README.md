@@ -2,7 +2,7 @@
 
 `st` finds, reads, traces and renames code by symbol instead of by text. It is a command-line tool for coding agents and works from bash or any language that can run a program.
 
-**On six real changes in two large codebases, Claude Opus 5.6 needed 15.7% fewer tokens with `st` listed than without** (p = 0.015). It used `st` without being told to. The gain is in tasks where it has to explore. It was correct either way. `st` had been improved on these same tasks, so a test on new ones is still needed. [Results and limits](docs/benchmarks.md).
+**On six real changes in two large codebases, Claude Opus 5.6 used 15.7% fewer tokens with `st` listed than without** (p = 0.015). These six tasks also informed the development of `st`; a trial on new tasks is under way. It was correct either way, and used `st` in five of the six runs without being told to. [Results and limits](docs/benchmarks.md).
 
 > **Work in progress.** This branch is a rewrite of version 0.3.0 with no compatibility. `benchmarks/` still holds the material for the old tool. See [issue #32](https://github.com/marknefedov/structured-tools/issues/32).
 
@@ -31,7 +31,7 @@ Results go to standard output as `path:line:col:text`, the format of `rg --vimgr
 rg --vimgrep 'func New' | st refs - --calls --no-tests | cut -d: -f1 | sort | uniq -c
 ```
 
-`refs --strict` and `rename --strict` exit with status 3 when places are left to check by hand. `st --help` has the other options.
+`refs --strict` and `rename --strict` exit with status 3 when places are left to check by hand. `rename` has written its files by then. `st --help` has the other options.
 
 ## Tell your agent
 

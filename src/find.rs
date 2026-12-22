@@ -23,6 +23,8 @@ const BLOCK: usize = 40;
 /// Declarations listed, with -l and without, and those printed with code.
 const LIST: usize = 30;
 const ROWS: usize = 40;
+/// Names listed in the order of their score before the rest go by file.
+const BEST: usize = 4;
 const CODE: usize = 5;
 const TESTS: usize = 5;
 /// Lines of whole declarations to print, the most for one that is not the
@@ -570,9 +572,17 @@ pub fn cli(args: &[String]) -> Result<()> {
             short(&sign, 130)
         )
     };
+    if partial {
+        eprintln!("some files were too large or not read in time");
+    }
     if options.lines {
-        for f in code.iter().take(LIST).chain(tests.iter().take(TESTS)) {
+        for f in code.iter().take(LIST) {
             if !emit(&mut out, &row(f))? {
+                return Ok(());
+            }
+        }
+        for f in tests.iter().take(TESTS) {
+            if !emit(&mut out, &format!("{} [test]", row(f)))? {
                 return Ok(());
             }
         }
@@ -580,20 +590,29 @@ pub fn cli(args: &[String]) -> Result<()> {
         return Ok(());
     }
     // Names alone, so that many fit. Far down the list there is often still
-    // the right one.
+    // the right one. The first ones keep their order.
     for (title, list, limit) in [("", &code[..], ROWS), ("tests:", &tests[..], TESTS)] {
         if !list.is_empty() && !title.is_empty() {
             emit(&mut out, title)?;
         }
         let mut files: Vec<(&str, Vec<String>)> = vec![];
-        for f in list.iter().take(limit) {
+        for (i, f) in list.iter().take(limit).enumerate() {
             let (first, last) = f.decl.lines;
             let mut name = format!("{} {first}", short(&f.decl.label(), 60));
             if last > first {
                 name += &format!("-{last}");
             }
-            match files.iter_mut().find(|(path, _)| *path == f.path) {
-                Some((_, names)) => names.push(name),
+            // Until the best are out, only neighbors in the ranking share a line.
+            let place = if i < BEST {
+                files
+                    .iter()
+                    .rposition(|(path, _)| *path == f.path)
+                    .filter(|at| at + 1 == files.len())
+            } else {
+                files.iter().rposition(|(path, _)| *path == f.path)
+            };
+            match place {
+                Some(at) => files[at].1.push(name),
                 None => files.push((&f.path, vec![name])),
             }
         }
@@ -644,8 +663,5 @@ pub fn cli(args: &[String]) -> Result<()> {
         }
     }
     finish(&mut out)?;
-    if partial {
-        eprintln!("some files were too large or not read in time");
-    }
     Ok(())
 }
