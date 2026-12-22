@@ -16,7 +16,7 @@ fn main() {
         return server();
     }
     let tests: &[(&str, fn())] = &[
-        ("def_and_read", def_and_read),
+        ("def_and_show", def_and_show),
         ("refs_and_pipes", refs_and_pipes),
         ("names_in_strings", names_in_strings),
         ("outside_edits", outside_edits),
@@ -369,7 +369,7 @@ fn lines(text: &str, n: usize) {
 
 // ---- Scenarios ----
 
-fn def_and_read() {
+fn def_and_show() {
     let r = Repo::new(FILES);
     let one = r.ok(&["def", "Heap.push"]);
     assert_eq!(one.out, "lib/heap.py:2:9:    def push(self, x):\n");
@@ -381,10 +381,28 @@ fn def_and_read() {
     has(&miss.out, "lib/heap.py:9:5:");
     has(&miss.err, "no declaration of absent");
     assert_eq!(r.st(&["def", "run", "--within", "lib"]).code, 1);
-    let read = r.ok(&["read", "Heap.drop", "make"]).out;
-    has(&read, "lib/heap.py:5-6");
-    has(&read, "self.push(1)");
-    has(&read, "return Heap()");
+    let show = r.ok(&["show", "Heap.push", "make"]).out;
+    has(
+        &show,
+        "lib/heap.py:2-3 Heap.push\n2\t    def push(self, x):\n3\t        return x\n",
+    );
+    has(&show, "used 3:\n");
+    has(&show, "    6 in Heap.drop: self.push(1)");
+    has(&show, "    6 in run: é = 'é😀'; h.push(é)");
+    has(
+        &show,
+        "tests 1:\n  test_app.py\n    5 in test_run: make(3, 4).push(5)",
+    );
+    assert!(
+        !show.contains("push it again") && !show.contains("import make"),
+        "{show}"
+    );
+    let calls = r.ok(&["show", "app.py:4"]).out;
+    has(&calls, "calls:\n  lib/heap.py:9 def make(a, b)");
+    lines(&r.ok(&["show", "Heap.drop", "-s"]).out, 3);
+    let outline = r.ok(&["show", "lib/heap.py"]).out;
+    has(&outline, "1-6\tclass Heap:\n2-3\t  def push(self, x):");
+    assert_ne!(r.st(&["show", "absent"]).code, 0);
 }
 
 fn refs_and_pipes() {

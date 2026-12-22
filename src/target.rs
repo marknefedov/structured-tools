@@ -177,7 +177,7 @@ pub fn declarations(base: &Base, name: &str, scope: &Scope) -> Result<(Vec<Hit>,
 
 // Parsing every file that mentions a common name takes seconds in a large
 // repository. A declared name starts its line or follows a keyword.
-fn may_declare(text: &str, needle: &str, name: &str) -> bool {
+pub fn may_declare(text: &str, needle: &str, name: &str) -> bool {
     const BEFORE: &[&str] = &[
         "func",
         "type",

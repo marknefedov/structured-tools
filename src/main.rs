@@ -17,15 +17,20 @@ mod registry;
 mod rename;
 mod scan;
 mod server;
+mod show;
 mod target;
 
 use std::process::ExitCode;
 use target::{Base, Scope};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const HELP: &str = "st: find, read, trace and rename code by symbol instead of by text.
+const HELP: &str = "st: read, trace and rename code by symbol instead of by text.
 For Go, Rust, TypeScript, JavaScript, Python and any language whose server is installed.
 
+  st show Heap.Delete        its source with line numbers, who uses it, its tests,
+                             and the signatures of what it calls
+      several names at once, a file for its outline, path:line for what is there
+      -s (source only)  --within DIR
   st refs Heap.Delete        every use, as the language server resolves it
       -l (path:line only)  --calls  --no-tests  --within DIR
       --scope (add the enclosing function)
@@ -33,18 +38,16 @@ For Go, Rust, TypeScript, JavaScript, Python and any language whose server is in
       --no-comments (leave comments alone)  --dry-run
   st callers Heap.Delete     functions that use it, --depth 3 for their callers
   st def 'Heap.*'            where names are declared
-  st read Heap.Delete        whole declarations, without knowing line numbers
   st check                   type errors in your edit and in the code that uses it
 
 A target is a name, Type.member, path:line[:col], or - for a list on standard
 input, such as the output of st def or rg --vimgrep. Results are path:line:col:text.
 
+show and def go by name and answer at once. The others ask the language server,
+which can take a minute or more to load in a large repository the first time.
 refs and rename also explain every other match of the same word. Either nothing
 is left to check, so a text search would add nothing, or each open line is
 listed after a ? with the reason.
-
-The first refs, callers, rename or check loads the language server, which can
-take a minute or more in a large repository. Later ones take a second or two.
 Other commands: st status, st stop.";
 
 #[derive(Debug)]
@@ -86,6 +89,7 @@ pub struct Options {
     pub scope: bool,
     pub dry_run: bool,
     pub lines: bool,
+    pub source: bool,
     pub no_comments: bool,
     pub warnings: bool,
     pub depth: usize,
@@ -131,6 +135,7 @@ impl Options {
             let flag = match flag {
                 "-n" | "--preview" => "--dry-run",
                 "-l" => "--lines",
+                "-s" => "--source",
                 "-d" => "--depth",
                 "--exclude-tests" => "--no-tests",
                 "--in" => "--within",
@@ -155,6 +160,7 @@ impl Options {
                 "--scope" => out.scope = true,
                 "--dry-run" => out.dry_run = true,
                 "--lines" => out.lines = true,
+                "--source" => out.source = true,
                 "--no-comments" => out.no_comments = true,
                 _ => out.warnings = true,
             }
@@ -204,7 +210,7 @@ fn run(args: &[String]) -> Result<()> {
     };
     match command {
         "def" => query::def(rest),
-        "read" => query::read(rest),
+        "show" | "read" => show::cli(rest),
         "refs" => query::refs(rest),
         "callers" => query::callers(rest),
         "rename" => rename::cli(rest),

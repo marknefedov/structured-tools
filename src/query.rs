@@ -2,10 +2,10 @@
 //! path:line:col:text. Everything about the search goes to standard error, so
 //! a pipeline only sees results.
 use crate::daemon::Client;
-use crate::index::{Index, body};
+use crate::index::Index;
 use crate::lsp::{Encoding, items, location, position, relative};
-use crate::scan::{Answer, Audit, Known, audit};
-use crate::target::{Base, HELP, Scope, Target, declarations, find, targets};
+use crate::scan::{Answer, Audit, Known, audit, module};
+use crate::target::{Base, HELP, Scope, Target, declarations, targets};
 use crate::{Options, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -227,6 +227,11 @@ impl Session {
                 .any(|(path, line)| *path == home && *line == target.line)
             {
                 Answer::Same
+            } else if rows.iter().any(|(path, _)| {
+                path.extension().is_some_and(|e| e == "pyi")
+                    && module(&path.to_string_lossy()) == module(&target.path)
+            }) {
+                Answer::Stub
             } else {
                 Answer::Other
             })
@@ -245,7 +250,7 @@ pub fn emit(out: &mut impl Write, line: &str) -> Result<bool> {
     }
 }
 
-fn finish(out: &mut impl Write) -> Result<()> {
+pub fn finish(out: &mut impl Write) -> Result<()> {
     match out.flush() {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
         _ => Ok(()),
@@ -286,95 +291,6 @@ pub fn def(args: &[String]) -> Result<()> {
         "no declaration of {}",
         missing.join(", ")
     );
-    Ok(())
-}
-
-pub const READ: &str = "st read NAME... | FILE [NAME...]";
-pub fn read(args: &[String]) -> Result<()> {
-    let text = "Print whole declarations by name, wherever they are in the repository, each under a path:first-last line. With only a FILE, list what it declares. NAME can be qualified (Heap.Delete), use * (Heap.*) or be a position (a.go:12).";
-    let Some(options) = Options::parse(args, READ, text, &["--within", "--no-tests"])? else {
-        return Ok(());
-    };
-    let base = Base::find()?;
-    let mut out = BufWriter::new(io::stdout().lock());
-    if let [word] = options.words.as_slice()
-        && let Some(file) = base.file(word)
-    {
-        let text = base.read(&file)?;
-        let index = Index::new(Path::new(&file), &text, |_| false)
-            .ok_or("no grammar for this language, read the file directly")?;
-        for d in &index.decls {
-            let row = format!("{}-{}\t{}", d.lines.0, d.lines.1, d.label());
-            if !emit(&mut out, &row)? {
-                return Ok(());
-            }
-        }
-        return finish(&mut out);
-    }
-    let mut failed = vec![];
-    let mut show = |target: &Target| -> Result<bool> {
-        let text = base.read(&target.path)?;
-        let index = Index::new(Path::new(&target.path), &text, |_| true);
-        let start: usize = text
-            .split_inclusive('\n')
-            .take(target.line)
-            .map(str::len)
-            .sum();
-        let at = start + target.column;
-        let index = index.ok_or("no grammar for this language")?;
-        let own = index
-            .decls
-            .iter()
-            .find(|d| d.at == at)
-            .or_else(|| index.around(at));
-        let d = own.ok_or("no declaration here")?;
-        let head = format!(
-            "{}:{}-{} {}",
-            base.show(&target.path),
-            d.lines.0,
-            d.lines.1,
-            d.label()
-        );
-        emit(&mut out, &format!("{head}\n{}", body(d, &text)))
-    };
-    let (file, names) = match options.words.as_slice() {
-        [first, rest @ ..] if base.file(first).is_some() => (base.file(first), rest),
-        all => (None, all),
-    };
-    for name in names {
-        let found: Result<Vec<Target>> = if file.is_none() && !name.contains('*') {
-            find(&base, name).map(|t| vec![t])
-        } else {
-            let scope = options.scope(&base)?;
-            declarations(&base, name, &scope).and_then(|(hits, _)| {
-                let mut hits = hits;
-                hits.retain(|h| file.as_ref().is_none_or(|f| *f == h.path));
-                ensure!(!hits.is_empty(), "no declaration of {name}");
-                Ok(hits
-                    .iter()
-                    .map(|h| Target {
-                        path: h.path.clone(),
-                        line: h.line - 1,
-                        column: h.column,
-                        label: h.decl.label(),
-                        declared: true,
-                    })
-                    .collect())
-            })
-        };
-        match found {
-            Ok(list) => {
-                for target in &list {
-                    if !show(target)? {
-                        return Ok(());
-                    }
-                }
-            }
-            Err(e) => failed.push(e.to_string()),
-        }
-    }
-    finish(&mut out)?;
-    ensure!(failed.is_empty(), "{}", failed.join("\n"));
     Ok(())
 }
 

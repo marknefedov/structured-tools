@@ -42,7 +42,7 @@ struct Altered {
     at: Option<(usize, usize)>,
 }
 
-fn holds_members(keyword: &str) -> bool {
+pub fn holds_members(keyword: &str) -> bool {
     [
         "class",
         "struct",

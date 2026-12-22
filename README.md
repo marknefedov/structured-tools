@@ -7,13 +7,16 @@
 ## Commands
 
 ```
+st show Heap.Delete        its source with line numbers, who uses it, its tests,
+                           and the signatures of what it calls
 st refs Heap.Delete        every use, as the language server resolves it
 st rename Heap.Delete=Remove Queue.pop=take        edits all files, or none
 st callers Heap.Delete     functions that use it, --depth 3 for their callers
 st def 'Heap.*'            where names are declared
-st read Heap.Delete        whole declarations, without knowing line numbers
 st check                   type errors in your edit and in the code that uses it
 ```
+
+`show` answers in one step what usually takes a search, a read and another search. It goes by name, so it needs no language server.
 
 Results go to standard output as `path:line:col:text`, the format of `rg --vimgrep`. Everything else goes to standard error. `-` reads targets from standard input, so commands combine:
 
@@ -28,7 +31,7 @@ rg --vimgrep 'func New' | st refs - --calls --no-tests | cut -d: -f1 | sort | un
 Put this in `AGENTS.md` or `CLAUDE.md`, or wherever you list installed programs. It has the syntax, so the model does not need to look up the help first:
 
 ```
-st: finds and renames code by symbol, using the language server. `st refs Type.method` prints every use as path:line:col:text, or path:line with -l. `st rename Type.method=new` edits every file. Both list whatever they could not resolve after a `?`, so no text search is needed to confirm. A symbol can also be path:line.
+st (st show NAME prints a function with line numbers, its callers, its tests and the signatures of what it calls; st refs NAME lists every use; st rename Type.old=new edits every file. NAME can be Type.method or path:line)
 ```
 
 ## What `refs` and `rename` tell you
@@ -41,7 +44,7 @@ A language server finds the uses. `st` then searches for every other place the s
 cargo install --git https://github.com/marknefedov/structured-tools --branch frontier-tools
 ```
 
-`def` and `read` need nothing else. The other commands need the language server for the project on your `PATH`:
+`show` and `def` need nothing else. The other commands need the language server for the project on your `PATH`:
 
 | Language | Server |
 |---|---|

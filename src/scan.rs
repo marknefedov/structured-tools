@@ -20,6 +20,7 @@ use tree_sitter::{Node, Tree};
 const BUDGET: Duration = Duration::from_secs(12);
 const MAX_FILE: u64 = 32 << 20;
 const LISTED: usize = 40;
+const STRINGS: usize = 6;
 const IN_STRING: &str = "named in a string";
 
 /// Zero-based line and byte column of each reference, by path from the root.
@@ -30,6 +31,8 @@ pub type Known = HashMap<String, HashSet<(usize, usize)>>;
 pub enum Answer {
     Other,
     Same,
+    /// A type stub that stands for the target's module.
+    Stub,
     Nothing,
 }
 
@@ -61,6 +64,8 @@ pub struct Audit {
     unverified: usize,
     partial: bool,
     pub sites: Vec<Site>,
+    /// Strings that hold exactly this name.
+    strings: Vec<Site>,
 }
 
 impl Audit {
@@ -72,6 +77,7 @@ impl Audit {
         self.other_builds += next.other_builds;
         self.partial |= next.partial;
         self.sites.extend(next.sites);
+        self.strings.extend(next.strings);
     }
 
     /// Apply the server's answers in site order. None means not asked in time.
@@ -89,6 +95,10 @@ impl Audit {
                 }
                 Some(Answer::Same) => {
                     site.why = "missing from references but resolves to this symbol".into();
+                    true
+                }
+                Some(Answer::Stub) => {
+                    site.why = "resolves to a type stub of this module".into();
                     true
                 }
                 Some(Answer::Nothing) => true,
@@ -221,6 +231,13 @@ pub fn files(root: &Path, patterns: &[String]) -> (Vec<String>, bool) {
     (list, partial)
 }
 
+/// The last part of the name a Python file is imported by.
+pub fn module(path: &str) -> &str {
+    let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
+    let stem = stem.strip_suffix("/__init__").unwrap_or(stem);
+    stem.rsplit(['/', '\\']).next().unwrap_or(stem)
+}
+
 pub fn audit(
     root: &Path,
     path: &str,
@@ -250,6 +267,12 @@ pub fn audit(
         text: name,
         member,
         called,
+        // Members are never imported by name.
+        module: if label.contains('.') {
+            ""
+        } else {
+            module(path)
+        },
     };
     let patterns: Vec<_> = lang.patterns().collect();
     let (list, partial) = files(root, &patterns);
@@ -270,6 +293,12 @@ pub fn audit(
         ..Audit::default()
     };
     parts.into_iter().for_each(|part| audit.merge(part));
+    // Code can look a member up by its name. A few such strings are worth
+    // a look, and a common word has too many to mean anything.
+    if audit.strings.len() <= STRINGS {
+        audit.other -= audit.strings.len();
+        audit.sites.append(&mut audit.strings);
+    }
     audit.sites.sort();
     Some(audit)
 }
@@ -333,7 +362,10 @@ pub fn search<T: Default + Send>(
     visit: impl Fn(&mut T, &str, &str) + Sync,
 ) -> (Vec<T>, bool) {
     let patterns: Vec<_> = Lang::ALL.into_iter().flat_map(Lang::patterns).collect();
-    let (list, partial) = files(root, &patterns);
+    let (mut list, partial) = files(root, &patterns);
+    // Like rg, leave hidden directories out. They hold tools and copies of
+    // other projects.
+    list.retain(|path| !path.starts_with('.') && !path.contains("/."));
     let (parts, late) = each(root, &list, needle, accepts, visit);
     (parts, partial || late)
 }
@@ -344,6 +376,8 @@ struct Name<'a> {
     member: bool,
     /// For Rust members, whether it is a method.
     called: Option<bool>,
+    /// What an import of the target's file calls it.
+    module: &'a str,
 }
 
 fn inspect(
@@ -358,6 +392,7 @@ fn inspect(
         text: name,
         member,
         called,
+        module,
     } = *name;
     let word = |c: char| build.lang.word(c);
     let mut starts = BTreeMap::<usize, Vec<usize>>::new();
@@ -411,15 +446,24 @@ fn inspect(
             .iter()
             .any(|cast| text.contains(cast)),
     };
-    if gap == Gap::None && !blind {
+    let quoted = |i: usize, line: &str| {
+        line[..i].ends_with(['"', '\'', '`', '.'])
+            && line[i + name.len()..].starts_with(['"', '\'', '`'])
+    };
+    if gap == Gap::None && !blind && !rest.iter().any(|(_, _, i, line)| quoted(*i, line)) {
         out.other += rest.len();
         return;
     }
     if build.lang == Lang::Python {
-        // Plain names resolve statically. Members and dynamic access may not.
+        // Plain names resolve statically, but sometimes to a stub of the
+        // target's module. Members and dynamic access may not resolve.
+        let imported = text.lines().any(|line| {
+            let line = line.trim_start();
+            (line.starts_with("import ") || line.starts_with("from "))
+                && line.split(|c| !word(c)).any(|w| w == module)
+        });
         rest.retain(|(_, _, i, line)| {
-            let open =
-                line[..*i].ends_with('.') || line.contains("attr(") || line.contains("patch");
+            let open = line[..*i].ends_with('.') || quoted(*i, line) || imported;
             out.other += usize::from(!open);
             open
         });
@@ -431,7 +475,9 @@ fn inspect(
         rest.retain(|(_, _, i, line)| {
             let before = line[..*i].trim_end();
             let declares = ["fn", "func", "let", "struct", "enum", "type", "mod", "$"];
-            let open = if member {
+            let open = if quoted(*i, line) {
+                true
+            } else if member {
                 let after = line[*i + name.len()..].trim_start();
                 let call = after.starts_with('(') || after.starts_with("::<");
                 // The rest of the path names something inside a module or type.
@@ -453,7 +499,24 @@ fn inspect(
         let syntax = tree.as_ref().map_or(Syntax::Other, |tree| {
             classify(build.lang, tree, text, byte, byte + name.len())
         });
+        let site = |why: String, probe, owner| Site {
+            owner,
+            path: rel.to_owned(),
+            line,
+            column,
+            text: content.trim().chars().take(100).collect(),
+            why,
+            probe,
+        };
         let (why, probe) = match (syntax, &gap) {
+            (Syntax::Text, _) if quoted(column, content) => {
+                out.other += 1;
+                // One more than the limit is enough to know there are many.
+                if out.strings.len() <= STRINGS {
+                    out.strings.push(site(IN_STRING.into(), false, None));
+                }
+                continue;
+            }
             (Syntax::Text, _) | (Syntax::Other, Gap::None | Gap::Elsewhere) => {
                 out.other += 1;
                 continue;
@@ -471,15 +534,7 @@ fn inspect(
             .and_then(|before| before.rsplit(|c| !word(c)).next())
             .filter(|owner| owner.starts_with(char::is_uppercase))
             .map(str::to_owned);
-        out.sites.push(Site {
-            owner,
-            path: rel.to_owned(),
-            line,
-            column,
-            text: content.trim().chars().take(100).collect(),
-            why,
-            probe,
-        });
+        out.sites.push(site(why, probe, owner));
     }
 }
 
@@ -536,6 +591,9 @@ fn classify(lang: Lang, tree: &Tree, text: &str, start: usize, end: usize) -> Sy
         {
             Syntax::Gap("receiver type unknown".into(), true)
         }
+        (Lang::Python, None) if leaf.kind() == "identifier" => {
+            Syntax::Gap("not resolved to this module".into(), true)
+        }
         (Lang::Script, Some(p))
             if p.child_by_field_name("object").is_some_and(|o| {
                 text[o.byte_range()]
@@ -589,8 +647,9 @@ fn dynamic(mut node: Node<'_>, text: &str) -> bool {
             && let Some(f) = parent.child_by_field_name("function")
         {
             let name = &text[f.byte_range()];
+            let last = name.rsplit('.').next().unwrap_or_default();
             return matches!(name, "getattr" | "setattr" | "hasattr" | "delattr")
-                || name.rsplit('.').next().is_some_and(|n| n == "patch")
+                || matches!(last, "patch" | "attrgetter" | "methodcaller")
                 || name.ends_with("patch.object");
         }
         node = parent;
@@ -1248,19 +1307,20 @@ mod tests {
         assert_eq!(
             why(&audit),
             [
+                ("a.go named in a string".into(), 5, false),
                 ("c_plan9.go built only for plan9".into(), 3, false),
                 ("d.go //go:build ignore || (plan9 && !cgo)".into(), 5, false),
                 ("testdata/f.go testdata/ is not built".into(), 4, false),
             ]
         );
-        assert_eq!((audit.matches, audit.references, audit.other), (11, 2, 4));
+        assert_eq!((audit.matches, audit.references, audit.other), (11, 2, 3));
         let report = audit.report("Run", |p| format!("./{p}"));
         assert_eq!(
             report[0],
-            "other matches of \"Run\": 4 other symbols, comments or strings, 1 in separate modules or projects, 1 in code for other platforms that never imports it. 3 to check by hand"
+            "other matches of \"Run\": 3 other symbols, comments or strings, 1 in separate modules or projects, 1 in code for other platforms that never imports it. 4 to check by hand"
         );
         assert_eq!(
-            report[1],
+            report[2],
             "  ? ./c_plan9.go:3 [built only for plan9] var _ = Run"
         );
         fs::write(root.join("go.work"), "go 1.24\nuse (\n\t.\n\t./tools\n)\n").unwrap();

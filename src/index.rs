@@ -125,6 +125,60 @@ pub fn matches(query: &[String], path: &[String]) -> bool {
             .all(|(have, want)| glob(want, have))
 }
 
+// A function, or one passed to a wrapper that gives it back, such as
+// memo(() => ...) or Effect.fn("name")(function* () { ... }).
+fn callable<'t>(mut value: Node<'t>, source: &str) -> Option<Node<'t>> {
+    const USES: &[&str] = &[
+        "map",
+        "flatMap",
+        "filter",
+        "reduce",
+        "find",
+        "findIndex",
+        "findLast",
+        "some",
+        "every",
+        "forEach",
+        "sort",
+        "toSorted",
+        "then",
+        "catch",
+        "finally",
+        "replace",
+        "replaceAll",
+        "from",
+    ];
+    let function = |kind: &str| {
+        matches!(
+            kind,
+            "arrow_function" | "function_expression" | "generator_function"
+        )
+    };
+    while matches!(
+        value.kind(),
+        "as_expression" | "satisfies_expression" | "parenthesized_expression"
+    ) {
+        value = value.named_child(0)?;
+    }
+    if function(value.kind()) {
+        return Some(value);
+    }
+    while value.kind() == "call_expression" {
+        let callee = value.child_by_field_name("function")?;
+        let name = &source[callee.byte_range()];
+        let last = name.rsplit('.').next().unwrap_or_default();
+        let args = value.child_by_field_name("arguments")?;
+        let passed = args
+            .named_children(&mut args.walk())
+            .find(|a| function(a.kind()));
+        if passed.is_some() {
+            return passed.filter(|_| !USES.contains(&last));
+        }
+        value = callee;
+    }
+    None
+}
+
 fn declaration<'t>(node: Node<'t>, source: &str) -> Option<(Vec<String>, Node<'t>)> {
     let field = match node.kind() {
         "function_definition"
@@ -163,10 +217,7 @@ fn declaration<'t>(node: Node<'t>, source: &str) -> Option<(Vec<String>, Node<'t
         }
         "variable_declarator" | "public_field_definition" | "field_definition" => {
             let value = node.child_by_field_name("value")?;
-            if !matches!(
-                value.kind(),
-                "arrow_function" | "function_expression" | "class"
-            ) {
+            if value.kind() != "class" && callable(value, source).is_none() {
                 return None;
             }
             if node.kind() == "field_definition" {
@@ -175,6 +226,7 @@ fn declaration<'t>(node: Node<'t>, source: &str) -> Option<(Vec<String>, Node<'t
                 "name"
             }
         }
+        "pair" if callable(node.child_by_field_name("value")?, source).is_some() => "key",
         _ => return None,
     };
     let name = node.child_by_field_name(field)?;
@@ -296,7 +348,11 @@ impl Index {
                             | "interface_declaration"
                             | "enum_declaration"
                     );
-                    let body = node.child_by_field_name("body").filter(|_| !data);
+                    let inner = || callable(node.child_by_field_name("value")?, text);
+                    let body = node
+                        .child_by_field_name("body")
+                        .or_else(|| inner()?.child_by_field_name("body"))
+                        .filter(|_| !data);
                     decls.push(Decl {
                         path,
                         span: span.byte_range(),
@@ -351,13 +407,6 @@ impl Index {
         let hits = self.decls.iter().filter(|d| matches(query, &d.path));
         hits.collect()
     }
-}
-
-/// Text from the start of the first line, so it can be matched and edited as is.
-pub fn body<'a>(decl: &Decl, text: &'a str) -> &'a str {
-    let line = text[..decl.span.start].rfind('\n').map_or(0, |i| i + 1);
-    let indented = text[line..decl.span.start].trim().is_empty();
-    &text[if indented { line } else { decl.span.start }..decl.span.end]
 }
 
 /// One-based line number, its text and the byte column of an offset.
@@ -440,7 +489,7 @@ mod tests {
         let index = Index::new(Path::new("a.py"), text, |_| false).unwrap();
         let go = index.find(&segments("A.go"))[0];
         assert_eq!(go.lines, (4, 6));
-        assert!(body(go, text).starts_with("    @property\n    def go"));
+        assert!(text[go.span.clone()].starts_with("@property\n    def go"));
         assert_eq!(
             index.around(text.find("z =").unwrap()).unwrap().label(),
             "A.go"
@@ -472,6 +521,13 @@ mod tests {
                 "N.h"
             ]
         );
+        let text = "const f = E.fn('f')(function* (a) { const g = E.fn('g')(function* () {}); });\nconst M = memo(() => 1);\nconst n = [1].map((x) => x);\nreturn { remove: E.fn('r')(function* (b) { go(); }), size: 1, stop() {} };";
+        assert_eq!(
+            labels("a.ts", text, false),
+            ["f", "f.g", "M", "remove", "stop"]
+        );
+        let index = Index::new(Path::new("a.ts"), text, |_| false).unwrap();
+        assert!(text[..index.decls[0].head].ends_with("(function* (a) "));
         assert!(Index::new(Path::new("a.c"), "", |_| true).is_none());
     }
 }
