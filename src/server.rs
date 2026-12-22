@@ -645,6 +645,9 @@ impl Shared {
                 self.lock().dead = Some(format!("{} failed to start: {text}", self.name));
             } else {
                 self.notify("initialized", json!({}));
+                // pyright 1.1.407 loads nothing until it hears about settings.
+                let settings = json!({"settings":{}});
+                self.notify("workspace/didChangeConfiguration", settings);
                 self.lock().capabilities = Some(message["result"]["capabilities"].take());
             }
             self.changed.notify_all();

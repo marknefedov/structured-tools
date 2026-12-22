@@ -5,7 +5,6 @@ use crate::server::{Failure, Server};
 use crate::{Result, VERSION};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,86 +57,32 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
     Ok(private_dir()?.join(format!("{:016x}", hash.finish())))
 }
 
-// A socket file in the private directory. Sandboxes that cut the network off
-// usually leave these alone.
-#[cfg(unix)]
-mod link {
-    use crate::Result;
-    use std::io::{self, BufReader};
-    use std::os::unix::net::UnixListener;
-    use std::path::Path;
-
-    pub type Stream = std::os::unix::net::UnixStream;
-
-    pub fn connect(path: &Path) -> Option<BufReader<Stream>> {
-        Some(BufReader::new(Stream::connect(path).ok()?))
-    }
-
-    /// Only the holder of the lock may call this.
-    pub fn listen(
-        path: &Path,
-    ) -> Result<impl FnMut() -> io::Result<BufReader<Stream>> + Send + use<>> {
-        let _ = std::fs::remove_file(path);
-        let listener = UnixListener::bind(path)?;
-        Ok(move || Ok(BufReader::new(listener.accept()?.0)))
-    }
+// Clients and the daemon talk through files in the private directory: ID.req,
+// then ID.res. Agent sandboxes often block every kind of socket, but a program
+// that cannot write to its temporary directory could do little anyway.
+fn spool(endpoint: &Path) -> PathBuf {
+    endpoint.with_extension("d")
 }
 
-// Elsewhere, a local port and a file with a secret only the user can read.
-#[cfg(not(unix))]
-mod link {
-    use crate::Result;
-    use std::io::{self, BufRead, BufReader, Write};
-    use std::net::{Ipv4Addr, TcpListener};
-    use std::path::Path;
-    use std::time::Duration;
-
-    pub type Stream = std::net::TcpStream;
-
-    pub fn connect(path: &Path) -> Option<BufReader<Stream>> {
-        let text = std::fs::read_to_string(path).ok()?;
-        let (port, token) = text.split_once(' ')?;
-        let address = (Ipv4Addr::LOCALHOST, port.parse().ok()?).into();
-        let mut stream = Stream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
-        stream.set_nodelay(true).ok()?;
-        writeln!(stream, "{token}").ok()?;
-        Some(BufReader::new(stream))
-    }
-
-    pub fn listen(
-        path: &Path,
-    ) -> Result<impl FnMut() -> io::Result<BufReader<Stream>> + Send + use<>> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let mut secret = [0; 16];
-        getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
-        let token: String = secret.iter().map(|b| format!("{b:02x}")).collect();
-        let temp = path.with_extension("tmp");
-        std::fs::write(&temp, format!("{} {token}", listener.local_addr()?.port()))?;
-        std::fs::rename(&temp, path)?;
-        Ok(move || {
-            let (stream, _) = listener.accept()?;
-            stream.set_nodelay(true)?;
-            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            stream.read_line(&mut line)?;
-            if line.trim() != token {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            stream.get_mut().set_read_timeout(None)?;
-            Ok(stream)
-        })
-    }
+fn put(path: &Path, value: &Value) -> Result<()> {
+    let temp = path.with_extension("tmp");
+    fs::write(&temp, value.to_string())?;
+    fs::rename(&temp, path)?;
+    Ok(())
 }
-use link::{Stream, connect};
+
+fn lock(endpoint: &Path) -> Result<fs::File> {
+    let mut options = fs::File::options();
+    let options = options.create(true).truncate(false).write(true);
+    Ok(options.open(endpoint.with_extension("lock"))?)
+}
 
 /// Files with zero-based lines.
 pub type Places = Vec<(PathBuf, usize)>;
 
-/// A connection to the repository's daemon, started on first use.
+/// Talks to the repository's daemon and starts it on first use.
 pub struct Client {
     root: PathBuf,
-    stream: Option<BufReader<Stream>>,
     deadline: Instant,
 }
 
@@ -145,70 +90,70 @@ impl Client {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
-            stream: None,
             deadline: Instant::now() + seconds("ST_TIMEOUT", WAIT),
         }
     }
 
-    fn stream(&mut self, start: bool) -> Result<Option<&mut BufReader<Stream>>> {
-        if self.stream.is_none() {
-            let path = endpoint(&self.root)?;
-            self.stream = connect(&path);
-            if self.stream.is_none() && start {
-                let spawn = || -> Result<()> {
-                    let mut command = Command::new(env::current_exe()?);
-                    command
-                        .arg("--daemon")
-                        .arg(&self.root)
-                        .current_dir(&self.root)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    #[cfg(unix)]
-                    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-                    #[cfg(windows)]
-                    std::os::windows::process::CommandExt::creation_flags(
-                        &mut command,
-                        0x0800_0208,
-                    );
-                    command.spawn()?;
-                    Ok(())
-                };
-                let until = Instant::now() + Duration::from_secs(10);
-                let mut tries = 0;
-                while self.stream.is_none() {
-                    // Start again if the first one lost a race with an exiting daemon.
-                    if tries % 100 == 0 {
-                        spawn()?;
-                    }
-                    tries += 1;
-                    ensure!(
-                        Instant::now() < until,
-                        "cannot start the background process"
-                    );
-                    thread::sleep(Duration::from_millis(20));
-                    self.stream = connect(&path);
-                }
-            }
-        }
-        Ok(self.stream.as_mut())
+    fn spawn(&self) -> Result<()> {
+        let mut command = Command::new(env::current_exe()?);
+        command
+            .arg("--daemon")
+            .arg(&self.root)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0208);
+        command.spawn()?;
+        Ok(())
     }
 
     fn exchange(&mut self, call: &Value, start: bool) -> Result<Option<Value>> {
-        for attempt in 0..2 {
-            let Some(stream) = self.stream(start)? else {
-                return Ok(None);
-            };
-            let mut line = String::new();
-            let sent =
-                writeln!(stream.get_mut(), "{call}").and_then(|()| stream.read_line(&mut line));
-            if sent.is_ok_and(|n| n > 0) {
-                return Ok(Some(serde_json::from_str(&line)?));
-            }
-            self.stream = None;
-            ensure!(attempt == 0, "the background process stopped");
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let endpoint = endpoint(&self.root)?;
+        let lock = lock(&endpoint)?;
+        // The daemon holds the lock for as long as it runs.
+        let alive = || lock.try_lock().map(|()| _ = lock.unlock()).is_err();
+        if !start && !alive() {
+            return Ok(None);
         }
-        Ok(None)
+        let dir = spool(&endpoint);
+        fs::create_dir_all(&dir)?;
+        let time = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{}-{}-{next}", std::process::id(), time.as_nanos());
+        let (request, reply) = (dir.join(id.clone() + ".req"), dir.join(id + ".res"));
+        put(&request, call)?;
+        let (mut pause, mut checked, mut spawned) = (1, None::<Instant>, vec![]);
+        loop {
+            if let Ok(text) = fs::read_to_string(&reply) {
+                let _ = fs::remove_file(&reply);
+                return Ok(Some(serde_json::from_str(&text)?));
+            }
+            if checked.is_none_or(|at| at.elapsed() > Duration::from_millis(200)) {
+                checked = Some(Instant::now());
+                if !alive() && !reply.exists() {
+                    // It may have taken the request with it, or be about to start.
+                    let last = spawned.last().map(Instant::elapsed);
+                    if last.is_none_or(|t| t > Duration::from_secs(3)) {
+                        if spawned.len() == 3 {
+                            let _ = fs::remove_file(&request);
+                            let why = fs::read_to_string(endpoint.with_extension("err"));
+                            let why = why.unwrap_or_else(|_| "it stopped without a reason".into());
+                            return Err(format!("cannot run the background process: {why}").into());
+                        }
+                        put(&request, call)?;
+                        self.spawn()?;
+                        spawned.push(Instant::now());
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(pause));
+            pause = (pause * 2).min(10);
+        }
     }
 
     fn call(&mut self, mut call: Value) -> Result<Value> {
@@ -431,44 +376,80 @@ impl Daemon {
             .collect()
     }
 
-    fn session(self: &Arc<Self>, mut stream: BufReader<Stream>) -> Result<()> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if stream.read_line(&mut line)? == 0 {
-                return Ok(());
+    fn answer(self: &Arc<Self>, call: &Value) -> Value {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let reply = match self.run(call) {
+            Ok(value) => json!({"ok":value}),
+            Err(Failure::Busy(what)) => json!({"busy":what}),
+            Err(Failure::Failed(why)) => json!({"error":why}),
+        };
+        *self.used.lock().unwrap() = Instant::now();
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        reply
+    }
+
+    /// Take new requests out of the directory and answer each in a thread.
+    fn accept(self: &Arc<Self>, dir: &Path) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "req") {
+                continue;
             }
-            let call: Value = serde_json::from_str(&line)?;
-            if call["op"] == "stop" {
-                // Remove the endpoint first, so nobody connects to a process on its way out.
-                let _ = fs::remove_file(endpoint(&self.root)?);
-                self.servers.lock().unwrap().values().for_each(|s| s.stop());
-                writeln!(stream.get_mut(), "{}", json!({"ok":true}))?;
-                std::process::exit(0);
+            let call = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            if fs::remove_file(&path).is_err() {
+                continue;
             }
-            self.active.fetch_add(1, Ordering::SeqCst);
-            let reply = match self.run(&call) {
-                Ok(value) => json!({"ok":value}),
-                Err(Failure::Busy(what)) => json!({"busy":what}),
-                Err(Failure::Failed(why)) => json!({"error":why}),
-            };
-            *self.used.lock().unwrap() = Instant::now();
-            self.active.fetch_sub(1, Ordering::SeqCst);
-            writeln!(stream.get_mut(), "{reply}")?;
+            let Some(call) = call else { continue };
+            let (daemon, reply) = (self.clone(), path.with_extension("res"));
+            thread::spawn(move || {
+                if call["op"] == "stop" {
+                    let servers = daemon.servers.lock().unwrap();
+                    servers.values().for_each(|s| s.stop());
+                    let _ = put(&reply, &json!({"ok":true}));
+                    std::process::exit(0);
+                }
+                let _ = put(&reply, &daemon.answer(&call));
+            });
+        }
+    }
+}
+
+// Files whose client was interrupted before it could read them.
+fn tidy(dir: &Path, age: Duration) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok();
+        let old = old.and_then(|t| t.elapsed().ok()).is_some_and(|t| t >= age);
+        if old && entry.path().extension().is_some_and(|e| e != "req") {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
 
 pub fn serve(root: &Path) -> Result<()> {
     let path = endpoint(root)?;
-    let lock = fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    if lock.try_lock().is_err() {
+    let error = path.with_extension("err");
+    let _ = fs::remove_file(&error);
+    run(root, &path).inspect_err(|e| _ = fs::write(error, e.to_string()))
+}
+
+fn run(root: &Path, path: &Path) -> Result<()> {
+    let lock = lock(path)?;
+    // A client looking for a daemon holds the lock for an instant.
+    let free = |_| {
+        let free = lock.try_lock().is_ok();
+        if !free {
+            thread::sleep(Duration::from_millis(5));
+        }
+        free
+    };
+    if !(0..20).any(free) {
         return Ok(());
     }
+    let dir = spool(path);
+    fs::create_dir_all(&dir)?;
+    tidy(&dir, Duration::ZERO);
     let daemon = Arc::new(Daemon {
         root: root.to_owned(),
         registry: Registry::load()?,
@@ -476,29 +457,27 @@ pub fn serve(root: &Path) -> Result<()> {
         active: AtomicUsize::new(0),
         used: Mutex::new(Instant::now()),
     });
-    let mut accept = link::listen(&path)?;
-    let shared = daemon.clone();
-    thread::spawn(move || {
-        loop {
-            match accept() {
-                Ok(stream) => {
-                    let daemon = shared.clone();
-                    thread::spawn(move || _ = daemon.session(stream));
-                }
-                Err(_) => thread::sleep(Duration::from_millis(20)),
-            }
-        }
-    });
     let idle = seconds("ST_IDLE", IDLE);
-    let mut rest = 0;
+    let (mut rest, mut checked, mut tidied) = (0, Instant::now(), Instant::now());
     loop {
-        thread::sleep(Duration::from_millis(250).min(idle));
+        daemon.accept(&dir);
+        let quiet = daemon.used.lock().unwrap().elapsed();
+        let busy = daemon.active.load(Ordering::SeqCst) > 0 || quiet < Duration::from_secs(2);
+        thread::sleep(Duration::from_millis(if busy { 3 } else { 25 }));
+        if checked.elapsed() < Duration::from_millis(250) {
+            continue;
+        }
+        checked = Instant::now();
         if daemon.active.load(Ordering::SeqCst) > 0 {
             rest = 0;
             continue;
         }
-        if daemon.used.lock().unwrap().elapsed() >= idle || !root.is_dir() {
+        if quiet >= idle || !root.is_dir() {
             break;
+        }
+        if tidied.elapsed() > Duration::from_secs(60) {
+            tidy(&dir, Duration::from_secs(60));
+            tidied = Instant::now();
         }
         // Loaded servers can hold gigabytes. When another program, such as a
         // build, starts to need that memory, it matters more.
@@ -511,7 +490,6 @@ pub fn serve(root: &Path) -> Result<()> {
             }
         }
     }
-    let _ = fs::remove_file(&path);
     daemon.servers.lock().unwrap().clear();
     Ok(())
 }
