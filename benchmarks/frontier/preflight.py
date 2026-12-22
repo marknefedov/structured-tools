@@ -78,7 +78,30 @@ git rev-parse HEAD
     print("Preflight passed. No model was invoked.")
 
 
+def live_check(tools, binary):
+    # Independent smoke checks outside the six tasks, with a cold process per repo.
+    probes = {
+        "django": ("django/utils/encoding.py:107:5", "django/http/response.py:632:"),
+        "cpython": ("Lib/functools.py:35:5", "Lib/functools.py:513:"),
+        "go": ("src/go/parser/interface.go:84:6", "src/go/parser/interface.go:162:"),
+    }
+    for repo, (target, hit) in probes.items():
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "calls.jsonl"
+            cmd = (f"st refs {target} >/tmp/out && "
+                   f"grep -F '{hit}' /tmp/out && wc -l /tmp/out")
+            session(tools, repo, [cmd], "--optional", binary, "--log", log)
+            calls = [json.loads(line)["argv"] for line in log.read_text().splitlines()]
+            check(calls == [["refs", target]], "real call was not logged")
+    print("All three cold reference checks passed.")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tools", type=Path)
-    verify(parser.parse_args().tools.resolve())
+    parser.add_argument("--binary", type=Path, help="check the actual optional executable")
+    args = parser.parse_args()
+    if args.binary:
+        live_check(args.tools.resolve(), args.binary.resolve())
+    else:
+        verify(args.tools.resolve())

@@ -3,8 +3,8 @@
 Can a frontier model solve more tasks on large repositories when it can choose
 to use a symbol CLI? This directory defines B's half of the experiment in
 [issue 32](https://github.com/marknefedov/structured-tools/issues/32).
-There are no model results in this revision. Running the scripts here makes
-no inference requests.
+Only `session.py` and `batch.py` send model tasks. Planning, preflight,
+grading and reporting run locally without inference.
 
 ## Frozen design
 
@@ -22,7 +22,7 @@ and small. It covers two languages and three repositories.
 | B5 | Go 1.23.6 | Refactor expression-list formatting | Go compiler, ASTs, stock printer output and existing golden tests |
 | B6 | Go 1.23.6 | Support indented CSV comments | Reader contract tests and the upstream CSV suite |
 
-Run `python3 -B plan.py` to print the 24 proposed sessions as JSONL.
+Run `python3 -B plan.py` to print the 24 approved sessions as JSONL.
 The SHA-256 of that stream is
 `fdbfa3bebce52bfe11e242631a2484e4c6c00e50fd30617173f062453f8d590b`.
 Run only the approved sessions. First do 12 baseline sessions, then 12 with
@@ -129,3 +129,45 @@ Initial calibration exposed an interpreter path mismatch, two incorrect
 unittest expectations and one CSV position error. The pinned interpreter
 and corrected checks produced the table above. No model sessions were used
 for calibration. Reference patches stay outside the trial workspace.
+
+## Running an approved batch
+
+The scheduling numbers are one-based and inclusive. Each call to `batch.py`
+must stay within a single arm. This harness uses the Codex app-server stdio
+protocol in codex-cli 0.172.0-alpha.2 and a fresh local state directory per
+attempt. A private symlink lets the CLI reuse its ChatGPT sign-in. Keep the
+whole output tree private, including symlinks. Use a separate output path
+outside the checkout. The scripts reject duplicate attempt directories.
+
+`session.py` starts a single dynamic Bash tool backed by the isolated worker.
+It confirms the configured model and effort before submitting the prompt.
+The wall clock starts at submission and ends at turn completion, excluding
+checkout, CLI initialization and grading. Each matched pair uses the same
+base instruction and tool description. The program inventory is supplied
+as a separate developer instruction. The measured model ID is the one
+reported by the server at thread startup. Provider fallback is disabled.
+
+Use `python3 -B batch.py "$FIXTURES" "$RUNS" 1 12` for the first arm.
+Check the issue again before advancing. Build the pinned source with
+`cargo build --release --locked` and `CARGO_TARGET_DIR="$FIXTURES/build"`.
+Record the executable's SHA-256 alone in `$FIXTURES/binary.sha256`. Run
+`python3 -B preflight.py "$FIXTURES" --binary "$FIXTURES/build/release/st"`
+to check a real reference query per repository, including the wrapper.
+Use numbers 13 through 24 for the optional arm. Launch sessions serially.
+
+Grade each finished session with
+`python3 -B evaluate.py "$FIXTURES" "$RUNS/$ID"` after its arm finishes.
+The evaluator saves the patch, applies it to a fresh copy and starts an
+isolated grader with no model or optional executable. Unexpected new
+files fail the scope check. A missing grade is an error. The reporting
+script fails if a scheduled row is missing or the model, CLI, prompt or
+tool build is inconsistent. Inspect any infrastructure failures separately.
+
+```sh
+python3 -B report.py "$RUNS" baseline.csv --baseline-only
+python3 -B report.py "$RUNS" results.csv
+```
+
+The published CSV carries counts and hashes. The wrapper log and full
+session events are excluded. The `cached` column is a subset of `input`.
+The `tokens` column includes input and output exactly once.

@@ -90,7 +90,12 @@ def start(args):
         if args.optional:
             args.log.touch(exist_ok=False)
             cmd.extend(["--bind", str(args.log.resolve()), "/calls.jsonl"])
-        cmd.extend(["--", "/usr/bin/python3", "-IS", "/worker.py"])
+        if args.grade:
+            cmd.extend(["--ro-bind", str(Path(__file__).resolve().parents[1]), "/grade",
+                        "--", "/python/bin/python3", "-B", "/grade/grade.py",
+                        args.grade, "/repo", "--deps", "/deps"])
+        else:
+            cmd.extend(["--", "/usr/bin/python3", "-IS", "/worker.py"])
         return subprocess.call(cmd, pass_fds=(fd,))
 
 
@@ -100,7 +105,10 @@ if __name__ == "__main__":
     p.add_argument("tools", type=Path)
     p.add_argument("--optional", type=Path, help="frozen executable")
     p.add_argument("--log", type=Path, help="new wrapper log outside the checkout")
+    p.add_argument("--grade", help="run only after the trial, on a fresh copy")
     args = p.parse_args()
+    if args.grade and args.optional:
+        p.error("grading is separate from the optional arm")
     if bool(args.optional) != bool(args.log):
         p.error("--optional and --log must be supplied together")
     sys.exit(start(args))
