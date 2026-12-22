@@ -1,0 +1,39 @@
+{
+  "repositories": {
+    "django": {"repo": "django/django", "tag": "5.2.1", "sha": "bc833e8883db4a333a6485d91637b78c85e2b13b"},
+    "cpython": {"repo": "python/cpython", "tag": "v3.12.8", "sha": "2dc476bcb9142cd25d7e1d52392b73a3dcdf1756"},
+    "go": {"repo": "golang/go", "tag": "go1.23.6", "sha": "a991f9c34d454d3d844f21dc08f2d05df35a8c60"}
+  },
+  "tasks": {
+    "B1": {
+      "repository": "django", "kind": "refactor",
+      "request": "Make the ORM's Query.get_compiler options keyword-only to clarify which connection is used. Keep self positional and preserve parameter names, order, defaults, method body and behavior for keyword callers. Migrate every positional use in the Django package and its tests to the corresponding explicit keywords. This is a mechanical migration. Preserve all argument expressions, evaluation order and test assertions. Only change the signature and these call sites, allowing formatting adjustments.",
+      "check": "python3 tests/runtests.py --parallel 1 -v 0 queries proxy_models model_inheritance_regress backends many_to_one aggregation aggregation_regress update delete expressions model_regress"
+    },
+    "B2": {
+      "repository": "django", "kind": "ordinary",
+      "request": "Fix django.utils.dateparse.parse_duration so malformed ISO durations do not silently become valid timedeltas. Require at least one component and, when T is present, at least one time component. Allow a dot or comma fraction only on the last component supplied. Reject trailing characters, including line breaks. Return None for malformed input. Keep the current supported units (D, H, M, S), optional leading sign, zero values and all non-ISO formats working. Limit edits to django/utils/dateparse.py.",
+      "check": "python3 tests/runtests.py --parallel 1 -v 0 utils_tests.test_dateparse utils_tests.test_duration forms_tests.field_tests.test_durationfield"
+    },
+    "B3": {
+      "repository": "cpython", "kind": "feature",
+      "request": "Add a repeatable --exclude PATTERN option to unittest for normal CLI use and discovery. Use the same pattern conversion, case sensitivity and fully qualified name matching as -k. A match on any exclusion wins over inclusion. Expose TestLoader.testNameExcludePatterns (default None) for preconverted patterns. Apply the filter wherever getTestCaseNames selects methods, leaving explicitly named single methods alone. CLI exclusions should add to existing loader exclusions for this invocation only, even when loading fails. Preserve ordinary -k behavior and show the option in help. Limit edits to existing runtime modules in Lib/unittest/.",
+      "check": "./python -B -m unittest -q test.test_unittest"
+    },
+    "B4": {
+      "repository": "cpython", "kind": "feature",
+      "request": "Add keyword-only parents=False to zipfile.ZipFile.mkdir. Preserve all current behavior by default. With parents=True, support relative slash-separated archive names with nonempty components and optional final slash, including directory ZipInfo inputs. Add missing explicit ancestor entries from outermost to innermost, even if a nested file already exists. Use the supplied mode for new directories, preserve the supplied ZipInfo metadata for the leaf, and leave existing directories untouched. A repeat is a no-op. If a regular file occupies any required name, raise FileExistsError before adding any entries. Do not normalize archive names into filesystem paths. Limit edits to existing runtime modules in Lib/zipfile/.",
+      "check": "./python -B -m unittest -q test.test_zipfile"
+    },
+    "B5": {
+      "repository": "go", "kind": "refactor",
+      "request": "Replace the long positional parameter list of go/printer's exprList method with func (p *printer) exprList(list []ast.Expr, opts exprListOptions). Define an unexported struct exprListOptions with prev and next (token.Pos), depth (int), mode (exprListMode) and incomplete (bool). Migrate all callers to keyed options literals. Preserve formatting byte for byte, including comments and filtered ASTs. Keep the public API unchanged. Edit only existing non-test Go files directly in src/go/printer/.",
+      "check": "go test -count=1 go/printer go/format"
+    },
+    "B6": {
+      "repository": "go", "kind": "ordinary",
+      "request": "Add an opt-in bool field TrimCommentSpace to encoding/csv.Reader. When enabled with Comment set, also skip record-start lines whose first non-whitespace rune is the comment marker. Use Unicode whitespace, but stop before a field delimiter. Preserve the existing column-one comment rule. Do not trim data or change TrimLeadingSpace, blank-line behavior, multiline fields, FieldPos or InputOffset. The zero value must keep current behavior. Limit edits to existing non-test Go files directly in src/encoding/csv/.",
+      "check": "go test -count=1 encoding/csv"
+    }
+  }
+}
