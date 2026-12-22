@@ -1,4 +1,4 @@
-"""Capture the frozen title queries with the standard st find output. No inference."""
+"""Capture the frozen title queries with st find or st find -l. No inference."""
 import argparse
 from hashlib import sha256
 import json
@@ -27,8 +27,9 @@ def checked_inputs(keys, checkouts):
     return data
 
 
-def capture(binary, keys, checkouts, out):
+def capture(binary, keys, checkouts, out, lines=False):
     jobs = checked_inputs(keys, checkouts)
+    command = [binary, "find"] + (["-l"] if lines else [])
     digest = sha256(binary.read_bytes()).hexdigest()
     out.mkdir(mode=0o700)
     print("Binary SHA-256", digest, flush=True)
@@ -42,8 +43,7 @@ def capture(binary, keys, checkouts, out):
                     continue
                 start = monotonic()
                 try:
-                    # In 989cf7a, -l emits at most 12 production declarations.
-                    p = sp.run([binary, "find", row["query"]], cwd=root,
+                    p = sp.run([*command, row["query"]], cwd=root,
                                capture_output=True, timeout=60)
                     code, stdout, stderr = p.returncode, p.stdout, p.stderr
                 except sp.TimeoutExpired as e:
@@ -51,7 +51,7 @@ def capture(binary, keys, checkouts, out):
                 seconds = monotonic() - start
                 elapsed += seconds
                 seen += 1
-                result = dict(repo=repo, sha=row["sha"], binary=digest, split=split,
+                result = dict(repo=repo, sha=row["sha"], binary=digest, split=split, lines=lines,
                               seconds=seconds, exit=code, stdout=stdout.decode(errors="replace"),
                               stderr=stderr.decode(errors="replace"))
                 with (out / (row["sha"] + ".json")).open("x") as f:
@@ -66,5 +66,6 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "keys", "checkouts", "out"):
         p.add_argument(name, type=Path)
+    p.add_argument("--lines", action="store_true", help="use find -l (30 rows in 1d14d2f)")
     args = p.parse_args()
-    capture(args.binary.resolve(), args.keys, args.checkouts, args.out)
+    capture(args.binary.resolve(), args.keys, args.checkouts, args.out, args.lines)

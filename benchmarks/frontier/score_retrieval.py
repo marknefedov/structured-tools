@@ -1,4 +1,4 @@
-"""Score standard find reports against independently frozen declaration spans."""
+"""Score find reports against independently frozen declaration spans."""
 import argparse
 from collections import Counter
 import csv
@@ -37,11 +37,28 @@ def rankings(stdout):
     return rows
 
 
+def line_rankings(stdout):
+    """The 1d14d2f -l listing has up to 30 production rows, then tests."""
+    rows = []
+    for line in stdout.splitlines():
+        if line == "tests:":
+            break
+        match = HEADER.fullmatch(line)
+        if not match or line.startswith(" "):
+            raise ValueError(f"unrecognized listing: {line!r}")
+        path, first, last = match.groups()
+        rows.append((path, int(first), int(last)))
+    if len(rows) > 30:
+        raise ValueError("unexpected number of production results")
+    return rows
+
+
 def score(targets, result):
     truth = {(f, lo, hi) for f, name, lo, hi in targets}
     if not truth or len(truth) != len(targets):
         raise ValueError("missing or ambiguous targets")
-    rows = [] if result["exit"] else rankings(result["stdout"])
+    parse = line_rankings if result.get("lines") else rankings
+    rows = [] if result["exit"] else parse(result["stdout"])[:16]
     hits = [i for i, row in enumerate(rows, 1) if row in truth]
     files = {f for f, lo, hi in truth}
     return dict(targets=len(truth), hits4=len(truth.intersection(rows[:4])),
@@ -53,7 +70,7 @@ def score(targets, result):
 
 def evaluate(inputs, logs):
     seen = set()
-    binaries = set()
+    builds = set()
     for repo, queries in inputs.items():
         numbers = Counter()
         for row in sorted(queries, key=lambda r: r["sha"]):
@@ -62,13 +79,14 @@ def evaluate(inputs, logs):
             if sha in seen or (repo, sha, split) != (result["repo"], result["sha"], result["split"]):
                 raise ValueError(f"mismatched or duplicate log: {sha}")
             seen.add(sha)
-            binaries.add(result["binary"])
+            builds.add((result["binary"], result.get("lines", False)))
             numbers[split] += 1
             yield dict(repo=repo, split=split, ordinal=numbers[split],
                        **score(row["targets"], result))
-    if seen != {p.stem for p in logs.glob("*.json")} or len(binaries) != 1:
-        raise ValueError("extra logs or mixed builds")
-    print("Binary SHA-256", binaries.pop(), file=sys.stderr)
+    if seen != {p.stem for p in logs.glob("*.json")} or len(builds) != 1:
+        raise ValueError("extra logs, mixed builds or mixed output modes")
+    digest, lines = builds.pop()
+    print("Binary SHA-256", digest, "find -l" if lines else "find", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -5,8 +5,8 @@ from score_retrieval import rankings, score
 
 
 class RetrievalTest(unittest.TestCase):
-    def grade(self, output, status=0):
-        result = dict(exit=status, stdout=output, stderr="", seconds=0)
+    def grade(self, output, status=0, lines=False):
+        result = dict(exit=status, stdout=output, lines=lines, stderr="", seconds=0)
         return score([("m.py", "C.f", 3, 5)], result)
 
     def test_only_exact_declarations_before_tests(self):
@@ -29,6 +29,19 @@ class RetrievalTest(unittest.TestCase):
     def test_empty_and_failed_responses(self):
         self.assertEqual(self.grade("")["hits16"], 0)
         self.assertEqual(self.grade("m.py:3-5 C.f\n", 124)["hits16"], 0)
+
+    def test_listing_uses_only_first_sixteen_production_ranks(self):
+        filler = "a.py:1-2 def g():\n"
+        hit = "m.py:3-5 def f(self):\n"
+        row = self.grade(filler * 15 + hit + filler * 14, lines=True)
+        self.assertEqual((row["first"], row["ranks"]), (16, 16))
+        row = self.grade(filler * 16 + hit + filler * 13, lines=True)
+        self.assertEqual((row["hits16"], row["first"]), (0, ""))
+        self.assertEqual(self.grade(filler + "tests:\n" + hit, lines=True)["hits16"], 0)
+
+    def test_listing_rejects_numbered_source(self):
+        with self.assertRaises(ValueError):
+            self.grade("m.py:3-5 C.f\n3\tdef f():\n", lines=True)
 
     def test_reject_format_change(self):
         with self.assertRaises(ValueError):
