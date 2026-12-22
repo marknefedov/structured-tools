@@ -221,20 +221,22 @@ fn known(plan: &Plan) -> Known {
     out
 }
 
+fn lookup(s: &mut Session, file: Option<&str>, old: &str) -> Result<Target> {
+    let Some(file) = file else {
+        return find(&s.base, old);
+    };
+    ensure!(s.base.file(file).is_some(), "no file {file}");
+    let words = [file.to_owned(), old.to_owned()];
+    targets(&s.base, &mut s.client, &words).swap_remove(0).1
+}
+
 fn job(
     s: &mut Session,
     (file, old, new): (Option<&str>, &str, &str),
     options: &Options,
 ) -> Result<()> {
     // Look the name up again for each job, since the last one moved text.
-    let target = match file {
-        None => find(&s.base, old)?,
-        Some(file) => {
-            ensure!(s.base.file(file).is_some(), "no file {file}");
-            let words = [file.to_owned(), old.to_owned()];
-            targets(&s.base, &mut s.client, &words).swap_remove(0).1?
-        }
-    };
+    let target = lookup(s, file, old)?;
     let path = s.base.root.join(&target.path);
     let at = Some((target.line, target.column));
     let extra = json!({"newName":new});
@@ -302,6 +304,14 @@ pub fn cli(args: &[String]) -> Result<()> {
     };
     let list = jobs(&options.words)?;
     let mut session = Session::new()?;
+    // A typing mistake in the last pair must not leave the others written.
+    for (i, (file, old, new)) in list.iter().enumerate() {
+        ensure!(!new.contains(char::is_whitespace), "{new:?} is not a name");
+        let last = old.rsplit(['.', ':']).next().unwrap_or(old);
+        if !list[..i].iter().any(|(_, _, new)| *new == last) {
+            lookup(&mut session, *file, old).map_err(|e| format!("{old}: {e}"))?;
+        }
+    }
     for (i, one) in list.iter().enumerate() {
         job(&mut session, *one, &options).map_err(|e| {
             let done = if options.write && i > 0 {
