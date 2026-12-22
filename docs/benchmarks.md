@@ -1,16 +1,57 @@
 # Benchmarks
 
-**Claude Opus 5.6 used 15.7% fewer tokens with `st` listed on six tasks in two codebases, which also informed the development of `st` (p = 0.015).** Correctness did not change: every run was right, with and without it. Five of the six runs with the final build used `st`. A trial on new tasks is under way.
+**On six new tasks `st` gave no proven gain.** With `st` listed, Claude Opus 5.6 used 5.9% fewer tokens. The chance test gives p = 0.061, and the limit set beforehand was 0.05. It was correct in 11 of 12 runs with `st` listed and in 12 of 12 without, and used `st` in only 5 of those 12 runs.
 
-## Unfamiliar codebases, December 2026
+An earlier round had shown 15.7% fewer tokens (p = 0.015), on tasks that also informed the development of `st`. The new round is the better evidence.
 
-Six merged changes from two large projects: [T3 Code](https://github.com/pingdotgg/t3code) (TypeScript, 7 million lines) and [Forge](https://github.com/0xtlt/forge) (a Rust compiler backend, 0.6 million lines). Five are bug fixes and one is a feature. The projects' own new tests graded them. The tests were hidden, and the checkouts held a single commit from before the change.
+## New tasks, December 2026
 
-The prompts were the same, except that one arm had this text at the end of its list of installed programs:
+One merged change from each of six projects that were started in 2026 and that nobody had used while building `st`. The rules for choosing them, the measure and the test were [published](https://github.com/marknefedov/structured-tools/issues/32#issuecomment-7961487107) before anyone looked at a task. The build (aeedfee), the prompts, the random order and the grading script were fixed before the first run. Their [fingerprint](https://github.com/marknefedov/structured-tools/issues/32#issuecomment-7963627487) was published then, and the [files and all rows](heldout-2026-12-22/) are here.
+
+24 runs: 6 tasks, 2 arms, 2 repeats, through the shell only. The one difference between the prompts is this text at the end of the list of installed programs:
 
 > st (code search and reading by name: st find WORDS ranks the functions and types that match keywords and prints the best one; st show -s NAME... prints whole functions or types, and without -s also what they use, their callers and tests; st refs NAME lists every use; st rename Type.old=new edits every file)
 
-Nothing suggested using `st`. Both arms worked through the shell only.
+| | Without `st` | With `st` listed | |
+|---|---:|---:|---|
+| Correct | 12 of 12 | 11 of 12 | |
+| Mean tokens | 141,398 | 133,039 | −5.9%, p = 0.061 |
+| Mean tool calls | 11.7 | 11.1 | −5%, p = 0.50 |
+| Mean seconds | 426 | 403 | −6%, p = 0.65 |
+| Runs that used `st` | 0 | 5 of 12 | 6 calls in total |
+
+| Task | Tokens without | With | Change | Runs that used `st` |
+|---|---:|---:|---:|---:|
+| [Orca](https://github.com/stablyai/orca) d7ad6fc0384 (TypeScript): keep an unsaved login when switching accounts | 242,292, 229,159 | 205,257, 201,115 | −13.8% | 1 of 2 |
+| [Astryx](https://github.com/meta/astryx) 46cbcc7b59 (TypeScript): a held key must not activate a menu item | 106,223, 100,236 | 90,616, 87,599 | −13.7% | 0 of 2 |
+| [misterdownloadmanager](https://github.com/anefzaoui/misterdownloadmanager) 38f3088b (Rust): accept equal copies under other ETags | 175,542, 194,286 | 182,506, 165,074 | −6.0% | 2 of 2 |
+| [substrate](https://github.com/agent-substrate/substrate) e7491b5c (Go): a setting for extra ingress routers | 94,908, 91,613 | 86,819, 92,498 | −3.9% | 0 of 2 |
+| [agent-beacon](https://github.com/Asymptote-Labs/agent-beacon) eb1473c4 (Go): redact names that carry content | 79,797, 77,951 | 75,725, 83,521 | +0.9% | 1 of 2 |
+| [daily_stock_analysis](https://github.com/ZhuLinsen/daily_stock_analysis) 5909eb3c (Python): pass recent analyses to the agents | 158,920, 145,843 | 166,406, 159,335 | +6.9% | 1 of 2 |
+
+The comparison is within tasks, with an exact two-sided permutation test over all 46,656 ways to assign the arms.
+
+### What this shows
+
+- **The tool can't explain most of the 5.9%.** In the runs that had it, `st` printed less than 2% of the text that the model read. The Astryx runs show one of the largest drops and never used it.
+- **The model already gets by without it.** Three quarters of the text it reads are parts of files it has located by then, printed with `sed`, `cat` or `head`. Search results are a fifth.
+- **The one failed run did not use `st`.** It passed all but one of the hidden tests. The task says that a value from a chat request must be dropped. The run drops it in the session service, right after the function that the test checks. The behavior looks right, but the hidden tests decide.
+
+### Limits
+
+- One model, six tasks, and two runs per arm and task. A true effect of a few percent could be missed.
+- The tasks were easy enough that correctness could hardly improve.
+- Upstream tests that only call a new internal helper were left out, because the task text would have had to name the helper. So were 11 tests of the Rust project that need IPv6, which the machine did not have.
+- Three newer changes were passed over under the published rules: daily_stock_analysis f6dadb4b (half of it replaces a library, which build scripts check), misterdownloadmanager d61c8a13 (Windows graphics) and bb18e992 (only one source file that is not a test server).
+- A restart interrupted two runs, which resumed. One run was slowed by grading another at the same time. Four runs started before an earlier one in the order, because the checkout of that one was in use or it needed the machine to itself. The notes are in the rows.
+
+## Tasks that informed the development, December 2026
+
+**15.7% fewer tokens (p = 0.015), but `st` was improved on these same tasks.**
+
+Six merged changes from two large projects: [T3 Code](https://github.com/pingdotgg/t3code) (TypeScript, 7 million lines) and [Forge](https://github.com/0xtlt/forge) (a Rust compiler backend, 0.6 million lines). Five are bug fixes and one is a feature. The projects' own new tests graded them. The tests were hidden, and the checkouts held a single commit from before the change.
+
+The prompts were the same, except that one arm had the text above at the end of its list of installed programs. Nothing suggested using `st`. Both arms worked through the shell only.
 
 | | Without `st` | With `st` listed | |
 |---|---:|---:|---|
@@ -33,7 +74,7 @@ The comparison is within tasks, with an exact two-sided permutation test over th
 
 ### What limits this result
 
-- **`st` was improved between runs on these same six tasks.** The first six runs without it showed where the tokens go, and six development runs with changing builds followed. They are in the rows but not in the table. A test on tasks that nobody has seen is still to be done.
+- **`st` was improved between runs on these same six tasks.** The first six runs without it showed where the tokens go, and six development runs with changing builds followed. They are in the rows but not in the table.
 - One run per task with the final build, one model, and a small number of tasks.
 - In the webhook task `st` was not used at all, so the tool cannot explain its 8.9% directly.
 - The three tasks with the largest drops are those whose text does not name the function to change, or only partly. That fits the idea that `st` saves on exploring, but nothing here tests it.

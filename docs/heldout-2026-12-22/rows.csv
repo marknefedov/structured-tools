@@ -1,0 +1,25 @@
+run,order,started_utc,task,project,commit,arm,build,pass,tokens,calls,seconds,st_calls,note
+h01,1,18:55:47,g2,Asymptote-Labs/agent-beacon,eb1473c4,without,aeedfee,1,79797,6,59,0,
+h02,2,18:55:48,o1,stablyai/orca,d7ad6fc0384,without,aeedfee,1,242292,24,722,0,"graded another run at the same time, one type check of this run was killed for memory"
+h03,3,19:02:11,g1,agent-substrate/substrate,e7491b5c,without,aeedfee,1,94908,6,174,0,
+h04,4,19:12:06,r1,anefzaoui/misterdownloadmanager,38f3088b,without,aeedfee,1,175542,11,674,0,
+h05,5,19:12:19,g2,Asymptote-Labs/agent-beacon,eb1473c4,with,aeedfee,1,75725,4,50,0,
+h06,6,19:15:57,g1,agent-substrate/substrate,e7491b5c,with,aeedfee,1,86819,5,92,0,
+h07,7,19:30:27,o1,stablyai/orca,d7ad6fc0384,without,aeedfee,1,229159,22,939,0,
+h08,8,19:48:59,r1,anefzaoui/misterdownloadmanager,38f3088b,without,aeedfee,1,194286,15,507,0,
+h09,9,19:48:59,a1,meta/astryx,46cbcc7b59,with,aeedfee,1,90616,8,199,0,
+h10,10,19:52:37,g1,agent-substrate/substrate,e7491b5c,without,aeedfee,1,91613,4,114,0,
+h11,11,20:01:12,r1,anefzaoui/misterdownloadmanager,38f3088b,with,aeedfee,1,182506,16,925,1,"interrupted by a restart before its first command, then resumed"
+h12,12,19:56:39,p1,ZhuLinsen/daily_stock_analysis,5909eb3c,without,aeedfee,1,158920,14,479,0,interrupted by a restart and resumed; calls and seconds from the command log
+h13,13,20:05:43,a1,meta/astryx,46cbcc7b59,with,aeedfee,1,87599,9,176,0,
+h14,14,20:09:22,p1,ZhuLinsen/daily_stock_analysis,5909eb3c,with,aeedfee,1,166406,17,314,1,
+h15,15,20:15:24,a1,meta/astryx,46cbcc7b59,without,aeedfee,1,106223,10,533,0,
+h16,16,20:18:38,g1,agent-substrate/substrate,e7491b5c,with,aeedfee,1,92498,4,130,0,
+h17,17,20:28:05,a1,meta/astryx,46cbcc7b59,without,aeedfee,1,100236,9,529,0,
+h18,18,20:22:26,p1,ZhuLinsen/daily_stock_analysis,5909eb3c,without,aeedfee,1,145843,13,331,0,
+h19,19,20:38:42,o1,stablyai/orca,d7ad6fc0384,with,aeedfee,1,205257,22,802,2,"said done at 200766 tokens, 20 calls, 760 s with a command still running, then finished it"
+h20,20,20:53:14,p1,ZhuLinsen/daily_stock_analysis,5909eb3c,with,aeedfee,0,159335,13,287,0,fails test_chat_api_builder_drops_client_analysis_memory_section: the value is dropped one step later
+h21,21,20:53:14,r1,anefzaoui/misterdownloadmanager,38f3088b,with,aeedfee,1,165074,12,774,1,
+h22,22,21:09:03,o1,stablyai/orca,d7ad6fc0384,with,aeedfee,1,201115,18,973,0,
+h23,23,21:00:40,g2,Asymptote-Labs/agent-beacon,eb1473c4,with,aeedfee,1,83521,5,108,1,
+h24,24,21:05:15,g2,Asymptote-Labs/agent-beacon,eb1473c4,without,aeedfee,1,77951,6,53,0,

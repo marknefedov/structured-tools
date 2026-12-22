@@ -2,7 +2,7 @@
 
 `st` finds, reads, traces and renames code by symbol instead of by text. It is a command-line tool for coding agents and works from bash or any language that can run a program.
 
-**On six real changes in two large codebases, Claude Opus 5.6 used 15.7% fewer tokens with `st` listed than without** (p = 0.015). These six tasks also informed the development of `st`; a trial on new tasks is under way. It was correct either way, and used `st` in five of the six runs without being told to. [Results and limits](docs/benchmarks.md).
+**It has no proven benefit for a frontier model yet.** On six new tasks in unfamiliar projects, Claude Opus 5.6 used 5.9% fewer tokens with `st` listed than without, which can still be chance (p = 0.061). It was correct in 11 of 12 runs against 12 of 12, and used `st` in only 5 of 12. In an earlier round, on tasks that also informed the development of `st`, it used 15.7% fewer tokens (p = 0.015). [Results and limits](docs/benchmarks.md).
 
 > **Work in progress.** This branch is a rewrite of version 0.3.0 with no compatibility. `benchmarks/` still holds the material for the old tool. See [issue #32](https://github.com/marknefedov/structured-tools/issues/32).
 
