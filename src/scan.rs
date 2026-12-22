@@ -1305,7 +1305,7 @@ mod tests {
                     "testdata/f.go",
                     "package x\n\nimport \"x\"\nvar _ = x.Run\n",
                 ),
-                ("win/w_windows.go", "package win\n\nvar _ = w.Run\n"),
+                ("far/w_plan9.go", "package far\n\nvar _ = w.Run\n"),
                 ("tools/go.mod", "module y\n"),
                 ("tools/g.go", "package y\n\nvar _ = Run\n"),
                 ("vendor/z/z.go", "package z\n\nvar _ = Run\n"),
@@ -1386,7 +1386,7 @@ mod tests {
     #[test]
     fn rust_methods_and_fields() {
         let root = dir("fields");
-        let text = "struct A { size: u8 }\nimpl A { fn size(&self) -> u8 { self.size } }\n#[cfg(windows)]\nfn w(a: A) { a.size(); a.size; A::size; a.size::<u8>(); size::X }\n";
+        let text = "struct A { size: u8 }\nimpl A { fn size(&self) -> u8 { self.size } }\n#[cfg(target_os = \"plan9\")]\nfn w(a: A) { a.size(); a.size; A::size; a.size::<u8>(); size::X }\n";
         put(&root, &[("Cargo.toml", ""), ("src/lib.rs", text)]);
         let method = run(&root, "src/lib.rs", "A.size", &[("src/lib.rs", 1, 12)]);
         assert_eq!(method.sites.len(), 3, "{:?}", method.sites);

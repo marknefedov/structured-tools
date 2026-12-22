@@ -357,7 +357,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("st-registry-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir.canonicalize().unwrap()
+        crate::lsp::real(&dir).unwrap()
     }
     fn put(path: PathBuf, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();

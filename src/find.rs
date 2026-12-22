@@ -552,6 +552,28 @@ fn lines(f: &Found, weights: &[f64], limit: usize) -> Vec<usize> {
     keep
 }
 
+/// One line per file. The best names keep their order: only neighbors share a
+/// line there, and nothing further down joins them.
+fn by_file<'a>(names: impl Iterator<Item = (&'a str, String)>) -> Vec<(&'a str, Vec<String>)> {
+    let mut files: Vec<(&str, Vec<String>)> = vec![];
+    let mut rest = 0;
+    for (i, (path, name)) in names.enumerate() {
+        if i == BEST {
+            rest = files.len();
+        }
+        let from = if i < BEST {
+            files.len().saturating_sub(1)
+        } else {
+            rest
+        };
+        match files[from..].iter().rposition(|(known, _)| *known == path) {
+            Some(at) => files[from + at].1.push(name),
+            None => files.push((path, vec![name])),
+        }
+    }
+    files
+}
+
 pub fn cli(args: &[String]) -> Result<()> {
     let flags = ["--lines", "--within", "--no-tests"];
     let Some(options) = Options::parse(args, USAGE, TEXT, &flags)? else {
@@ -595,28 +617,15 @@ pub fn cli(args: &[String]) -> Result<()> {
         if !list.is_empty() && !title.is_empty() {
             emit(&mut out, title)?;
         }
-        let mut files: Vec<(&str, Vec<String>)> = vec![];
-        for (i, f) in list.iter().take(limit).enumerate() {
+        let names = list.iter().take(limit).map(|f| {
             let (first, last) = f.decl.lines;
             let mut name = format!("{} {first}", short(&f.decl.label(), 60));
             if last > first {
                 name += &format!("-{last}");
             }
-            // Until the best are out, only neighbors in the ranking share a line.
-            let place = if i < BEST {
-                files
-                    .iter()
-                    .rposition(|(path, _)| *path == f.path)
-                    .filter(|at| at + 1 == files.len())
-            } else {
-                files.iter().rposition(|(path, _)| *path == f.path)
-            };
-            match place {
-                Some(at) => files[at].1.push(name),
-                None => files.push((&f.path, vec![name])),
-            }
-        }
-        for (path, names) in files {
+            (&*f.path, name)
+        });
+        for (path, names) in by_file(names) {
             if !emit(
                 &mut out,
                 &format!("{}: {}", base.show(path), names.join(", ")),
@@ -664,4 +673,26 @@ pub fn cli(args: &[String]) -> Result<()> {
     }
     finish(&mut out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_best_names_keep_their_order() {
+        let ranked = ["a", "a", "b", "a", "b", "c", "b", "a", "c"];
+        let names = ranked
+            .iter()
+            .enumerate()
+            .map(|(i, path)| (*path, i.to_string()));
+        let lines: Vec<_> = by_file(names)
+            .into_iter()
+            .map(|(path, names)| format!("{path}: {}", names.join(" ")))
+            .collect();
+        assert_eq!(
+            lines,
+            ["a: 0 1", "b: 2", "a: 3", "b: 4 6", "c: 5 8", "a: 7"]
+        );
+    }
 }
