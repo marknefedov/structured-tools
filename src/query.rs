@@ -1,562 +1,228 @@
-//! Line-oriented queries for shells and scripts.
-//!
-//! Results use the path:line:col:text form of grep and go to standard output.
-//! Everything about the search itself goes to standard error, so a pipeline
-//! only sees results. A target is a name, FILE NAME, or a position copied
-//! from any tool that prints path:line or path:line:col.
-use crate::{McpSession, Result, calls, lsp::*, peek::Index};
+//! def, read, refs and callers. Results go to standard output in the form
+//! path:line:col:text. Everything about the search goes to standard error, so
+//! a pipeline only sees results.
+use crate::daemon::Client;
+use crate::index::{Index, body};
+use crate::lsp::{Encoding, items, location, position, relative};
+use crate::scan::{Answer, Audit, Known, audit};
+use crate::target::{Base, HELP, Scope, Target, declarations, find, targets};
+use crate::{Options, Result};
 use serde_json::{Value, json};
-use std::collections::HashSet;
-use std::ffi::OsString;
-use std::io::{self, BufRead, Write};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-const DEF: &str = "usage: structured-tools def NAME... [--within DIR] [--no-tests]";
-const REFS: &str = "usage: structured-tools refs TARGET... [--calls] [--scope] [--within DIR] [--no-tests] [--no-audit]";
-const CALLERS: &str = "usage: structured-tools callers TARGET... [--depth N] [--within DIR] [--no-tests]";
-const TARGETS: &str = "TARGET is a name such as Heap.Delete or parseUrl, looked up in the whole repository, or FILE NAME, or a position such as src/a.go:12:6 as printed by rg --vimgrep and by these commands. - reads targets from standard input, one per line.";
-const LISTED: usize = 20;
-const NODES: usize = 300;
+const NODES: usize = 400;
+const PROBES: usize = 160;
+const PROBE_TIME: Duration = Duration::from_secs(4);
 
-/// One declaration or use to ask the language server about.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Target {
-    pub root: PathBuf,
-    /// Relative to the root, with forward slashes.
+pub struct Use {
     pub path: String,
-    /// Zero-based line and UTF-16 column.
+    /// One-based line.
     pub line: usize,
     pub column: usize,
-    pub label: String,
-    pub declared: bool,
+    pub call: bool,
+    pub text: String,
+    /// The enclosing declaration and where it is named.
+    pub scope: Option<Target>,
 }
 
-struct Hit {
-    path: String,
-    line: usize,
-    /// Zero-based byte column in the line.
-    column: usize,
-    text: String,
-    name: String,
-    detail: bool,
+pub struct Uses {
+    pub rows: Vec<Use>,
+    pub excluded: usize,
+    pub audit: Option<Audit>,
 }
 
-impl Hit {
-    fn show(&self, base: &Base) -> String {
-        let path = base.show(&self.path);
-        format!("{path}:{}:{}:{}", self.line, self.column + 1, self.text)
+// Direct calls, including f<T>(x), f::<T>(x), f[T](x), f?.(x) and f!(x).
+fn is_call(tail: &str) -> bool {
+    let word = |c: char| matches!(c, '_' | '$' | '#') || c.is_alphanumeric();
+    let mut rest = tail.trim_start_matches(word);
+    if rest.len() == tail.len() {
+        return false;
     }
-}
-
-/// Print paths so they work from the current directory.
-struct Base {
-    root: PathBuf,
-    cwd: PathBuf,
-}
-impl Base {
-    fn show(&self, rel: &str) -> String {
-        let up = self.cwd.strip_prefix(&self.root).ok();
-        let Some(up) = up.filter(|p| !p.as_os_str().is_empty()) else {
-            return if self.cwd == self.root {
-                rel.to_owned()
-            } else {
-                simplified(&self.root.join(rel)).display().to_string()
-            };
-        };
-        let mut left: Vec<_> = up.components().collect();
-        let mut path = Path::new(rel).components().peekable();
-        while let Some(next) = path.peek()
-            && left.first() == Some(next)
-        {
-            left.remove(0);
-            path.next();
-        }
-        let rest: PathBuf = path.collect();
-        let out: PathBuf = left.iter().map(|_| "..").collect::<PathBuf>().join(rest);
-        out.to_string_lossy().replace('\\', "/")
+    if rest.starts_with("::<") {
+        rest = &rest[2..];
     }
-}
-
-// Heap.Delete, Heap::Delete, Heap/Delete, (*Heap[T]).Delete and
-// impl Heap<T>/Delete all name the same path.
-fn segments(name: &str) -> Vec<String> {
-    let mut out = vec![];
-    for part in name.trim_start_matches('/').split('/') {
-        let part = part.strip_prefix("impl ").unwrap_or(part);
-        let part = part.rsplit(" for ").next().unwrap_or(part);
+    if let Some(open) = rest.chars().next().filter(|c| matches!(c, '<' | '[')) {
+        let close = if open == '<' { '>' } else { ']' };
         let mut depth = 0;
-        let mut flat = String::new();
-        for c in part.chars() {
-            depth += i32::from(matches!(c, '<' | '['));
-            if depth == 0 && !matches!(c, '(' | ')' | '*' | '&') || c == '*' && flat.is_empty() {
-                flat.push(c);
+        let end = rest.char_indices().find_map(|(i, c)| {
+            let arrow = rest[..i].ends_with(['-', '=']);
+            depth += i32::from(c == open) - i32::from(c == close && !arrow);
+            (depth == 0).then_some(i + 1)
+        });
+        rest = &rest[end.unwrap_or(rest.len())..];
+    }
+    let rest = rest
+        .strip_prefix("?.")
+        .or(rest.strip_prefix('!'))
+        .unwrap_or(rest);
+    rest.trim_start().starts_with('(')
+}
+
+pub struct Session {
+    pub base: Base,
+    pub client: Client,
+}
+
+impl Session {
+    pub fn new() -> Result<Self> {
+        let base = Base::find()?;
+        let client = Client::new(&base.root);
+        Ok(Self { base, client })
+    }
+
+    /// Exact byte positions by path from the root.
+    fn positions(&self, rows: &[Value], encoding: Encoding) -> (Known, HashMap<String, String>) {
+        let mut files = BTreeMap::<PathBuf, BTreeSet<(usize, usize)>>::new();
+        for row in rows {
+            if let Some((path, range)) = location(row)
+                && let Some(start) = position(&range["start"])
+            {
+                files.entry(path).or_default().insert(start);
             }
-            depth -= i32::from(matches!(c, '>' | ']') && depth > 0);
         }
-        let flat = if part.starts_with("(*") {
-            flat.trim_start_matches('*').to_owned()
-        } else {
-            flat
-        };
-        let flat = flat.replace("::", ".").replace('#', ".");
-        out.extend(
-            flat.split('.')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
-        );
-    }
-    out
-}
-
-fn glob(pattern: &str, text: &str) -> bool {
-    match pattern.split_once('*') {
-        None => pattern == text,
-        Some((head, tail)) => text.strip_prefix(head).is_some_and(|rest| {
-            (0..=rest.len())
-                .filter(|i| rest.is_char_boundary(*i))
-                .any(|i| glob(tail, &rest[i..]))
-        }),
-    }
-}
-
-fn matches(query: &[String], path: &str) -> bool {
-    let path = segments(path);
-    path.len() >= query.len()
-        && path[path.len() - query.len()..]
-            .iter()
-            .zip(query)
-            .all(|(have, want)| glob(want, have))
-}
-
-fn declarations(root: &Path, name: &str, scope: &Scope) -> Result<(Vec<Hit>, bool)> {
-    let query = segments(name);
-    let last = query.last().ok_or("expected a name")?;
-    // A literal run of the last segment keeps most files from being parsed.
-    let needle = last.split('*').max_by_key(|s| s.len()).unwrap_or_default();
-    let (parts, partial) = crate::audit::search(
-        root,
-        needle,
-        |rel| scope.accepts(rel),
-        |hits: &mut Vec<Hit>, rel, text| {
-            let detail = |n: &str| glob(last, n);
-            let Ok(index) = Index::parse(Path::new(rel), text, &detail) else {
-                return;
+        let (mut known, mut texts) = (Known::new(), HashMap::new());
+        for (path, starts) in files {
+            let path = path
+                .canonicalize()
+                .map_or(path, |p| crate::lsp::plain(&p).to_owned());
+            let rel =
+                relative(&self.base.root, &path).unwrap_or_else(|| path.display().to_string());
+            let text = self.base.read(&rel).unwrap_or_default();
+            let lines: Vec<_> = text.lines().collect();
+            let byte = |(line, column): (usize, usize)| {
+                let row = lines.get(line).copied().unwrap_or_default();
+                (line, encoding.byte(row, column).unwrap_or(0))
             };
-            for (i, row) in index.names.iter().enumerate() {
-                let path = row["name_path"].as_str().unwrap_or_default();
-                if !matches(&query, path) {
-                    continue;
-                }
-                let at = index.at[i];
-                let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-                let line = text[start..].lines().next().unwrap_or_default();
-                hits.push(Hit {
-                    path: rel.to_owned(),
-                    line: text[..start].matches('\n').count() + 1,
-                    column: at - start,
-                    text: line.to_owned(),
-                    name: segments(path).join("."),
-                    detail: row["detail"] == true,
-                });
-            }
-        },
-    );
-    let mut hits: Vec<_> = parts.into_iter().flatten().collect();
-    hits.sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
-    Ok((hits, partial))
-}
-
-// Prefer what a reader would mean: real declarations over fields, code over
-// test fakes, source over type stubs. Anything still ambiguous is an error.
-fn choose(mut hits: Vec<Hit>) -> std::result::Result<(Hit, usize), Vec<Hit>> {
-    let total = hits.len();
-    let rules: [fn(&Hit) -> bool; 3] = [
-        |h| !h.detail,
-        |h| !calls::test_path(&h.path),
-        |h| !h.path.ends_with(".d.ts") && !h.path.ends_with(".pyi"),
-    ];
-    for keep in rules {
-        if hits.iter().any(keep) {
-            hits.retain(keep);
+            let spots: Vec<_> = starts.into_iter().map(byte).collect();
+            known.entry(rel.clone()).or_default().extend(spots);
+            texts.insert(rel, text);
         }
-    }
-    // Overloads and cfg variants repeat one path in one file.
-    let same = |h: &Hit| h.path == hits[0].path && h.name == hits[0].name;
-    if !hits.is_empty() && hits.iter().all(same) {
-        return Ok((hits.swap_remove(0), total - 1));
-    }
-    Err(hits)
-}
-
-#[derive(Clone, Default)]
-struct Scope {
-    within: Option<String>,
-    no_tests: bool,
-}
-impl Scope {
-    fn accepts(&self, rel: &str) -> bool {
-        self.within
-            .as_ref()
-            .is_none_or(|dir| path_starts_with(Path::new(rel), Path::new(dir)))
-            && !(self.no_tests && calls::test_path(rel))
-    }
-    fn arguments(&self, args: &mut Value) {
-        if let Some(dir) = &self.within {
-            args["within"] = json!(dir);
-        }
-        if self.no_tests {
-            args["exclude_tests"] = json!(true);
-        }
-    }
-}
-
-fn utf16(line: &str, byte: usize) -> usize {
-    line.get(..byte).map_or(0, |s| s.encode_utf16().count())
-}
-
-fn line_of(path: &Path, line: usize) -> Result<String> {
-    let text = std::fs::read(path)?;
-    let text = String::from_utf8_lossy(&text);
-    let row = text.lines().nth(line);
-    Ok(row
-        .ok_or_else(|| format!("{} has no line {}", path.display(), line + 1))?
-        .to_owned())
-}
-
-// path:line, path:line:col and either form followed by :text.
-fn position(cwd: &Path, raw: &str) -> Option<(PathBuf, usize, Option<usize>)> {
-    // Skip a drive letter. Try each colon, since paths can contain them.
-    for (i, _) in raw.match_indices(':') {
-        let rest = &raw[i + 1..];
-        let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let n = digits(rest);
-        if n == 0 || !matches!(rest.as_bytes().get(n), None | Some(b':')) {
-            continue;
-        }
-        let path = cwd.join(&raw[..i]);
-        if !path.is_file() {
-            continue;
-        }
-        let line = rest[..n].parse::<usize>().ok()?.checked_sub(1)?;
-        let tail = rest.get(n + 1..).unwrap_or_default();
-        let m = digits(tail);
-        let ends = matches!(tail.as_bytes().get(m), None | Some(b':'));
-        let column = (m > 0 && ends)
-            .then(|| tail[..m].parse::<usize>().ok()?.checked_sub(1))
-            .flatten();
-        return Some((path, line, column));
-    }
-    None
-}
-
-struct Finder {
-    session: McpSession,
-    scope: Scope,
-}
-impl Finder {
-    fn root(&self, file: Option<&Path>) -> Result<PathBuf> {
-        let raw = file.map(|f| f.to_string_lossy().into_owned());
-        Ok(self.session.resolve(raw.as_deref(), None)?.0)
-    }
-    fn base(&self, root: &Path) -> Base {
-        Base {
-            root: root.to_owned(),
-            cwd: self.session.cwd.clone(),
-        }
-    }
-    fn within(&mut self, raw: &str) -> Result<()> {
-        let root = self.root(None)?;
-        let dir = self.session.cwd.join(raw);
-        let dir = if dir.is_dir() { dir } else { root.join(raw) };
-        let dir = canon(&dir, "resolving --within")?;
-        ensure!(dir.is_dir(), "--within expects a directory");
-        let rel = dir
-            .strip_prefix(&root)
-            .map_err(|_| format!("{raw} is outside {}", disp(&root)))?;
-        self.scope.within = Some(crate::rel_str(rel)?).filter(|s| !s.is_empty());
-        Ok(())
+        (known, texts)
     }
 
-    fn at_position(&self, raw: &str) -> Option<Result<Target>> {
-        let (path, line, column) = position(&self.session.cwd, raw)?;
-        Some((|| {
-            let file = canon(&path, "resolving")?;
-            let root = self.root(Some(&file))?;
-            let rel = crate::rel_str(file.strip_prefix(&root).unwrap_or(&file))?;
-            let content = line_of(&file, line)?;
-            let text = std::fs::read_to_string(&file)?;
-            let start: usize = text.split_inclusive('\n').take(line).map(str::len).sum();
-            let index = Index::parse(&file, &text, &|_| true).ok();
-            let on_line = |at: &usize| (start..=start + content.len()).contains(at);
-            // Without a column, take the declaration on that line.
-            let known = index.as_ref().and_then(|index| {
-                let i = index.at.iter().position(|at| {
-                    column.map_or_else(|| on_line(at), |c| *at == start + c)
-                })?;
-                let name = segments(index.names[i]["name_path"].as_str()?).join(".");
-                Some((index.at[i] - start, name))
-            });
-            let word = |c: char| c == '_' || c == '$' || c.is_alphanumeric();
-            let (column, label, declared) = match (known, column) {
-                (Some((c, name)), _) => (c, name, true),
-                (None, Some(c)) => {
-                    let tail = content.get(c..).unwrap_or_default();
-                    let end = tail.find(|c| !word(c)).unwrap_or(tail.len());
-                    ensure!(end > 0, "no name at {raw}");
-                    (c, tail[..end].to_owned(), false)
-                }
-                (None, None) => {
-                    return Err(format!("no declaration on this line, add a column: {raw}").into());
-                }
-            };
-            Ok(Target {
-                root,
-                path: rel,
-                line,
-                column: utf16(&content, column),
-                label,
-                declared,
-            })
-        })())
-    }
-
-    fn named(&self, name: &str) -> Result<Target> {
-        let root = self.root(None)?;
-        // Look everywhere even when results are limited to one directory.
-        let (hits, partial) = declarations(&root, name, &Scope::default())?;
-        if hits.is_empty() {
-            let hint = if partial { " in the files searched" } else { "" };
-            return Err(format!("no declaration of {name}{hint}. Try def '*{}*', FILE NAME or path:line:col for other languages", segments(name).last().map_or(name, String::as_str)).into());
-        }
-        let base = self.base(&root);
-        match choose(hits) {
-            Ok((hit, others)) => {
-                if others > 0 {
-                    let more = if others == 1 { "" } else { "s" };
-                    eprintln!("using {} ({others} other declaration{more}, see def {name})", hit.show(&base).trim_end());
-                }
-                Ok(Target {
-                    root,
-                    column: utf16(&hit.text, hit.column),
-                    path: hit.path,
-                    line: hit.line - 1,
-                    label: hit.name,
-                    declared: true,
-                })
-            }
-            Err(hits) => {
-                let mut out = format!("{name} has {} declarations. Add the type, or pass one of these positions", hits.len());
-                for hit in hits.iter().take(LISTED) {
-                    out += &format!("\n{}", hit.show(&base).trim_end());
-                }
-                if hits.len() > LISTED {
-                    out += &format!("\n{} more, see def {name}", hits.len() - LISTED);
-                }
-                Err(out.into())
-            }
-        }
-    }
-
-    // Languages without a local grammar still resolve through the server.
-    fn in_file(&mut self, file: &str, name: &str) -> Result<Target> {
-        let path = canon(&self.session.cwd.join(file), "resolving")?;
-        let root = self.root(Some(&path))?;
-        let rel = crate::rel_str(path.strip_prefix(&root).unwrap_or(&path))?;
-        let bytes = std::fs::read(&path)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let query = segments(name);
-        let last = query.last().ok_or("expected a name")?;
-        if let Ok(index) = Index::parse(&path, &text, &|n| n == last) {
-            let mut hits = vec![];
-            for (i, row) in index.names.iter().enumerate() {
-                let full = row["name_path"].as_str().unwrap_or_default();
-                if matches(&query, full) {
-                    let at = index.at[i];
-                    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-                    hits.push(Hit {
-                        path: rel.clone(),
-                        line: text[..start].matches('\n').count() + 1,
-                        column: at - start,
-                        text: text[start..].lines().next().unwrap_or_default().to_owned(),
-                        name: segments(full).join("."),
-                        detail: row["detail"] == true,
-                    });
-                }
-            }
-            if !hits.is_empty() {
-                let base = self.base(&root);
-                let (hit, _) = choose(hits).map_err(|hits| {
-                    let rows: Vec<_> = hits.iter().map(|h| h.show(&base)).collect();
-                    format!("{name} is ambiguous in {file}\n{}", rows.join("\n"))
-                })?;
-                return Ok(Target {
-                    root,
-                    path: rel,
-                    line: hit.line - 1,
-                    column: utf16(&hit.text, hit.column),
-                    label: hit.name,
-                    declared: true,
-                });
-            }
-        }
-        let params = json!({"name":"symbols","arguments":{"path":disp(&path).to_string()}});
-        let (outline, _) = calls::query_session(&mut self.session, &params)?;
-        let row = crate::symbols::resolve_rows(&crate::symbols::rows(&outline), name, true)?;
-        let start = crate::symbols::selection(&row)?;
-        let (line, column) = crate::symbols::coord(&start).ok_or("missing symbol position")?;
-        Ok(Target {
-            root,
-            path: rel,
-            line: line as usize,
-            column: column as usize,
-            label: name.to_owned(),
-            declared: true,
-        })
-    }
-
-    pub fn find(&mut self, raw: &str) -> Result<Target> {
-        match self.at_position(raw) {
-            Some(found) => found,
-            None => self.named(raw),
-        }
-    }
-
-    // FILE NAME... keeps the older form. Every other word stands alone.
-    fn targets(&mut self, words: &[String]) -> Vec<(String, Result<Target>)> {
-        let file = |w: &String| self.session.cwd.join(w).is_file();
-        if let [first, names @ ..] = words
-            && !names.is_empty()
-            && file(first)
-            && !names.iter().any(file)
+    pub fn uses(
+        &mut self,
+        target: &Target,
+        scope: &Scope,
+        check: bool,
+        scopes: bool,
+    ) -> Result<Uses> {
+        let file = self.base.root.join(&target.path);
+        let at = Some((target.line, target.column));
+        let extra = json!({"context":{"includeDeclaration":false}});
+        let (data, encoding) = self
+            .client
+            .ask(&file, at, "textDocument/references", extra)?;
+        let (mut known, texts) = self.positions(items(&data), encoding);
+        let own = (target.line, target.column);
+        if target.declared
+            && let Some(starts) = known.get_mut(&target.path)
         {
-            let first = first.clone();
-            return names
-                .iter()
-                .map(|n| (n.clone(), self.in_file(&first, n)))
-                .collect();
+            // Some servers list the declaration even when asked not to.
+            starts.remove(&own);
         }
-        let mut out = vec![];
-        for word in words {
-            if word == "-" {
-                for line in io::stdin().lock().lines().map_while(io::Result::ok) {
-                    // Accept rows that carry a label or a scope in other columns.
-                    let cells = line.split('\t').map(str::trim);
-                    let cell = cells
-                        .clone()
-                        .find(|c| position(&self.session.cwd, c).is_some())
-                        .or_else(|| cells.clone().find(|c| !c.is_empty()));
-                    if let Some(cell) = cell {
-                        out.push((cell.to_owned(), self.find(cell)));
-                    }
+        let mut out = Uses {
+            rows: vec![],
+            excluded: 0,
+            audit: None,
+        };
+        let sorted: BTreeMap<_, BTreeSet<_>> = known
+            .iter()
+            .map(|(p, s)| (p, s.iter().copied().collect()))
+            .collect();
+        for (path, starts) in sorted {
+            if !scope.accepts(path) {
+                out.excluded += starts.len();
+                continue;
+            }
+            let text = &texts[path];
+            let index = scopes
+                .then(|| Index::new(Path::new(path), text, |_| false))
+                .flatten();
+            let mut lines = text.split_inclusive('\n');
+            let (mut n, mut offset, mut row) = (0, 0, lines.next().unwrap_or_default());
+            for (line, column) in starts {
+                while n < line {
+                    offset += row.len();
+                    row = lines.next().unwrap_or_default();
+                    n += 1;
                 }
-            } else {
-                out.push((word.clone(), self.find(word)));
+                let around = index.as_ref().and_then(|i| i.around(offset + column));
+                out.rows.push(Use {
+                    path: path.clone(),
+                    line: line + 1,
+                    column,
+                    call: row.get(column..).is_some_and(is_call),
+                    text: row.trim_end().to_owned(),
+                    scope: around.map(|d| {
+                        let (line, _, column) = crate::index::place(text, d.at);
+                        Target {
+                            path: path.clone(),
+                            line: line - 1,
+                            column,
+                            label: d.label(),
+                            declared: true,
+                        }
+                    }),
+                });
             }
         }
-        // rg can print several matches of one declaration.
-        let mut seen = HashSet::new();
-        out.retain(|(_, t)| t.as_ref().map_or(true, |t| seen.insert(t.clone())));
-        out
+        if check {
+            known.entry(target.path.clone()).or_default().insert(own);
+            out.audit = self.audit(target, &known, |rel| scope.accepts(rel))?;
+        }
+        Ok(out)
     }
 
-    fn uses(&mut self, target: &Target, audit: bool, scope: bool) -> Result<Value> {
-        let mut args = json!({"root":disp(&target.root).to_string(),"path":target.path,
-            "line":target.line,"character":target.column,"format":"lines",
-            "audit":audit,"_declared":target.declared,"_scope":scope});
-        self.scope.arguments(&mut args);
-        let params = json!({"name":"references","arguments":args});
-        let (mut data, review) = calls::query_session(&mut self.session, &params)?;
-        if let Some(n) = review.as_ref().and_then(|r| r["excluded"].as_object()?.values().next()) {
-            data["excluded"] = n.clone();
-        }
-        Ok(data)
-    }
-}
-
-/// Resolve a rename target without repeating the lookup rules.
-pub fn locate(raw: &str) -> Result<Target> {
-    let mut finder = Finder {
-        session: McpSession::cli()?,
-        scope: Scope::default(),
-    };
-    finder.find(raw)
-}
-
-struct Args {
-    words: Vec<String>,
-    finder: Finder,
-    calls: bool,
-    scope: bool,
-    audit: bool,
-    depth: usize,
-}
-
-fn parse(args: &[OsString], usage: &str, allowed: &[&str]) -> Result<Args> {
-    let mut out = Args {
-        words: vec![],
-        finder: Finder {
-            session: McpSession::cli()?,
-            scope: Scope::default(),
-        },
-        calls: false,
-        scope: false,
-        audit: true,
-        depth: 1,
-    };
-    let mut args = args
-        .iter()
-        .map(|a| a.to_str().ok_or("expected UTF-8 argument"));
-    let mut within = None;
-    while let Some(arg) = args.next() {
-        let arg = arg?;
-        let (flag, inline) = match arg.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
-            _ => (arg, None),
+    /// Account for the other matches, asking the server where text cannot tell.
+    pub fn audit(
+        &mut self,
+        target: &Target,
+        known: &Known,
+        accepts: impl Fn(&str) -> bool + Sync,
+    ) -> Result<Option<Audit>> {
+        let Some(mut found) = audit(&self.base.root, &target.path, &target.label, known, accepts)
+        else {
+            return Ok(None);
         };
-        let flag = match flag {
-            "--exclude-tests" => "--no-tests",
-            "-d" => "--depth",
-            "-c" => "--calls",
-            "-s" => "--scope",
-            other => other,
-        };
-        if !flag.starts_with('-') || flag == "-" {
-            out.words.push(arg.to_owned());
-            continue;
+        let sites: Vec<_> = found
+            .sites
+            .iter()
+            .filter(|s| s.probe)
+            .take(PROBES)
+            .collect();
+        if sites.is_empty() {
+            return Ok(Some(found));
         }
-        ensure!(allowed.contains(&flag), "unknown option {arg}\n{usage}");
-        let mut value = || -> Result<String> {
-            Ok(match inline {
-                Some(value) => value.to_owned(),
-                None => args.next().ok_or(usage)??.to_owned(),
+        let sites: Vec<_> = sites
+            .iter()
+            .map(|s| (self.base.root.join(&s.path), s.line - 1, s.column))
+            .collect();
+        let home = self.base.root.join(&target.path);
+        let answers = self.client.definitions(&sites, PROBE_TIME)?;
+        let answers = answers.into_iter().map(|rows| {
+            let rows = rows?;
+            Some(if rows.is_empty() {
+                Answer::Nothing
+            } else if rows
+                .iter()
+                .any(|(path, line)| *path == home && *line == target.line)
+            {
+                Answer::Same
+            } else {
+                Answer::Other
             })
-        };
-        match flag {
-            "--within" => within = Some(value()?),
-            "--depth" => out.depth = value()?.parse::<usize>()?.clamp(1, 8),
-            "--no-tests" => out.finder.scope.no_tests = true,
-            "--calls" => out.calls = true,
-            "--scope" => out.scope = true,
-            _ => out.audit = false,
-        }
+        });
+        found.settle(answers.collect());
+        Ok(Some(found))
     }
-    ensure!(!out.words.is_empty(), "{usage}");
-    if let Some(dir) = within {
-        out.finder.within(&dir)?;
-    }
-    Ok(out)
-}
-
-fn help(args: &[OsString], usage: &str, text: &str) -> bool {
-    let asked = args.iter().any(|a| a == "-h" || a == "--help");
-    if asked {
-        println!("{usage}\n{text}");
-    }
-    asked
 }
 
 // A closed pipe is how head and grep -q say they have enough.
-fn emit(out: &mut impl Write, line: &str) -> Result<bool> {
+pub fn emit(out: &mut impl Write, line: &str) -> Result<bool> {
     match writeln!(out, "{line}") {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
@@ -564,250 +230,235 @@ fn emit(out: &mut impl Write, line: &str) -> Result<bool> {
     }
 }
 
-pub fn def(args: &[OsString]) -> Result<()> {
-    if help(
-        args,
-        DEF,
-        "Find declarations by name in Go, Python, Rust, JS and TS files, without a language server. Prints path:line:col:text. NAME can be qualified (Heap.Delete) and use * (Heap.*, parse*). Pipe the result into refs - or callers -, or print bodies with read NAME.",
-    ) {
-        return Ok(());
+fn finish(out: &mut impl Write) -> Result<()> {
+    match out.flush() {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
     }
-    let args = parse(args, DEF, &["--within", "--no-tests"])?;
-    let root = args.finder.root(None)?;
-    let base = args.finder.base(&root);
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    let mut missing = vec![];
-    for name in &args.words {
-        let (hits, partial) = declarations(&root, name, &args.finder.scope)?;
+}
+
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+pub const DEF: &str = "st def NAME... [--within DIR] [--no-tests]";
+pub fn def(args: &[String]) -> Result<()> {
+    let text = "Find declarations by name in Go, Python, Rust, JS and TS files, from syntax alone. Prints path:line:col:text. NAME can be qualified (Heap.Delete) and use * (Heap.*, parse*). Pipe the result into st refs - or st callers -, or print whole declarations with st read NAME.";
+    let Some(options) = Options::parse(args, DEF, text, &["--within", "--no-tests"])? else {
+        return Ok(());
+    };
+    let base = Base::find()?;
+    let scope = options.scope(&base)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    let (mut missing, mut first) = (vec![], None);
+    for name in &options.words {
+        let (hits, partial) = declarations(&base, name, &scope)?;
         if partial {
             eprintln!("{name}: some files were not searched");
         }
         if hits.is_empty() {
             missing.push(name.as_str());
         }
-        for hit in hits {
-            if !emit(&mut out, &hit.show(&base))? {
+        for hit in &hits {
+            if !emit(&mut out, &base.row(hit))? {
                 return Ok(());
             }
         }
+        first = first.or(hits.into_iter().next().map(|h| h.path));
     }
-    out.flush().or_else(quiet)?;
-    ensure!(missing.is_empty(), "no declaration of {}", missing.join(", "));
+    finish(&mut out)?;
+    // Looking up a declaration usually comes before asking who uses it. Load
+    // the language server meanwhile.
+    if let Some(path) = first {
+        Client::new(&base.root).warm(&base.root.join(path));
+    }
+    ensure!(
+        missing.is_empty(),
+        "no declaration of {}",
+        missing.join(", ")
+    );
     Ok(())
 }
 
-fn quiet(e: io::Error) -> io::Result<()> {
-    if e.kind() == io::ErrorKind::BrokenPipe {
-        Ok(())
-    } else {
-        Err(e)
-    }
-}
-
-/// Print bodies for read when its arguments are names instead of a file.
-pub fn bodies(names: &[&str]) -> Result<()> {
-    let mut finder = Finder {
-        session: McpSession::cli()?,
-        scope: Scope::default(),
+pub const READ: &str = "st read NAME... | FILE [NAME...]";
+pub fn read(args: &[String]) -> Result<()> {
+    let text = "Print whole declarations by name, wherever they are in the repository, each under a path:first-last line. With only a FILE, list what it declares. NAME can be qualified (Heap.Delete), use * (Heap.*) or be a position (a.go:12).";
+    let Some(options) = Options::parse(args, READ, text, &["--within", "--no-tests"])? else {
+        return Ok(());
     };
-    let mut out = io::stdout().lock();
+    let base = Base::find()?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    if let [word] = options.words.as_slice()
+        && let Some(file) = base.file(word)
+    {
+        let text = base.read(&file)?;
+        let index = Index::new(Path::new(&file), &text, |_| false)
+            .ok_or("no grammar for this language, read the file directly")?;
+        for d in &index.decls {
+            let row = format!("{}-{}\t{}", d.lines.0, d.lines.1, d.label());
+            if !emit(&mut out, &row)? {
+                return Ok(());
+            }
+        }
+        return finish(&mut out);
+    }
     let mut failed = vec![];
+    let mut show = |target: &Target| -> Result<bool> {
+        let text = base.read(&target.path)?;
+        let index = Index::new(Path::new(&target.path), &text, |_| true);
+        let start: usize = text
+            .split_inclusive('\n')
+            .take(target.line)
+            .map(str::len)
+            .sum();
+        let at = start + target.column;
+        let index = index.ok_or("no grammar for this language")?;
+        let own = index
+            .decls
+            .iter()
+            .find(|d| d.at == at)
+            .or_else(|| index.around(at));
+        let d = own.ok_or("no declaration here")?;
+        let head = format!(
+            "{}:{}-{} {}",
+            base.show(&target.path),
+            d.lines.0,
+            d.lines.1,
+            d.label()
+        );
+        emit(&mut out, &format!("{head}\n{}", body(d, &text)))
+    };
+    let (file, names) = match options.words.as_slice() {
+        [first, rest @ ..] if base.file(first).is_some() => (base.file(first), rest),
+        all => (None, all),
+    };
     for name in names {
-        let show = |t: Target| -> Result<String> {
-            let file = t.root.join(&t.path);
-            let text = std::fs::read_to_string(&file)?;
-            let index = Index::parse(&file, &text, &|_| true)?;
-            let start: usize = text.split_inclusive('\n').take(t.line).map(str::len).sum();
-            let i = index
-                .at
-                .iter()
-                .position(|at| {
-                    let line = text[start..].lines().next().unwrap_or_default();
-                    *at >= start && utf16(line, at - start) == t.column && *at <= start + line.len()
-                })
-                .ok_or("declaration moved, retry")?;
-            let (first, last) = index.lines[i];
-            let path = finder_base(&t).show(&t.path);
-            Ok(format!("{path}:{first}-{last} {}\n{}", t.label, index.body(i, &text)))
+        let found: Result<Vec<Target>> = if file.is_none() && !name.contains('*') {
+            find(&base, name).map(|t| vec![t])
+        } else {
+            let scope = options.scope(&base)?;
+            declarations(&base, name, &scope).and_then(|(hits, _)| {
+                let mut hits = hits;
+                hits.retain(|h| file.as_ref().is_none_or(|f| *f == h.path));
+                ensure!(!hits.is_empty(), "no declaration of {name}");
+                Ok(hits
+                    .iter()
+                    .map(|h| Target {
+                        path: h.path.clone(),
+                        line: h.line - 1,
+                        column: h.column,
+                        label: h.decl.label(),
+                        declared: true,
+                    })
+                    .collect())
+            })
         };
-        match finder.find(name).and_then(show) {
-            Ok(text) => writeln!(out, "{text}")?,
+        match found {
+            Ok(list) => {
+                for target in &list {
+                    if !show(target)? {
+                        return Ok(());
+                    }
+                }
+            }
             Err(e) => failed.push(e.to_string()),
         }
     }
+    finish(&mut out)?;
     ensure!(failed.is_empty(), "{}", failed.join("\n"));
     Ok(())
 }
 
-fn finder_base(target: &Target) -> Base {
-    Base {
-        root: target.root.clone(),
-        cwd: std::env::current_dir()
-            .and_then(|d| d.canonicalize())
-            .unwrap_or_default(),
-    }
-}
-
-fn plural(n: u64, word: &str) -> String {
-    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
-}
-
-/// One line that says what was found and whether anything is left to check.
-pub fn describe(audit: &Value, name: &str, show: impl Fn(&str) -> String) -> Vec<String> {
-    let Some(rows) = audit["unaccounted"].as_array() else {
-        return vec![];
-    };
-    let n = |key: &str| audit[key].as_u64().unwrap_or(0);
-    let mut parts = vec![];
-    for (key, word) in [
-        ("other_symbols", "other symbol"),
-        ("comments", "comment"),
-        ("strings", "string"),
-        ("other_projects", "separate project"),
-        ("unverified", "not checked"),
-    ] {
-        if n(key) > 0 {
-            parts.push(match key {
-                "unverified" => format!("{} not checked", n(key)),
-                "other_projects" => format!("{} in separate projects", n(key)),
-                _ => plural(n(key), word),
-            });
-        }
-    }
-    let gaps = rows.len() as u64 + n("unaccounted_more");
-    let rest = if parts.is_empty() {
-        format!("no other matches of \"{name}\"")
-    } else {
-        format!("other matches of \"{name}\": {}", parts.join(", "))
-    };
-    let mut out = vec![if gaps == 0 && audit["partial"] != true {
-        format!("{rest}. Nothing unaccounted for")
-    } else {
-        format!("{rest}. {gaps} to check by hand")
-    }];
-    for row in rows.iter().filter_map(Value::as_str) {
-        let (path, tail) = row.split_once(':').unwrap_or((row, ""));
-        out.push(format!("  ? {}:{tail}", show(path)));
-    }
-    if n("unaccounted_more") > 0 {
-        out.push(format!("  ? {} more", n("unaccounted_more")));
-    }
-    if audit["partial"] == true {
-        out.push("  some files were too large or not reached in time".into());
-    }
-    out
-}
-
-/// Older formats keep their JSON output.
-pub fn structured(args: &[OsString]) -> bool {
-    args.iter().any(|a| {
-        a.to_str().is_some_and(|a| {
-            matches!(
-                a,
-                "--json" | "--usage" | "--source" | "--usage-source" | "--coverage" | "--root" | "--audit"
-            )
-        })
-    })
-}
-
-pub fn refs(args: &[OsString]) -> Result<()> {
-    if help(
-        args,
-        REFS,
-        &format!("Print every use of a symbol as path:line:col:text, resolved by the project's language server, so other symbols with the same name are left out.\n{TARGETS}\n--calls   only direct calls.\n--scope   print path:line:col, the enclosing function and the text, separated by tabs.\n--within  only uses in this directory. --no-tests skips test files.\nStandard error reports the totals and accounts for every other match of the same word: other symbols, comments, strings, and a list of any the server could not see, with the reason (build tags, cfg, macros, untyped receivers). When nothing is unaccounted for, a text search would add nothing.\nSeveral targets prefix each line with the name and a tab.\nJSON: --json, --usage, --source or --usage-source with FILE NAME."),
-    ) {
+pub const REFS: &str = "st refs TARGET... [--calls] [--scope] [--within DIR] [--no-tests]";
+pub fn refs(args: &[String]) -> Result<()> {
+    let text = format!(
+        "Print every use of a symbol as path:line:col:text. The project's language server resolves them, so other symbols with the same name are left out.\n{HELP}\n--calls   only direct calls\n--scope   print path:line:col, the enclosing function and the text, separated by tabs\n--within  only uses in this directory\n--no-tests  skip test files\nStandard error reports the totals and accounts for every other match of the word, listing any the server could not see with the reason (build tags, cfg, macros, untyped receivers). When it says nothing is left to check, a text search would add nothing.\nSeveral targets prefix each line with the name and a tab."
+    );
+    let flags = ["--calls", "--scope", "--within", "--no-tests"];
+    let Some(options) = Options::parse(args, REFS, &text, &flags)? else {
         return Ok(());
-    }
-    let mut args = parse(
-        args,
-        REFS,
-        &["--calls", "--scope", "--within", "--no-tests", "--no-audit"],
-    )?;
-    let targets = args.finder.targets(&args.words.clone());
-    let many = targets.len() > 1;
-    let mut out = io::BufWriter::new(io::stdout().lock());
+    };
+    let mut s = Session::new()?;
+    let scope = options.scope(&s.base)?;
+    let list = targets(&s.base, &mut s.client, &options.words);
+    let many = list.len() > 1;
+    let mut out = BufWriter::new(io::stdout().lock());
     let mut failed = 0;
-    for (raw, target) in targets {
-        let found = target.and_then(|t| {
-            let data = args.finder.uses(&t, args.audit, args.scope)?;
-            Ok((t, data))
-        });
-        let (target, data) = match found {
+    for (raw, target) in list {
+        let found = target.and_then(|t| Ok((s.uses(&t, &scope, true, options.scope)?, t)));
+        let (found, target) = match found {
             Ok(found) => found,
             Err(e) => {
-                out.flush().or_else(quiet)?;
+                finish(&mut out)?;
                 eprintln!("{raw}: {e}");
                 failed += 1;
                 continue;
             }
         };
-        let base = args.finder.base(&target.root);
-        let rows = crate::tools::items(&data["rows"]);
         let (mut shown, mut files) = (0, HashSet::new());
-        for row in rows {
-            if args.calls && row[3] != true {
-                continue;
-            }
-            let path = row[0].as_str().unwrap_or_default();
+        for row in found.rows.iter().filter(|r| r.call || !options.calls) {
             shown += 1;
-            files.insert(path);
-            let at = format!("{}:{}:{}", base.show(path), row[1], row[2]);
-            let text = row[4].as_str().unwrap_or_default();
-            let line = if args.scope {
-                format!("{at}\t{}\t{}", row[5][0].as_str().unwrap_or("-"), text.trim())
+            files.insert(&row.path);
+            let at = format!("{}:{}:{}", s.base.show(&row.path), row.line, row.column + 1);
+            // Generated code can put a whole program on one line.
+            let text: String = row.text.chars().take(400).collect();
+            let mut line = if options.scope {
+                let scope = row.scope.as_ref().map_or("-", |t| &t.label);
+                format!("{at}\t{scope}\t{}", text.trim())
             } else {
                 format!("{at}:{text}")
             };
-            let line = if many {
-                format!("{}\t{line}", target.label)
-            } else {
-                line
-            };
+            if many {
+                line = format!("{}\t{line}", target.label);
+            }
             if !emit(&mut out, &line)? {
                 return Ok(());
             }
         }
-        out.flush().or_else(quiet)?;
-        let calls = rows.iter().filter(|r| r[3] == true).count();
-        let what = if args.calls { "call" } else { "use" };
+        finish(&mut out)?;
+        let what = if options.calls { "call" } else { "use" };
+        let place = format!("{}:{}", s.base.show(&target.path), target.line + 1);
         let mut head = format!(
-            "{} at {}:{}: {} in {}",
+            "{} at {place}: {} in {}",
             target.label,
-            base.show(&target.path),
-            target.line + 1,
             plural(shown, what),
-            plural(files.len() as u64, "file")
+            plural(files.len(), "file")
         );
-        if !args.calls && calls > 0 && calls != rows.len() {
-            head += &format!(" ({})", plural(calls as u64, "call"));
+        let calls = found.rows.iter().filter(|r| r.call).count();
+        if !options.calls && calls > 0 && calls < found.rows.len() {
+            head += &format!(" ({})", plural(calls, "call"));
+        } else if options.calls && calls < found.rows.len() {
+            head += &format!(", and {}", plural(found.rows.len() - calls, "other use"));
         }
-        if let Some(n) = data["excluded"].as_u64() {
-            head += &format!(". {} outside the requested scope", plural(n, "use"));
+        if found.excluded > 0 {
+            head += &format!(". {} outside this scope", plural(found.excluded, "use"));
         }
         eprintln!("{head}");
-        let name = target.label.rsplit('.').next().unwrap_or_default();
-        for line in describe(&data["audit"], name, |p| base.show(p)) {
-            eprintln!("{line}");
+        if let Some(audit) = found.audit {
+            for line in audit.report(target.name(), |p| s.base.show(p)) {
+                eprintln!("{line}");
+            }
         }
     }
-    ensure!(failed == 0, "{failed} of the lookups failed");
+    ensure!(failed == 0, "{} failed", plural(failed, "lookup"));
     Ok(())
 }
 
-pub fn callers(args: &[OsString]) -> Result<()> {
-    if help(
-        args,
-        CALLERS,
-        &format!("Print the functions that use a symbol, then their callers, down to --depth N levels (default 1). Each line is path:line:col, a tab, and the enclosing function, indented by level. A use that is not a direct call, such as passing a function as a value, is marked with (value).\n{TARGETS}"),
-    ) {
+pub const CALLERS: &str = "st callers TARGET... [--depth N] [--within DIR] [--no-tests]";
+pub fn callers(args: &[String]) -> Result<()> {
+    let text = format!(
+        "Print the functions that use a symbol, then their callers, down to --depth levels (default 1). Each line is path:line:col, a tab and the function, indented by level. (value) marks a use that is not a direct call, such as passing the function along.\n{HELP}"
+    );
+    let flags = ["--depth", "--within", "--no-tests"];
+    let Some(options) = Options::parse(args, CALLERS, &text, &flags)? else {
         return Ok(());
-    }
-    let mut args = parse(args, CALLERS, &["--depth", "--within", "--no-tests"])?;
-    let targets = args.finder.targets(&args.words.clone());
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    let mut failed = 0;
-    let mut nodes = 0;
-    for (raw, target) in targets {
+    };
+    let mut s = Session::new()?;
+    let scope = options.scope(&s.base)?;
+    let list = targets(&s.base, &mut s.client, &options.words);
+    let mut out = BufWriter::new(io::stdout().lock());
+    let (mut failed, mut nodes) = (0, 0);
+    for (raw, target) in list {
         let target = match target {
             Ok(target) => target,
             Err(e) => {
@@ -816,164 +467,87 @@ pub fn callers(args: &[OsString]) -> Result<()> {
                 continue;
             }
         };
-        let base = args.finder.base(&target.root);
-        let head = format!("{}:{}\t{}", base.show(&target.path), target.line + 1, target.label);
+        let head = format!(
+            "{}:{}\t{}",
+            s.base.show(&target.path),
+            target.line + 1,
+            target.label
+        );
         if !emit(&mut out, &head)? {
             return Ok(());
         }
-        let mut seen = HashSet::from([(target.path.clone(), target.line)]);
-        // Depth first keeps each caller below the function it calls.
-        let mut stack = vec![(target, 1)];
-        let mut pending: Vec<(usize, String, Option<Target>)> = vec![];
-        while let Some((node, depth)) = stack.pop() {
-            let data = args.finder.uses(&node, false, true)?;
-            let mut found = HashSet::new();
-            for row in crate::tools::items(&data["rows"]).iter().rev() {
-                let Some(scope) = row[5][0].as_str() else {
-                    continue;
-                };
-                let path = row[0].as_str().unwrap_or_default().to_owned();
-                let line = row[5][1].as_u64().unwrap_or_default() as usize;
-                if !found.insert((path.clone(), line)) {
-                    continue;
-                }
-                let label = segments(scope).join(".");
-                let mark = if row[3] == true { "" } else { " (value)" };
-                let repeat = !seen.insert((path.clone(), line));
-                let again = if repeat && depth < args.depth { " (above)" } else { "" };
-                let text = format!(
-                    "{}{}:{}:{}\t{label}{mark}{again}",
-                    "  ".repeat(depth),
-                    base.show(&path),
-                    row[1],
-                    row[2]
-                );
-                let next = (!repeat && depth < args.depth).then(|| Target {
-                    root: node.root.clone(),
-                    path,
-                    line,
-                    column: row[5][2].as_u64().unwrap_or_default() as usize,
-                    label,
-                    declared: true,
-                });
-                pending.push((depth, text, next));
-            }
-            // Print until the next node that still needs its own callers.
-            while let Some((depth, text, next)) = pending.pop() {
+        let key = |t: &Target| (t.path.clone(), t.line);
+        let mut seen = HashSet::from([key(&target)]);
+        // Rows still to print, last first, with the function to follow after each.
+        let mut stack = vec![(0, String::new(), Some(target))];
+        while let Some((depth, text, next)) = stack.pop() {
+            if depth > 0 {
                 nodes += 1;
                 if nodes > NODES {
-                    out.flush().or_else(quiet)?;
-                    return Err(format!("stopped after {NODES} callers, lower --depth or add --within").into());
+                    finish(&mut out)?;
+                    return Err(format!(
+                        "stopped after {NODES} callers, lower --depth or add --within"
+                    )
+                    .into());
                 }
                 if !emit(&mut out, &text)? {
                     return Ok(());
                 }
-                if let Some(next) = next {
-                    stack.push((next, depth + 1));
-                    break;
-                }
             }
+            let Some(node) = next else { continue };
+            let found = s.uses(&node, &scope, false, true)?;
+            let mut once = HashSet::new();
+            let mut rows = vec![];
+            for row in found.rows {
+                let Some(caller) = row.scope else { continue };
+                if !once.insert(key(&caller)) {
+                    continue;
+                }
+                let fresh = seen.insert(key(&caller));
+                let deeper = depth + 1 < options.depth;
+                let text = format!(
+                    "{}{}:{}:{}\t{}{}{}",
+                    "  ".repeat(depth + 1),
+                    s.base.show(&row.path),
+                    row.line,
+                    row.column + 1,
+                    caller.label,
+                    if row.call { "" } else { " (value)" },
+                    if deeper && !fresh { " (see above)" } else { "" }
+                );
+                rows.push((depth + 1, text, (fresh && deeper).then_some(caller)));
+            }
+            stack.extend(rows.into_iter().rev());
         }
     }
-    out.flush().or_else(quiet)?;
-    ensure!(failed == 0, "{failed} of the lookups failed");
+    finish(&mut out)?;
+    ensure!(failed == 0, "{} failed", plural(failed, "lookup"));
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spellings_share_one_path() {
-        for name in [
-            "Heap.Delete",
-            "Heap::Delete",
-            "Heap/Delete",
-            "Heap#Delete",
-            "(*Heap[T]).Delete",
-            "/(Heap).Delete",
-            "impl<T> Drop for Heap<Vec<T>>/Delete",
-            "&Heap<'a>/Delete",
-        ] {
-            assert_eq!(segments(name), ["Heap", "Delete"], "{name}");
-        }
-        assert!(matches(&segments("Delete"), "pkg/(*Heap[T]).Delete"));
-        assert!(matches(&segments("He*.*"), "(*Heap[T]).Delete"));
-        assert!(!matches(&segments("Queue.Delete"), "(*Heap[T]).Delete"));
-        assert!(!matches(&segments("a.b.c"), "b/c"));
+#[test]
+fn call_syntax_by_language() {
+    for tail in [
+        "f(a)",
+        "f (a)",
+        "f<T>(a)",
+        "f::<Vec<u8>>()",
+        "f[int](a)",
+        "f?.(a)",
+        "f!(a)",
+        "#f()",
+    ] {
+        assert!(is_call(tail), "{tail}");
     }
-
-    #[test]
-    fn positions_from_other_tools() {
-        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let file = cwd.join("src/query.rs");
-        for (raw, want) in [
-            ("src/query.rs:3", Some((2, None))),
-            ("src/query.rs:3:7", Some((2, Some(6)))),
-            ("src/query.rs:3:7:fn x(a: 1)", Some((2, Some(6)))),
-            ("src/query.rs:3:fn x()", Some((2, None))),
-            ("src/query.rs:0", None),
-            ("src/missing.rs:3", None),
-            ("Type::method", None),
-            ("src/query.rs", None),
-        ] {
-            let want = want.map(|(line, col)| (file.clone(), line, col));
-            assert_eq!(position(cwd, raw), want, "{raw}");
-        }
-    }
-
-    #[test]
-    fn paths_follow_the_current_directory() {
-        let base = |cwd: &str| Base {
-            root: "/r".into(),
-            cwd: cwd.into(),
-        };
-        assert_eq!(base("/r").show("a/b.go"), "a/b.go");
-        assert_eq!(base("/r/a").show("a/b.go"), "b.go");
-        assert_eq!(base("/r/a/c").show("a/b.go"), "../b.go");
-        assert_eq!(base("/r/d").show("a/b.go"), "../a/b.go");
-    }
-
-    #[test]
-    fn prefer_code_over_fakes_and_fields() {
-        let hit = |path: &str, name: &str, detail| Hit {
-            path: path.into(),
-            line: 1,
-            column: 0,
-            text: String::new(),
-            name: name.into(),
-            detail,
-        };
-        let list = vec![
-            hit("a_test.go", "T.Run", false),
-            hit("a.go", "T.Run", false),
-            hit("b.go", "O.Run", true),
-        ];
-        let (one, others) = choose(list).ok().unwrap();
-        assert_eq!((one.path.as_str(), others), ("a.go", 2));
-        let overloads = vec![hit("a.ts", "f", false), hit("a.ts", "f", false)];
-        assert!(choose(overloads).is_ok());
-        let two = vec![hit("a.go", "A.Run", false), hit("b.go", "B.Run", false)];
-        assert_eq!(choose(two).err().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn summaries_say_when_to_stop() {
-        let audit = json!({"matches":9,"references":2,"other_symbols":1,"comments":3,"unaccounted":[]});
-        assert_eq!(
-            describe(&audit, "Run", str::to_owned),
-            ["other matches of \"Run\": 1 other symbol, 3 comments. Nothing unaccounted for"]
-        );
-        let audit = json!({"unaccounted":["a.go:3 [//go:build x] Run()"],"unaccounted_more":2});
-        assert_eq!(
-            describe(&audit, "Run", |p| format!("../{p}")),
-            [
-                "no other matches of \"Run\". 3 to check by hand",
-                "  ? ../a.go:3 [//go:build x] Run()",
-                "  ? 2 more"
-            ]
-        );
-        assert!(describe(&Value::Null, "Run", str::to_owned).is_empty());
+    for tail in [
+        "f, g()",
+        "f)",
+        "f<T> = (",
+        "f::g()",
+        "(f)()",
+        "f: (a) => b",
+        "f::<Fn() -> T>;",
+    ] {
+        assert!(!is_call(tail), "{tail}");
     }
 }

@@ -1,12 +1,13 @@
 //! Account for every same-spelled match next to a set of semantic references.
 //!
-//! A reference list alone leaves the caller wondering what the server missed,
+//! A reference list alone leaves the reader wondering what the server missed,
 //! so agents repeat the search as text. This pass walks the repository once
 //! and sorts each whole-word match into a reference, another symbol, a comment
 //! or string, or a gap with the reason the server could not see it. Results
-//! are evidence for a reader. They never add, change or authorize an edit.
-use crate::lsp::PositionEncoding;
-use serde_json::{Value, json};
+//! are evidence for a reader. They never add or change an edit.
+use crate::index::{Lang, parse};
+use crate::lsp::{normalize, relative};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,48 +15,14 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Tree};
 
 const BUDGET: Duration = Duration::from_secs(12);
 const MAX_FILE: u64 = 32 << 20;
-const MAX_FILES: usize = 400_000;
 const LISTED: usize = 12;
-const COMMENTS: usize = 4;
 
-/// Reference starts by project-relative path, in zero-based server columns.
-pub type Known = HashMap<String, HashSet<(u64, u64)>>;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Lang {
-    Go,
-    Rust,
-    Python,
-    Script,
-}
-
-fn language(path: &Path) -> Option<Lang> {
-    Some(match path.extension()?.to_str()? {
-        "go" => Lang::Go,
-        "rs" => Lang::Rust,
-        "py" | "pyi" => Lang::Python,
-        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Lang::Script,
-        _ => return None,
-    })
-}
-
-impl Lang {
-    fn extensions(self) -> &'static [&'static str] {
-        match self {
-            Self::Go => &["go"],
-            Self::Rust => &["rs"],
-            Self::Python => &["py", "pyi"],
-            Self::Script => &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
-        }
-    }
-    fn word(self, c: char) -> bool {
-        c == '_' || c.is_alphanumeric() || (self == Self::Script && c == '$')
-    }
-}
+/// Zero-based line and byte column of each reference, by path from the root.
+pub type Known = HashMap<String, HashSet<(usize, usize)>>;
 
 /// What a definition request said about one match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,13 +49,14 @@ pub struct Site {
 pub struct Audit {
     matches: usize,
     references: usize,
+    /// Other symbols, comments and strings.
     other: usize,
-    comments: usize,
-    strings: usize,
+    /// In another module or project with its own configuration.
     other_projects: usize,
+    /// In code for another platform that never imports the target's package.
+    other_builds: usize,
     unverified: usize,
     partial: bool,
-    comment_lines: Vec<String>,
     pub sites: Vec<Site>,
 }
 
@@ -97,11 +65,9 @@ impl Audit {
         self.matches += next.matches;
         self.references += next.references;
         self.other += next.other;
-        self.comments += next.comments;
-        self.strings += next.strings;
         self.other_projects += next.other_projects;
+        self.other_builds += next.other_builds;
         self.partial |= next.partial;
-        self.comment_lines.extend(next.comment_lines);
         self.sites.extend(next.sites);
     }
 
@@ -132,34 +98,45 @@ impl Audit {
         self.sites = sites;
     }
 
-    pub fn json(mut self, comments: bool) -> Value {
-        let mut out = json!({"matches":self.matches,"references":self.references});
-        for (key, count) in [
-            ("other_symbols", self.other),
-            ("comments", self.comments),
-            ("strings", self.strings),
-            ("other_projects", self.other_projects),
-            ("unverified", self.unverified),
+    /// Say what was found and whether anything is left to check by hand.
+    pub fn report(&self, name: &str, show: impl Fn(&str) -> String) -> Vec<String> {
+        let mut parts = vec![];
+        for (count, what) in [
+            (self.other, "other symbols, comments or strings"),
+            (self.other_projects, "in separate modules or projects"),
+            (
+                self.other_builds,
+                "in code for other platforms that never imports it",
+            ),
+            (self.unverified, "not checked"),
         ] {
             if count > 0 {
-                out[key] = json!(count);
+                parts.push(format!("{count} {what}"));
             }
         }
-        if comments && !self.comment_lines.is_empty() {
-            self.comment_lines.sort();
-            self.comment_lines.truncate(COMMENTS);
-            out["comment_sample"] = json!(self.comment_lines);
+        let rest = if parts.is_empty() {
+            format!("no other matches of \"{name}\"")
+        } else {
+            format!("other matches of \"{name}\": {}", parts.join(", "))
+        };
+        if self.sites.is_empty() && !self.partial {
+            return vec![format!("{rest}. Nothing left to check by hand")];
         }
-        self.sites.sort();
-        let extra = self.sites.len().saturating_sub(LISTED);
-        self.sites.truncate(LISTED);
-        let row = |s: &Site| format!("{}:{} [{}] {}", s.path, s.line, s.why, s.text);
-        out["unaccounted"] = json!(self.sites.iter().map(row).collect::<Vec<_>>());
-        if extra > 0 {
-            out["unaccounted_more"] = json!(extra);
+        let mut out = vec![format!("{rest}. {} to check by hand", self.sites.len())];
+        for s in self.sites.iter().take(LISTED) {
+            out.push(format!(
+                "  ? {}:{} [{}] {}",
+                show(&s.path),
+                s.line,
+                s.why,
+                s.text
+            ));
+        }
+        if self.sites.len() > LISTED {
+            out.push(format!("  ? {} more", self.sites.len() - LISTED));
         }
         if self.partial {
-            out["partial"] = json!(true);
+            out.push("  some files were too large or not reached in time".into());
         }
         out
     }
@@ -167,22 +144,22 @@ impl Audit {
 
 // Prefer Git's view so ignored build output stays out and directories with
 // conventional names such as build/ stay in. Dependencies cannot refer back
-// to the project, except through a symlink that resolves to a listed file.
-fn files(root: &Path, langs: &[Lang]) -> (Vec<String>, bool) {
+// to the project, except through a link that resolves to a listed file.
+pub fn files(root: &Path, patterns: &[String]) -> (Vec<String>, bool) {
     let keep = |path: &str| {
-        !Path::new(path)
-            .components()
-            .any(|c| matches!(c.as_os_str().to_str(), Some("node_modules" | "vendor")))
+        !path
+            .split('/')
+            .any(|p| matches!(p, "node_modules" | "vendor"))
     };
     let mut cmd = Command::new("git");
     cmd.arg("-C")
-        .arg(crate::lsp::simplified(root))
+        .arg(root)
         .args(["ls-files", "-z", "-co", "--exclude-standard", "--"])
+        // A leading star also matches directories, so names match at any depth.
         .args(
-            langs
+            patterns
                 .iter()
-                .flat_map(|l| l.extensions())
-                .map(|e| format!("*.{e}")),
+                .map(|p| format!("*{}", p.trim_start_matches('*'))),
         )
         .stdin(Stdio::null())
         .stderr(Stdio::null());
@@ -209,23 +186,17 @@ fn files(root: &Path, langs: &[Lang]) -> (Vec<String>, bool) {
         };
         for entry in entries.flatten() {
             let (path, name) = (entry.path(), entry.file_name());
-            let Ok(kind) = entry.file_type() else {
+            let (Ok(kind), Some(name)) = (entry.file_type(), name.to_str()) else {
                 continue;
             };
             if kind.is_dir() {
-                let name = name.to_string_lossy();
-                if !name.starts_with('.') && !matches!(&*name, "target" | "node_modules" | "vendor")
-                {
+                if !name.starts_with('.') && !matches!(name, "target" | "node_modules" | "vendor") {
                     dirs.push(path);
                 }
             } else if kind.is_file()
-                && language(&path).is_some_and(|l| langs.contains(&l))
-                && let Ok(rel) = path.strip_prefix(root)
-                && let Ok(rel) = crate::rel_str(rel)
+                && patterns.iter().any(|p| crate::index::glob(p, name))
+                && let Some(rel) = relative(root, &path)
             {
-                if list.len() >= MAX_FILES {
-                    return (list, true);
-                }
                 list.push(rel);
             }
         }
@@ -234,27 +205,31 @@ fn files(root: &Path, langs: &[Lang]) -> (Vec<String>, bool) {
     (list, partial)
 }
 
-pub fn scan(
+pub fn audit(
     root: &Path,
-    path: &Path,
-    name: &str,
+    path: &str,
+    label: &str,
     known: &Known,
-    encoding: PositionEncoding,
-    overlay: &HashMap<String, String>,
     accepts: impl Fn(&str) -> bool + Sync,
 ) -> Option<Audit> {
-    let lang = language(path)?;
-    let name = name.strip_prefix("r#").unwrap_or(name);
+    let lang = Lang::of(Path::new(path))?;
+    let (owner, name) = label.rsplit_once('.').unwrap_or(("", label));
+    let owner = owner.rsplit('.').next().unwrap_or_default();
+    let name = name.trim_start_matches("r#").trim_start_matches(['#', '@']);
+    // In Go and Rust a member of a type is always used through a value or path.
+    let member = matches!(lang, Lang::Go | Lang::Rust)
+        && (lang == Lang::Go || owner.starts_with(char::is_uppercase))
+        && !owner.is_empty();
     if name.is_empty() || !name.chars().all(|c| lang.word(c)) {
         return None;
     }
-    let (list, partial) = files(root, &[lang]);
-    let source = crate::rel_str(path.strip_prefix(root).unwrap_or(path)).ok()?;
-    let build = Build::new(root, &source, lang);
+    let patterns: Vec<_> = lang.patterns().collect();
+    let (list, partial) = files(root, &patterns);
+    let build = Build::new(root, path, lang, known);
     let empty = HashSet::new();
-    let (parts, late) = each(root, &list, name, accepts, overlay, |part: &mut Audit, rel, text| {
+    let (parts, late) = each(root, &list, name, accepts, |part: &mut Audit, rel, text| {
         let refs = known.get(rel).unwrap_or(&empty);
-        inspect(part, &build, rel, text, name, refs, encoding);
+        inspect(part, &build, rel, text, (name, member), refs);
     });
     let mut audit = Audit {
         partial: partial || late,
@@ -272,7 +247,6 @@ fn each<T: Default + Send>(
     list: &[String],
     needle: &str,
     accepts: impl Fn(&str) -> bool + Sync,
-    overlay: &HashMap<String, String>,
     visit: impl Fn(&mut T, &str, &str) + Sync,
 ) -> (Vec<T>, bool) {
     let deadline = Instant::now() + BUDGET;
@@ -290,12 +264,6 @@ fn each<T: Default + Send>(
                         break;
                     }
                     if !accepts(rel) {
-                        continue;
-                    }
-                    if let Some(text) = overlay.get(rel) {
-                        if text.contains(needle) {
-                            visit(&mut part, rel, text);
-                        }
                         continue;
                     }
                     let file = root.join(rel);
@@ -330,8 +298,9 @@ pub fn search<T: Default + Send>(
     accepts: impl Fn(&str) -> bool + Sync,
     visit: impl Fn(&mut T, &str, &str) + Sync,
 ) -> (Vec<T>, bool) {
-    let (list, partial) = files(root, &[Lang::Go, Lang::Rust, Lang::Python, Lang::Script]);
-    let (parts, late) = each(root, &list, needle, accepts, &HashMap::new(), visit);
+    let patterns: Vec<_> = Lang::ALL.into_iter().flat_map(Lang::patterns).collect();
+    let (list, partial) = files(root, &patterns);
+    let (parts, late) = each(root, &list, needle, accepts, visit);
     (parts, partial || late)
 }
 
@@ -340,12 +309,11 @@ fn inspect(
     build: &Build,
     rel: &str,
     text: &str,
-    name: &str,
-    refs: &HashSet<(u64, u64)>,
-    encoding: PositionEncoding,
+    (name, member): (&str, bool),
+    refs: &HashSet<(usize, usize)>,
 ) {
     let word = |c: char| build.lang.word(c);
-    let mut starts = BTreeMap::<u64, Vec<u64>>::new();
+    let mut starts = BTreeMap::<usize, Vec<usize>>::new();
     for &(line, col) in refs {
         starts.entry(line).or_default().push(col);
     }
@@ -358,12 +326,7 @@ fn inspect(
             continue;
         }
         let line = raw.trim_end_matches(['\n', '\r']);
-        let cols: Vec<usize> = starts
-            .get(&(n as u64))
-            .into_iter()
-            .flatten()
-            .filter_map(|c| encoding.offset(line, &json!({"line":0,"character":c})))
-            .collect();
+        let cols = starts.get(&n).map_or(&[][..], Vec::as_slice);
         for (i, _) in line.match_indices(name) {
             if line[..i].ends_with(word) || line[i + name.len()..].starts_with(word) {
                 continue;
@@ -386,38 +349,67 @@ fn inspect(
     if rest.is_empty() {
         return;
     }
-    let tree = parse(build.lang, rel, text);
     let gap = build.gap(rel, text);
+    if gap == Gap::Elsewhere {
+        out.other_projects += rest.len();
+        return;
+    }
+    // The server type-checked this file, so what it left out is something
+    // else. Parse only where it can be blind.
+    let blind = match build.lang {
+        Lang::Go => false,
+        Lang::Rust => text.contains("macro_rules!") || text.contains("cfg("),
+        Lang::Python => true,
+        Lang::Script => text.contains(" any)"),
+    };
+    if gap == Gap::None && !blind {
+        out.other += rest.len();
+        return;
+    }
+    if build.lang == Lang::Python {
+        // Plain names resolve statically. Members and dynamic access may not.
+        rest.retain(|(_, _, i, line)| {
+            let open =
+                line[..*i].ends_with('.') || line.contains("attr(") || line.contains("patch");
+            out.other += usize::from(!open);
+            open
+        });
+        if rest.is_empty() {
+            return;
+        }
+    }
+    if matches!(build.lang, Lang::Go | Lang::Rust) {
+        rest.retain(|(_, _, i, line)| {
+            let before = line[..*i].trim_end();
+            let declares = ["fn", "func", "let", "struct", "enum", "type", "mod", "$"];
+            let open = if member {
+                before.ends_with('.') || before.ends_with("::")
+            } else {
+                !declares.iter().any(|k| before.ends_with(k))
+            };
+            out.other += usize::from(!open);
+            open
+        });
+        if rest.is_empty() {
+            return;
+        }
+    }
+    let tree = parse(Path::new(rel), text);
     for (byte, line, column, content) in rest {
-        let syntax = tree.as_ref().map_or(Syntax::Code { probe: false }, |tree| {
+        let syntax = tree.as_ref().map_or(Syntax::Other, |tree| {
             classify(build.lang, tree, text, byte, byte + name.len())
         });
-        let why = match syntax {
-            Syntax::Comment => {
-                out.comments += 1;
-                if !refs.is_empty() {
-                    out.comment_lines.push(format!("{rel}:{line}"));
-                }
+        let (why, probe) = match (syntax, &gap) {
+            (Syntax::Text, _) | (Syntax::Other, Gap::None | Gap::Elsewhere) => {
+                out.other += 1;
                 continue;
             }
-            Syntax::Text => {
-                out.strings += 1;
+            (Syntax::Gap(why, probe), _) => (why, probe),
+            (Syntax::Other, Gap::Unrelated) => {
+                out.other_builds += 1;
                 continue;
             }
-            Syntax::Gap(why, probe) => Some((why, probe)),
-            Syntax::Code { probe } => match &gap {
-                Gap::None if probe => Some(("receiver type unknown".into(), true)),
-                Gap::None => None,
-                Gap::Elsewhere => {
-                    out.other_projects += 1;
-                    continue;
-                }
-                Gap::Hidden(why, probe) => Some((why.clone(), *probe)),
-            },
-        };
-        let Some((why, probe)) = why else {
-            out.other += 1;
-            continue;
+            (Syntax::Other, Gap::Hidden(why, probe)) => (why.clone(), *probe),
         };
         out.sites.push(Site {
             path: rel.to_owned(),
@@ -430,41 +422,24 @@ fn inspect(
     }
 }
 
-fn parse(lang: Lang, rel: &str, text: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    let grammar = match lang {
-        Lang::Go => tree_sitter_go::LANGUAGE,
-        Lang::Rust => tree_sitter_rust::LANGUAGE,
-        Lang::Python => tree_sitter_python::LANGUAGE,
-        Lang::Script => match Path::new(rel).extension()?.to_str()? {
-            "ts" | "mts" | "cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
-            "tsx" => tree_sitter_typescript::LANGUAGE_TSX,
-            _ => tree_sitter_javascript::LANGUAGE,
-        },
-    };
-    parser.set_language(&grammar.into()).ok()?;
-    parser.parse(text, None)
-}
-
 #[derive(Debug, PartialEq)]
 enum Syntax {
-    Comment,
+    /// A comment or a string.
     Text,
-    Code { probe: bool },
+    Other,
     Gap(String, bool),
 }
 
 fn classify(lang: Lang, tree: &Tree, text: &str, start: usize, end: usize) -> Syntax {
     let Some(leaf) = tree.root_node().descendant_for_byte_range(start, end) else {
-        return Syntax::Code { probe: false };
+        return Syntax::Other;
     };
     let mut node = Some(leaf);
-    let mut macro_call = false;
     let mut quoted = true;
     while let Some(n) = node {
         let kind = n.kind();
         if kind.contains("comment") {
-            return Syntax::Comment;
+            return Syntax::Text;
         }
         // Code can appear again inside a template or an f-string.
         quoted &= !matches!(kind, "template_substitution" | "interpolation");
@@ -480,9 +455,8 @@ fn classify(lang: Lang, tree: &Tree, text: &str, start: usize, end: usize) -> Sy
                 "macro_definition" => {
                     return Syntax::Gap("macro_rules body, not expanded by name".into(), false);
                 }
-                "macro_invocation" => macro_call = true,
                 // Paths in derives, lints and cfg predicates.
-                "attribute_item" | "inner_attribute_item" => return Syntax::Code { probe: false },
+                "attribute_item" | "inner_attribute_item" => return Syntax::Other,
                 _ => {}
             }
             if let Some(why) = gate(n, text) {
@@ -491,14 +465,26 @@ fn classify(lang: Lang, tree: &Tree, text: &str, start: usize, end: usize) -> Sy
         }
         node = n.parent();
     }
-    let member = lang == Lang::Python
-        && leaf.parent().is_some_and(|p| {
-            p.kind() == "attribute"
-                && p.child_by_field_name("attribute")
-                    .is_some_and(|a| a.id() == leaf.id())
-        });
-    Syntax::Code {
-        probe: member || macro_call,
+    let member = leaf
+        .parent()
+        .filter(|p| matches!(p.kind(), "attribute" | "member_expression"));
+    match (lang, member) {
+        (Lang::Python, Some(p))
+            if p.child_by_field_name("attribute")
+                .is_some_and(|a| a.id() == leaf.id()) =>
+        {
+            Syntax::Gap("receiver type unknown".into(), true)
+        }
+        (Lang::Script, Some(p))
+            if p.child_by_field_name("object").is_some_and(|o| {
+                text[o.byte_range()]
+                    .trim_end_matches('!')
+                    .ends_with(" any)")
+            }) =>
+        {
+            Syntax::Gap("receiver cast to any".into(), false)
+        }
+        _ => Syntax::Other,
     }
 }
 
@@ -608,9 +594,15 @@ fn cfg(input: &mut &str) -> Option<bool> {
     }
 }
 
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Gap {
     None,
+    /// Built for another platform and not importing the target.
+    Unrelated,
     /// Another project with its own configuration.
     Elsewhere,
     Hidden(String, bool),
@@ -627,10 +619,14 @@ struct Build<'a> {
     project: Option<Project>,
     cache: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
     gates: Mutex<HashMap<PathBuf, Option<String>>>,
+    /// Directories that hold the target or use it.
+    near: HashSet<String>,
+    /// The quoted import path of the target's Go package.
+    import: Option<String>,
 }
 
 impl<'a> Build<'a> {
-    fn new(root: &'a Path, source: &str, lang: Lang) -> Self {
+    fn new(root: &'a Path, source: &str, lang: Lang, known: &Known) -> Self {
         let mut build = Self {
             root,
             lang,
@@ -640,13 +636,26 @@ impl<'a> Build<'a> {
             project: None,
             cache: Mutex::default(),
             gates: Mutex::default(),
+            near: known.keys().map(|p| folder(p).to_owned()).collect(),
+            import: None,
         };
+        build.near.insert(folder(source).to_owned());
         let source = root.join(source);
         match lang {
             Lang::Go => {
                 build.module = build.nearest(&source, &["go.mod"]);
                 build.tags = go_tags(std::env::var("GOFLAGS").ok().as_deref());
                 if let Some(module) = &build.module {
+                    let text = fs::read_to_string(module.join("go.mod")).unwrap_or_default();
+                    let name = text.lines().find_map(|l| l.trim().strip_prefix("module "));
+                    let dir = source.parent().and_then(|d| relative(module, d));
+                    if let (Some(name), Some(dir)) = (name, dir) {
+                        let name = name.trim().trim_matches('"');
+                        build.import = Some(format!(
+                            "\"{}\"",
+                            format!("{name}/{dir}").trim_end_matches('/')
+                        ));
+                    }
                     for dir in module.ancestors().take_while(|d| d.starts_with(root)) {
                         if let Ok(text) = fs::read_to_string(dir.join("go.work")) {
                             build.modules = go_work(dir, &text);
@@ -686,7 +695,16 @@ impl<'a> Build<'a> {
         match self.lang {
             Lang::Go => {
                 if let Some(why) = go_excluded(rel, text, &self.tags) {
-                    return Gap::Hidden(why, false);
+                    let uses = self.near.contains(folder(rel))
+                        || self
+                            .import
+                            .as_ref()
+                            .is_none_or(|i| text.contains(i.as_str()));
+                    return if uses {
+                        Gap::Hidden(why, false)
+                    } else {
+                        Gap::Unrelated
+                    };
                 }
                 let module = self.nearest(&file, &["go.mod"]);
                 let shared = module == self.module
@@ -906,7 +924,7 @@ fn go_work(dir: &Path, text: &str) -> HashSet<PathBuf> {
         };
         let entry = entry.trim_matches(['"', '`']);
         if !entry.is_empty() {
-            uses.insert(crate::lsp::normalize_abs(&dir.join(entry)));
+            uses.insert(normalize(&dir.join(entry)));
         }
     }
     uses
@@ -951,7 +969,7 @@ impl Project {
             let resolve = |list: Vec<String>| {
                 list.into_iter()
                     .filter_map(|p| {
-                        let abs = crate::lsp::normalize_abs(&base.join(p));
+                        let abs = normalize(&base.join(p));
                         abs.to_str().map(|s| s.replace('\\', "/"))
                     })
                     .collect::<Vec<_>>()
@@ -1071,14 +1089,6 @@ fn strip_json(text: &str) -> String {
     out
 }
 
-/// Known starts from Location rows or per-file edits.
-pub fn insert<'a>(known: &mut Known, path: String, ranges: impl Iterator<Item = &'a Value>) {
-    known
-        .entry(path)
-        .or_default()
-        .extend(ranges.filter_map(|r| crate::symbols::coord(&r["start"])));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1096,7 +1106,7 @@ mod tests {
             fs::write(path, text).unwrap();
         }
     }
-    fn run(root: &Path, path: &str, name: &str, refs: &[(&str, u64, u64)]) -> Audit {
+    fn run(root: &Path, path: &str, name: &str, refs: &[(&str, usize, usize)]) -> Audit {
         let mut known = Known::new();
         for (file, line, col) in refs {
             known
@@ -1104,9 +1114,7 @@ mod tests {
                 .or_default()
                 .insert((*line, *col));
         }
-        let none = HashMap::new();
-        let enc = PositionEncoding::Utf16;
-        scan(root, &root.join(path), name, &known, enc, &none, |_| true).unwrap()
+        audit(root, path, name, &known, |_| true).unwrap()
     }
     fn why(audit: &Audit) -> Vec<(String, usize, bool)> {
         let row = |s: &Site| (format!("{} {}", s.path, s.why), s.line, s.probe);
@@ -1134,7 +1142,11 @@ mod tests {
                     "e.go",
                     "//go:build !plan9 && go1.2\n\npackage x\n\nvar _ = y.Run\n",
                 ),
-                ("testdata/f.go", "package x\n\nvar _ = Run\n"),
+                (
+                    "testdata/f.go",
+                    "package x\n\nimport \"x\"\nvar _ = x.Run\n",
+                ),
+                ("win/w_windows.go", "package win\n\nvar _ = w.Run\n"),
                 ("tools/go.mod", "module y\n"),
                 ("tools/g.go", "package y\n\nvar _ = Run\n"),
                 ("vendor/z/z.go", "package z\n\nvar _ = Run\n"),
@@ -1146,17 +1158,19 @@ mod tests {
             [
                 ("c_plan9.go built only for plan9".into(), 3, false),
                 ("d.go //go:build ignore || (plan9 && !cgo)".into(), 5, false),
-                ("testdata/f.go testdata/ is not built".into(), 3, false),
+                ("testdata/f.go testdata/ is not built".into(), 4, false),
             ]
         );
-        let out = audit.json(true);
-        assert_eq!(out["matches"], 10);
-        assert_eq!(out["references"], 2);
-        assert_eq!(out["other_symbols"], 2);
-        assert_eq!(out["comments"], 1);
-        assert_eq!(out["comment_sample"], json!(["a.go:3"]));
-        assert_eq!(out["strings"], 1);
-        assert_eq!(out["other_projects"], 1);
+        assert_eq!((audit.matches, audit.references, audit.other), (11, 2, 4));
+        let report = audit.report("Run", |p| format!("./{p}"));
+        assert_eq!(
+            report[0],
+            "other matches of \"Run\": 4 other symbols, comments or strings, 1 in separate modules or projects, 1 in code for other platforms that never imports it. 3 to check by hand"
+        );
+        assert_eq!(
+            report[1],
+            "  ? ./c_plan9.go:3 [built only for plan9] var _ = Run"
+        );
         fs::write(root.join("go.work"), "go 1.24\nuse (\n\t.\n\t./tools\n)\n").unwrap();
         let audit = run(&root, "a.go", "Run", &[]);
         assert_eq!(audit.other_projects, 0);
@@ -1193,23 +1207,18 @@ mod tests {
                     5,
                     false
                 ),
-                ("src/lib.rs receiver type unknown".into(), 6, true),
                 ("src/lib.rs cfg(feature = \"x\")".into(), 8, true),
             ]
         );
-        assert_eq!((audit.references, audit.other), (3, 2));
-        // The server resolved the first, failed on the second, skipped the third.
-        audit.settle(vec![Some(Answer::Other), Some(Answer::Same), None]);
-        let out = audit.json(false);
-        assert_eq!(out["other_symbols"], 3);
-        assert_eq!(out["unverified"], 1);
-        let rows = out["unaccounted"].as_array().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(
-            rows[1]
-                .as_str()
-                .unwrap()
-                .contains("resolves to this symbol")
+        assert_eq!((audit.references, audit.other), (3, 3));
+        // The server resolved the first one and never got to the second.
+        audit.settle(vec![Some(Answer::Same), None]);
+        assert_eq!((audit.sites.len(), audit.unverified), (2, 1));
+        assert!(audit.sites[0].why.contains("resolves to this symbol"));
+        let done = Audit::default().report("run", str::to_owned);
+        assert_eq!(
+            done,
+            ["no other matches of \"run\". Nothing left to check by hand"]
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -1249,11 +1258,7 @@ mod tests {
                 ("a.py dynamic attribute name".into(), 4, false),
             ]
         );
-        assert_eq!(
-            (audit.other, audit.strings, audit.comments),
-            (2, 1, 1),
-            "{audit:?}"
-        );
+        assert_eq!(audit.other, 4, "{audit:?}");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1295,8 +1300,8 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!((audit.references, audit.other), (2, 1));
-        assert_eq!((audit.strings, audit.other_projects), (1, 1));
+        assert_eq!((audit.references, audit.other), (2, 2));
+        assert_eq!(audit.other_projects, 1);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1310,15 +1315,5 @@ mod tests {
         ] {
             assert_eq!(glob(pattern, path), hit, "{pattern} {path}");
         }
-    }
-
-    #[test]
-    fn languages_share_extensions() {
-        for lang in [Lang::Go, Lang::Rust, Lang::Python, Lang::Script] {
-            for ext in lang.extensions() {
-                assert_eq!(language(Path::new(&format!("a.{ext}"))), Some(lang));
-            }
-        }
-        assert_eq!(language(Path::new("a.cpp")), None);
     }
 }

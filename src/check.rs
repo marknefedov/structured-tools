@@ -1,227 +1,259 @@
-//! Read-only diagnostics for a small set of files after manual edits.
-use crate::{McpSession, Result, calls::query_session};
-use serde_json::{Value, json};
+//! Type-check an edit without building the project: the changed files, plus
+//! the files that use a declaration whose signature changed.
+use crate::index::{Index, Lang, place};
+use crate::lsp::{Encoding, items, position};
+use crate::query::Session;
+use crate::scan;
+use crate::target::{Scope, Target};
+use crate::{Options, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
-use std::io::{self, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
 
-const USAGE: &str = "usage: structured-tools check FILE... (1 to 16 files)\n       structured-tools check FILE --uses NAME... (1 to 16 names)";
-const LIMIT: usize = 12;
+pub const USAGE: &str = "st check [FILE...] [--warnings]";
+const DEPENDENTS: usize = 100;
+const NAMES: usize = 24;
 
-fn brief(message: &str) -> String {
-    let mut chars = message
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c });
-    let mut text: String = chars.by_ref().take(240).collect();
-    if chars.next().is_some() {
-        text.push('…');
-    }
-    text
+fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(root).args(args);
+    let out = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
 }
 
-fn report(path: &str, data: &Value, out: &mut impl Write) -> Result<(usize, usize)> {
-    let mut issues = Vec::new();
-    for row in data.as_array().ok_or("expected diagnostic items")? {
-        let severity = match row["severity"].as_u64() {
-            Some(3 | 4) => continue,
-            Some(level @ (1 | 2)) => level,
-            _ => 0,
-        };
-        let start = &row["range"]["start"];
-        let coord = |key: &str| {
-            start[key]
-                .as_u64()
-                .and_then(|n| n.checked_add(1))
-                .ok_or("invalid diagnostic position")
-        };
-        let message = row["message"]
-            .as_str()
-            .ok_or("missing diagnostic message")?;
-        issues.push((severity, coord("line")?, coord("character")?, message));
-    }
-    // Keep errors visible even if warnings consume the display budget.
-    issues.sort_by_key(|&(s, line, col, _)| (s == 0, s, line, col));
-    let errors = issues.iter().filter(|i| i.0 == 1).count();
-    let warnings = issues.iter().filter(|i| i.0 == 2).count();
-    for &(severity, line, col, message) in issues.iter().take(LIMIT) {
-        let level = match severity {
-            1 => "error",
-            2 => "warning",
-            _ => "diagnostic",
-        };
-        writeln!(out, "{path}:{line}:{col} {level} {}", brief(message))?;
-    }
-    if issues.len() > LIMIT {
-        writeln!(
-            out,
-            "{path}: {} more diagnostics omitted",
-            issues.len() - LIMIT
-        )?;
-    }
-    Ok((errors, warnings))
+fn paths(raw: &[u8]) -> impl Iterator<Item = String> {
+    raw.split(|b| *b == 0)
+        .filter_map(|p| std::str::from_utf8(p).ok())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
 }
 
-// Inform each warm project about the whole batch before checking its first
-// file. Otherwise the result for a caller can depend on argument order.
-fn changes(session: &McpSession, files: &[&str]) -> BTreeMap<usize, Vec<String>> {
-    if files.len() == 1 {
-        return BTreeMap::new();
-    }
-    let mut projects = BTreeMap::new();
-    for (i, &file) in files.iter().enumerate() {
-        if let Ok((root, Some(rel))) = session.resolve(Some(file), None)
-            && crate::project_file(&root, &crate::simplified(&root).join(&rel)).is_ok()
-        {
-            projects.entry(root).or_insert((i, vec![])).1.push(rel);
+/// A declaration that a caller could notice, and where it is now if it still
+/// exists.
+#[derive(Clone, Debug, PartialEq)]
+struct Altered {
+    label: String,
+    at: Option<(usize, usize)>,
+}
+
+fn altered(path: &str, before: &str, after: &str) -> Vec<Altered> {
+    type Headers = BTreeMap<String, (Vec<String>, (usize, usize))>;
+    let headers = |text: &str| {
+        let mut out = Headers::new();
+        let index = Index::new(Path::new(path), text, |_| true);
+        for d in index.iter().flat_map(|i| &i.decls) {
+            let head = text[d.span.start..d.head.max(d.span.start)].split_whitespace();
+            let (line, _, column) = place(text, d.at);
+            out.entry(d.label())
+                .or_insert((vec![], (line - 1, column)))
+                .0
+                .push(head.collect::<Vec<_>>().join(" "));
+        }
+        out
+    };
+    let now = headers(after);
+    let mut out = vec![];
+    for (label, (old, _)) in headers(before) {
+        match now.get(&label) {
+            Some((new, _)) if *new == old => {}
+            found => out.push(Altered {
+                label,
+                at: found.map(|(_, at)| *at),
+            }),
         }
     }
-    projects
-        .into_values()
-        .filter(|(_, paths)| paths.len() > 1)
-        .collect()
+    out
 }
 
-#[derive(Default)]
-struct Totals {
-    checked: usize,
-    total: usize,
-    errors: usize,
-    warnings: usize,
-}
-
-impl Totals {
-    fn check(&mut self, session: &mut McpSession, mut args: Value, out: &mut impl Write) {
-        self.total += 1;
-        args["fresh"] = json!(true);
-        let params = json!({"name":"diagnostics","arguments":args});
-        let path = params["arguments"]["path"].as_str().unwrap();
-        let result = query_session(session, &params).and_then(|(data, _)| report(path, &data, out));
-        match result {
-            Ok((e, w)) => {
-                self.checked += 1;
-                self.errors += e;
-                self.warnings += w;
-            }
-            Err(err) => eprintln!(
-                "{path}: diagnostics unavailable: {}",
-                brief(&err.to_string())
-            ),
-        }
-    }
-}
-
-// Keep every lookup and diagnostic rooted in the original project. A
-// reference can be outside cwd or under a different project marker.
-fn uses(
-    session: &mut McpSession,
-    file: &str,
-    names: &[&str],
-    totals: &mut Totals,
-    out: &mut impl Write,
-) -> Result<bool> {
-    let (root, path) = session.resolve(Some(file), None)?;
-    let path = path.ok_or("expected an existing source file")?;
-    let root = crate::simplified(&root)
-        .to_str()
-        .ok_or("non-UTF-8 root")?
-        .to_owned();
-    // Notify and check the definition before querying references. Otherwise
-    // Pyright can bind the caller to the previous version of the definition.
-    totals.check(
-        session,
-        json!({"root":root,"path":path,"changed":[path]}),
-        out,
-    );
-    let params = json!({"name":"references","arguments":{
-        "root":root,"path":path,"names":names,"within":".","format":"occurrences"
-    }});
-    let (rows, _) = query_session(session, &params)?;
-    let mut others = BTreeSet::new();
-    let mut complete = true;
-    for name in names {
-        let row = &rows[*name];
-        if let Some(reason) = row["error"].as_str() {
-            eprintln!("{name}: {}", brief(reason));
-            complete = false;
-            continue;
-        }
-        let files = row.as_object().ok_or("expected reference locations")?;
-        others.extend(files.keys().filter(|p| **p != path));
-    }
-    let omitted = others.len().saturating_sub(15);
-    if omitted != 0 {
-        eprintln!("{omitted} reference files omitted, run project checks");
-        complete = false;
-    }
-    for other in others.into_iter().take(15) {
-        totals.check(session, json!({"root":root,"path":other}), out);
-    }
-    Ok(complete)
-}
-
-pub fn cli(args: &[OsString]) -> Result<()> {
-    if matches!(args, [flag] if flag == "-h" || flag == "--help") {
-        println!(
-            "{USAGE}\n--uses checks the definition and up to 15 other files referencing the named symbols in the active build. Missing names or omitted files exit nonzero.\nShow up to {LIMIT} diagnostics per file at one-based LSP positions. Errors or unavailable diagnostics set a nonzero exit code. Warnings alone succeed."
+// Files that still mention names that are gone.
+fn mentions(
+    root: &Path,
+    lang: Lang,
+    names: &BTreeSet<&str>,
+    changed: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for name in names.iter().take(NAMES) {
+        let word = |c: char| lang.word(c);
+        let (parts, _) = scan::search(
+            root,
+            name,
+            |rel| Lang::of(Path::new(rel)) == Some(lang) && !changed.contains(rel),
+            |hits: &mut Vec<String>, rel, text| {
+                let whole = text.match_indices(name).any(|(i, _)| {
+                    !text[..i].ends_with(word) && !text[i + name.len()..].starts_with(word)
+                });
+                if whole {
+                    hits.push(rel.to_owned());
+                }
+            },
         );
+        out.extend(parts.into_iter().flatten());
+    }
+    out
+}
+
+pub fn cli(args: &[String]) -> Result<()> {
+    let text = "Type-check an edit with the language server instead of a full build. Without FILE it takes the files changed since the last commit. It adds the files that use a function, type or field whose signature you changed or removed, so broken callers show up too. Prints path:line:col: error: message and exits 1 on errors. Run the project's own build and tests before you finish. rust-analyzer reports fewer errors than cargo check.";
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage: {USAGE}\n{text}");
         return Ok(());
     }
-    let args = args
+    let options = Options::read(args, USAGE, &["--warnings"])?;
+    let mut s = Session::new()?;
+    let root = s.base.root.clone();
+    let mut changed = BTreeSet::new();
+    for word in &options.words {
+        changed.insert(s.base.file(word).ok_or_else(|| format!("no file {word}"))?);
+    }
+    if changed.is_empty() {
+        let diff = git(
+            &root,
+            &["diff", "--name-only", "-z", "--no-renames", "HEAD"],
+        );
+        let new = git(&root, &["ls-files", "-o", "-z", "--exclude-standard"]);
+        let list = diff.ok_or("pass the files to check, no Git history here")?;
+        changed.extend(paths(&list).chain(paths(&new.unwrap_or_default())));
+    }
+    changed.retain(|p| Lang::of(Path::new(p)).is_some() || !options.words.is_empty());
+    ensure!(!changed.is_empty(), "no changed source files");
+    let mut shown = BTreeSet::new();
+    let mut extra = BTreeSet::new();
+    let mut gone = vec![];
+    for path in &changed {
+        let Some(lang) = Lang::of(Path::new(path)) else {
+            continue;
+        };
+        let Some(old) = git(&root, &["show", &format!("HEAD:{path}")]) else {
+            continue;
+        };
+        let after = s.base.read(path).unwrap_or_default();
+        for row in altered(path, &String::from_utf8_lossy(&old), &after) {
+            shown.insert(row.label.clone());
+            let Some((line, column)) = row.at else {
+                gone.push((lang, row.label));
+                continue;
+            };
+            let target = Target {
+                path: path.clone(),
+                line,
+                column,
+                label: row.label,
+                declared: true,
+            };
+            let found = s.uses(&target, &Scope::default(), false, false)?;
+            extra.extend(found.rows.into_iter().map(|r| r.path));
+        }
+    }
+    for lang in Lang::ALL {
+        let names: BTreeSet<_> = gone
+            .iter()
+            .filter(|(l, _)| *l == lang)
+            .filter_map(|(_, label)| label.rsplit('.').next())
+            .collect();
+        extra.extend(mentions(&root, lang, &names, &changed));
+    }
+    let mut extra: Vec<_> = extra.into_iter().filter(|p| !changed.contains(p)).collect();
+    // Files next to an edit are the most likely to be affected.
+    let near = |path: &str| {
+        let shared = |other: &String| {
+            let pairs = path.split('/').zip(other.split('/'));
+            pairs.take_while(|(a, b)| a == b).count()
+        };
+        std::cmp::Reverse(changed.iter().map(shared).max().unwrap_or(0))
+    };
+    extra.sort_by_cached_key(|p| near(p));
+    let left = extra.len().saturating_sub(DEPENDENTS);
+    extra.truncate(DEPENDENTS);
+    let list: Vec<_> = changed
         .iter()
-        .map(|arg| arg.to_str().ok_or("expected UTF-8 argument"))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let valid = |args: &[&str]| {
-        (1..=16).contains(&args.len())
-            && args
-                .iter()
-                .all(|arg| !arg.trim().is_empty() && !arg.starts_with('-'))
-    };
-    let mut session = McpSession::cli()?;
-    let mut totals = Totals::default();
-    let mut out = io::stdout().lock();
-    let complete = match args.as_slice() {
-        [file, "--uses", names @ ..] if valid(&[file]) && valid(names) => {
-            uses(&mut session, file, names, &mut totals, &mut out)?
+        .filter(|p| root.join(p).is_file())
+        .chain(&extra)
+        .cloned()
+        .collect();
+    let files: Vec<_> = list.iter().map(|p| root.join(p)).collect();
+    let data = s.client.diagnostics(&files)?;
+    let (mut errors, mut failed) = (0, 0);
+    for (path, file) in list.iter().zip(&files) {
+        let report = &data[file.to_string_lossy().as_ref()];
+        if let Some(why) = report["error"].as_str() {
+            eprintln!("{}: not checked: {why}", s.base.show(path));
+            failed += 1;
+            continue;
         }
-        files if valid(files) => {
-            let mut updates = changes(&session, files);
-            for (i, path) in files.iter().enumerate() {
-                let mut args = json!({"path":path});
-                if let Some(paths) = updates.remove(&i) {
-                    args["changed"] = json!(paths);
-                }
-                totals.check(&mut session, args, &mut out);
-            }
-            true
+        let encoding = Encoding::parse(report["encoding"].as_str().unwrap_or_default());
+        let text = s.base.read(path)?;
+        let mut rows: Vec<_> = items(&report["rows"]).iter().collect();
+        rows.sort_by_key(|r| position(&r["range"]["start"]));
+        for row in rows {
+            let level = match row["severity"].as_u64() {
+                Some(1) | None => "error",
+                Some(2) if options.warnings => "warning",
+                _ => continue,
+            };
+            errors += usize::from(level == "error");
+            let (line, column) = position(&row["range"]["start"]).unwrap_or((0, 0));
+            let source = text.lines().nth(line).unwrap_or_default();
+            let column = encoding.byte(source, column).unwrap_or(0) + 1;
+            let message = row["message"].as_str().unwrap_or_default();
+            let message: String = message.split_whitespace().collect::<Vec<_>>().join(" ");
+            let message: String = message.chars().take(300).collect();
+            println!(
+                "{}:{}:{column}: {level}: {message}",
+                s.base.show(path),
+                line + 1
+            );
         }
-        _ => return Err(USAGE.into()),
-    };
-    let Totals {
-        checked,
-        total,
-        errors,
-        warnings,
-    } = totals;
-    let summary = format!("checked {checked}/{total}, errors {errors}, warnings {warnings}");
-    ensure!(complete && checked == total && errors == 0, "{summary}");
-    writeln!(out, "{summary}")?;
+    }
+    let s1 = |n: usize| if n == 1 { "" } else { "s" };
+    let own = list.len() - extra.len();
+    let mut note = format!("checked {own} changed file{}", s1(own));
+    if !shown.is_empty() {
+        let few: Vec<_> = shown.iter().take(8).map(String::as_str).collect();
+        let more = if shown.len() > 8 { ", ..." } else { "" };
+        note += &format!(
+            " and {} other file{} using {}{more}",
+            extra.len(),
+            s1(extra.len()),
+            few.join(", ")
+        );
+    }
+    note += &format!(": {errors} error{}", s1(errors));
+    if left > 0 {
+        note += &format!(". {left} more files use them, run the project's build");
+    }
+    eprintln!("{note}");
+    ensure!(failed == 0, "{failed} file{} not checked", s1(failed));
+    if errors > 0 {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
 #[test]
-fn bounded_report() {
-    let row = |severity| {
-        json!({"severity":severity,"range":{"start":{"line":2,"character":0}},
-            "message":"first\nsecond"})
-    };
-    let mut rows = vec![row(2); LIMIT];
-    rows.extend([row(3), row(4), row(1)]);
-    let mut out = vec![];
-    let counts = report("file", &Value::Array(rows), &mut out).unwrap();
-    assert_eq!(counts, (1, LIMIT));
-    let text = String::from_utf8(out).unwrap();
-    assert!(text.starts_with("file:3:1 error first second\n"));
-    assert!(text.ends_with("file: 1 more diagnostics omitted\n"));
-    assert_eq!(text.lines().count(), LIMIT + 1);
-    assert!(report("file", &json!([{"severity":1}]), &mut vec![]).is_err());
+fn signatures_that_callers_notice() {
+    let before = "package p\nfunc A(x int) int { return x }\nfunc B() { old() }\ntype T struct { F int }\nfunc gone() {}\n";
+    let after = "package p\nfunc A(x int, y int) int { return x }\nfunc B() { new() }\ntype T struct { F string }\nfunc added() {}\n";
+    let rows = altered("a.go", before, after);
+    let labels: Vec<_> = rows.iter().map(|r| (r.label.as_str(), r.at)).collect();
+    assert_eq!(
+        labels,
+        [
+            ("A", Some((1, 5))),
+            ("T", Some((3, 5))),
+            ("T.F", Some((3, 16))),
+            ("gone", None)
+        ]
+    );
+    assert!(altered("a.go", before, &before.replace("func B()", "func  B()")).is_empty());
+    let grown = altered(
+        "a.rs",
+        "struct S { a: u8 }\nfn f() { 1 }",
+        "struct S { a: u8, b: u8 }\nfn f() { 2 }",
+    );
+    assert_eq!(grown.len(), 1);
 }
