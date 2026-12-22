@@ -9,6 +9,7 @@ macro_rules! ensure {
 }
 mod check;
 mod daemon;
+mod find;
 mod index;
 mod lsp;
 mod memory;
@@ -27,8 +28,12 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HELP: &str = "st: read, trace and rename code by symbol instead of by text.
 For Go, Rust, TypeScript, JavaScript, Python and any language whose server is installed.
 
-  st show Heap.Delete        its source with line numbers, who uses it, its tests,
-                             and the signatures of what it calls
+  st find retry upload after timeout
+                             the functions and types that match these keywords best,
+                             with the lines that matter, from names, comments and code
+      -l (path:line only)  --within DIR
+  st show Heap.Delete        its source with line numbers, what it uses, who uses it,
+                             and its tests
       several names at once, a file for its outline, path:line for what is there
       -s (source only)  --within DIR
   st refs Heap.Delete        every use, as the language server resolves it
@@ -43,7 +48,7 @@ For Go, Rust, TypeScript, JavaScript, Python and any language whose server is in
 A target is a name, Type.member, path:line[:col], or - for a list on standard
 input, such as the output of st def or rg --vimgrep. Results are path:line:col:text.
 
-show and def go by name and answer at once. The others ask the language server,
+find, show and def read the files and answer in seconds. The others ask the language server,
 which can take a minute or more to load in a large repository the first time.
 refs and rename also explain every other match of the same word. Either nothing
 is left to check, so a text search would add nothing, or each open line is
@@ -210,6 +215,7 @@ fn run(args: &[String]) -> Result<()> {
     };
     match command {
         "def" => query::def(rest),
+        "find" => find::cli(rest),
         "show" | "read" => show::cli(rest),
         "refs" => query::refs(rest),
         "callers" => query::callers(rest),

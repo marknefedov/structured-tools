@@ -119,10 +119,11 @@ pub fn is_test(path: &str) -> bool {
         return file.ends_with("_test.go") || dirs.any(|d| d == "testdata");
     }
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-    dirs.any(|d| matches!(d, "test" | "tests" | "__tests__" | "testdata"))
+    dirs.any(|d| matches!(d, "test" | "tests" | "__tests__" | "testdata" | "testkit"))
         || stem.starts_with("test_")
+        || stem.starts_with("tests_")
         || matches!(stem, "test" | "tests" | "conftest")
-        || ["_test", "_tests", ".test", ".spec"]
+        || ["_test", "_tests", ".test", ".spec", ".e2e"]
             .iter()
             .any(|s| stem.ends_with(s))
 }
@@ -152,6 +153,24 @@ impl Scope {
 /// Every declaration with this name, and whether some files were skipped.
 pub fn declarations(base: &Base, name: &str, scope: &Scope) -> Result<(Vec<Hit>, bool)> {
     let query = segments(name);
+    let (hits, partial) = search_names(base, &query, scope)?;
+    let bare = |h: &Hit| h.decl.head >= h.decl.span.end;
+    if query.len() < 2 || !hits.iter().all(bare) {
+        return Ok((hits, partial));
+    }
+    // The first parts may name the file or a folder, as in http.Server. An
+    // interface can stand next to the code behind it in the same way.
+    let (mut hits, partial) = search_names(base, &query[query.len() - 1..], scope)?;
+    hits.retain(|h| {
+        let file = h.path.split(['/', '.']);
+        let known: Vec<&str> = file.chain(h.decl.path.iter().map(String::as_str)).collect();
+        let mut above = query[..query.len() - 1].iter();
+        above.all(|part| known.contains(&part.as_str()))
+    });
+    Ok((hits, partial))
+}
+
+fn search_names(base: &Base, query: &[String], scope: &Scope) -> Result<(Vec<Hit>, bool)> {
     let last = query.last().ok_or("expected a name")?;
     // A literal part of the name keeps most files from being parsed.
     let needle = last.split('*').max_by_key(|s| s.len()).unwrap_or_default();
@@ -167,7 +186,7 @@ pub fn declarations(base: &Base, name: &str, scope: &Scope) -> Result<(Vec<Hit>,
             let Some(index) = Index::new(Path::new(rel), text, |n| glob(last, n)) else {
                 return;
             };
-            hits.extend(index.find(&query).into_iter().map(|d| hit(rel, text, d)));
+            hits.extend(index.find(query).into_iter().map(|d| hit(rel, text, d)));
         },
     );
     let mut hits: Vec<_> = parts.into_iter().flatten().collect();

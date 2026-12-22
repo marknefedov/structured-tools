@@ -17,6 +17,7 @@ fn main() {
     }
     let tests: &[(&str, fn())] = &[
         ("def_and_show", def_and_show),
+        ("find_by_keywords", find_by_keywords),
         ("refs_and_pipes", refs_and_pipes),
         ("names_in_strings", names_in_strings),
         ("outside_edits", outside_edits),
@@ -398,11 +399,40 @@ fn def_and_show() {
         "{show}"
     );
     let calls = r.ok(&["show", "app.py:4"]).out;
-    has(&calls, "calls:\n  lib/heap.py:9 def make(a, b)");
+    has(&calls, "it uses:\n  lib/heap.py:9\n9\tdef make(a, b):");
     lines(&r.ok(&["show", "Heap.drop", "-s"]).out, 3);
     let outline = r.ok(&["show", "lib/heap.py"]).out;
     has(&outline, "1-6\tclass Heap:\n2-3\t  def push(self, x):");
     assert_ne!(r.st(&["show", "absent"]).code, 0);
+}
+
+fn find_by_keywords() {
+    let r = Repo::new(FILES);
+    r.write(
+        "net/upload.py",
+        "class Client:\n    # Tries again when the server is slow.\n    def send_with_retries(self, part):\n        return part\n\n\ndef noise():\n    retry = 1\n    return retry\n",
+    );
+    let found = r
+        .ok(&["find", "retrying", "a", "send", "to", "the", "server"])
+        .out;
+    assert!(
+        found.starts_with("net/upload.py:3-4 Client.send_with_retries\n3\t"),
+        "{found}"
+    );
+    has(&found, "net/upload.py:7-9 noise");
+    let short = r.ok(&["find", "-l", "retry", "send"]).out;
+    has(
+        &short,
+        "  net/upload.py:3-4 def send_with_retries(self, part)",
+    );
+    assert!(!short.contains("return part"), "{short}");
+    assert_eq!(r.st(&["find", "zebra"]).code, 1);
+    assert_eq!(r.st(&["find", "retry", "--within", "lib"]).code, 1);
+    // A file name in front of a function works like a module name.
+    has(
+        &r.ok(&["show", "upload.noise"]).out,
+        "net/upload.py:7-9 noise",
+    );
 }
 
 fn refs_and_pipes() {

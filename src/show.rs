@@ -13,18 +13,21 @@ use std::time::{Duration, Instant};
 use tree_sitter::Node;
 
 const USAGE: &str = "st show NAME|FILE|path:line... [-s] [--within DIR]";
-const TEXT: &str = "Print whole declarations with line numbers, then by name where each is used, the tests that mention it, and the signatures of what it calls. NAME can be qualified (Heap.Delete) or use * (Heap.*). With a FILE, list what it declares.\n-s  only the source";
+const TEXT: &str = "Print whole declarations with line numbers, then by name where each is used, the tests that mention it, and what it uses: short declarations in full, others as signatures. NAME can be qualified (Heap.Delete) or use * (Heap.*). With a FILE, list what it declares.\n-s  only the source";
 /// Longer functions are shown in part.
 const BODY: usize = 260;
 const PART: usize = 200;
 const USES: usize = 12;
 const TESTS: usize = 6;
-const CALLS: usize = 14;
+const PARTS: usize = 16;
+/// Lines of other declarations printed with it, and the most for one.
+const SOURCE: usize = 60;
+const SMALL: usize = 14;
 /// Declarations printed in full for one name.
 const SHOWN: usize = 3;
 const TIME: Duration = Duration::from_millis(1500);
 
-fn short(text: &str, limit: usize) -> String {
+pub fn short(text: &str, limit: usize) -> String {
     let text = text.trim();
     let mut out: String = text.chars().take(limit).collect();
     if out.len() < text.len() {
@@ -34,7 +37,7 @@ fn short(text: &str, limit: usize) -> String {
 }
 
 /// The declaration up to its body, on one line.
-fn signature(text: &str, d: &Decl) -> String {
+pub fn signature(text: &str, d: &Decl) -> String {
     let head = &text[d.span.start..d.head.max(d.at)];
     let head = head.split_whitespace().collect::<Vec<_>>().join(" ");
     short(head.trim_end_matches(['{', '=', ' ']), 170)
@@ -152,6 +155,8 @@ impl Subject {
 }
 
 struct Use {
+    /// What stands before the name looks like the type it belongs to.
+    likely: bool,
     path: String,
     line: usize,
     label: String,
@@ -194,6 +199,33 @@ fn imports(mut node: Node<'_>) -> bool {
     }
 }
 
+/// A line that ends in an open bracket goes on until it is closed.
+fn statement(row: &str, rest: &str) -> String {
+    let mut out = row.trim().to_owned();
+    for next in rest.lines().skip(1).take(6) {
+        if !out.ends_with(['(', '[', ',']) || out.len() > 110 {
+            break;
+        }
+        if !out.ends_with(['(', '[']) {
+            out.push(' ');
+        }
+        out += next.trim();
+    }
+    out
+}
+
+/// Whether a test file is named after the file it should cover.
+fn kin(test: &str, path: &str) -> bool {
+    let stem = stem(path);
+    !stem.is_empty()
+        && test.split('/').any(|part| {
+            let part = part.split('.').next().unwrap_or_default();
+            let part = part.strip_prefix("test_").unwrap_or(part);
+            let part = part.strip_suffix("_test").unwrap_or(part);
+            part == stem || part.strip_suffix("_tests") == Some(stem)
+        })
+}
+
 /// Where the name appears in code, likely places first, and in how many more
 /// files it appears.
 fn uses(base: &Base, subjects: &[Subject], scope: &Scope) -> (Vec<Use>, usize) {
@@ -212,8 +244,14 @@ fn uses(base: &Base, subjects: &[Subject], scope: &Scope) -> (Vec<Use>, usize) {
     let local = subjects.iter().all(Subject::local);
     let began = Instant::now();
     let word = |c: char| c == '_' || c == '$' || c.is_alphanumeric();
+    // Go names in lower case belong to their package.
+    let own = folder(&subject.path);
+    let private = lang == Some(Lang::Go) && name.starts_with(char::is_lowercase);
     let accepts = |rel: &str| {
-        Lang::of(Path::new(rel)) == lang && scope.accepts(rel) && (!local || homes.contains(rel))
+        Lang::of(Path::new(rel)) == lang
+            && scope.accepts(rel)
+            && (!local || homes.contains(rel))
+            && (!private || folder(rel) == own)
     };
     let whole = |text: &str, i: usize| {
         !text[..i].ends_with(word)
@@ -238,6 +276,7 @@ fn uses(base: &Base, subjects: &[Subject], scope: &Scope) -> (Vec<Use>, usize) {
     files.sort_by_cached_key(|(path, known)| {
         (
             !homes.contains(path.as_str()),
+            !(is_test(path) && kin(path, &subject.path)),
             !known,
             near(path),
             path.clone(),
@@ -271,7 +310,8 @@ fn uses(base: &Base, subjects: &[Subject], scope: &Scope) -> (Vec<Use>, usize) {
             if quoted(leaf) || imports(leaf) {
                 continue;
             }
-            let (line, row, _) = place(&text, i);
+            let (line, row, column) = place(&text, i);
+            let row = statement(row, &text[i - column..]);
             if out
                 .last()
                 .is_some_and(|u| u.path == *path && u.line == line)
@@ -279,20 +319,74 @@ fn uses(base: &Base, subjects: &[Subject], scope: &Scope) -> (Vec<Use>, usize) {
                 continue;
             }
             let label = index.around(i).map(Decl::label).unwrap_or_default();
+            let on = receiver(&text[..i]);
+            let owner = d.path.iter().rev().nth(1).filter(|_| !on.is_empty());
+            // os.mkdir is not a method of anything.
+            if owner.is_some() && lang == Some(Lang::Python) && module_name(&text, on) {
+                continue;
+            }
+            let likely = owner.is_none_or(|owner| match on {
+                "self" | "this" | "Self" => label.split('.').any(|part| part == owner),
+                _ => alike(on, owner),
+            });
             let inside = |part: &str| matches!(part, "test" | "tests") || part.ends_with("_tests");
             out.push(Use {
+                likely,
                 path: path.clone(),
                 line,
                 test: is_test(path) || label.split('.').any(inside),
                 label,
-                text: short(row, 110),
+                text: short(&row, 110),
             });
         }
     }
+    out.sort_by_key(|u| !u.likely);
     (out, left)
 }
 
-fn callee<'t>(node: Node<'t>, text: &'t str) -> Option<(&'t str, &'t str)> {
+/// The last name before a dot or a path separator.
+fn receiver(before: &str) -> &str {
+    let Some(before) = before.strip_suffix('.').or(before.strip_suffix("::")) else {
+        return "";
+    };
+    let before = before.trim_end_matches(['?', '!', ')', '(']);
+    let word = |c: char| c == '_' || c.is_alphanumeric();
+    let from = before.trim_end_matches(word).len();
+    &before[from..]
+}
+
+/// Whether a Python file imports a whole module under this name.
+fn module_name(text: &str, name: &str) -> bool {
+    text.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("import ")
+            .is_some_and(|list| {
+                list.split(',')
+                    .any(|part| part.split_whitespace().last() == Some(name))
+            })
+    })
+}
+
+/// Whether a variable name says which type it holds, as in zip_file.mkdir()
+/// for ZipFile.
+fn alike(name: &str, owner: &str) -> bool {
+    let list = |text: &str| {
+        let mut out = vec![];
+        crate::find::words(text, |_, part| {
+            out.push(String::from_utf8_lossy(part).to_lowercase());
+        });
+        out
+    };
+    let owner = list(owner);
+    list(name).iter().any(|a| {
+        let mut own = owner.iter();
+        own.any(|b| a == b || a.len() > 2 && b.starts_with(a) || b.len() > 2 && a.starts_with(b))
+    })
+}
+
+/// What a call names, and what stands before it: nothing, a path such as
+/// Self or module::Type, or a dot and the receiver.
+fn callee(node: Node<'_>, text: &str) -> Option<(String, String)> {
     if !matches!(node.kind(), "call_expression" | "call") {
         return None;
     }
@@ -301,15 +395,21 @@ fn callee<'t>(node: Node<'t>, text: &'t str) -> Option<(&'t str, &'t str)> {
         f = f.child_by_field_name("function")?;
     }
     let part = |field: &str| f.child_by_field_name(field).map(|n| &text[n.byte_range()]);
-    match f.kind() {
-        "identifier" => Some(("", &text[f.byte_range()])),
-        "scoped_identifier" => Some((part("path").unwrap_or_default(), part("name")?)),
-        "field_expression" => Some((".", part("field")?)),
-        "selector_expression" => Some((".", part("field")?)),
-        "member_expression" => Some((".", part("property")?)),
-        "attribute" => Some((".", part("attribute")?)),
-        _ => None,
-    }
+    let last = |from: Option<&str>| {
+        let from = from.unwrap_or_default().trim_end_matches(['?', '!']);
+        let from = from.rsplit(['.', ' ', '\n']).next().unwrap_or_default();
+        format!(".{from}")
+    };
+    let (from, name) = match f.kind() {
+        "identifier" => (String::new(), &text[f.byte_range()]),
+        "scoped_identifier" => (part("path").unwrap_or_default().to_owned(), part("name")?),
+        "field_expression" => (last(part("value")), part("field")?),
+        "selector_expression" => (last(part("operand")), part("field")?),
+        "member_expression" => (last(part("object")), part("property")?),
+        "attribute" => (last(part("object")), part("attribute")?),
+        _ => return None,
+    };
+    Some((from, name.to_owned()))
 }
 
 const BUILT_IN: &[&str] = &[
@@ -460,6 +560,19 @@ const COMMON: &[&str] = &[
     "concat",
     "includes",
     "startsWith",
+    "startswith",
+    "endswith",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "ljust",
+    "rjust",
+    "encode",
+    "decode",
+    "upper",
+    "lower",
+    "splitlines",
+    "isdigit",
     "endsWith",
     "forEach",
     "flatMap",
@@ -469,119 +582,276 @@ const COMMON: &[&str] = &[
     "id",
 ];
 
-/// Declarations of what the body calls, when the name leaves little doubt.
-fn calls(base: &Base, subject: &Subject) -> Vec<(String, usize, String)> {
+/// A declaration that the shown one depends on.
+#[derive(Clone)]
+struct Part {
+    path: String,
+    lines: (usize, usize),
+    sign: String,
+    /// The text, when it is short.
+    source: Option<String>,
+    owner: Vec<String>,
+    name: String,
+}
+
+impl Part {
+    fn new(path: &str, text: &str, d: &Decl) -> Self {
+        let from = text[..d.span.start].rfind('\n').map_or(0, |i| i + 1);
+        let small = d.lines.1 - d.lines.0 < SMALL && d.span.len() < 900;
+        Self {
+            path: path.to_owned(),
+            lines: d.lines,
+            sign: signature(text, d),
+            source: small.then(|| text[from..d.span.end].to_owned()),
+            owner: d.path[..d.path.len() - 1].to_vec(),
+            name: d.name().to_owned(),
+        }
+    }
+}
+
+/// Every name a declaration depends on, with what stands before it, and the
+/// names its file imports.
+fn wanted(subject: &Subject) -> (Vec<(String, String)>, HashSet<String>) {
     let d = subject.decl();
-    let file = Path::new(&subject.path);
-    let Some(tree) = parse(file, &subject.text) else {
-        return vec![];
-    };
+    let text = &subject.text;
     let mut wanted: Vec<(String, String)> = vec![];
+    let mut imported = HashSet::new();
+    let Some(tree) = parse(Path::new(&subject.path), text) else {
+        return (wanted, imported);
+    };
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
-        if node.end_byte() <= d.head || node.start_byte() >= d.span.end {
+        if imports(node) {
+            let mut leaves = vec![node];
+            while let Some(n) = leaves.pop() {
+                if n.named_child_count() == 0 {
+                    imported.insert(text[n.byte_range()].to_owned());
+                }
+                leaves.extend(n.named_children(&mut n.walk()));
+            }
             continue;
         }
-        if node.start_byte() >= d.head
-            && let Some((from, name)) = callee(node, &subject.text)
-            && name != d.name()
-            && name.len() > 2
-            && !(if from.is_empty() { BUILT_IN } else { COMMON }).contains(&name)
-            && !wanted.iter().any(|(_, n)| n == name)
-        {
-            wanted.push((from.to_owned(), name.to_owned()));
+        let inside = node.end_byte() > d.span.start && node.start_byte() < d.span.end;
+        if inside && node.start_byte() >= d.span.start && node.start_byte() != d.at {
+            let leaf = matches!(node.kind(), "identifier" | "type_identifier");
+            let of_file = |name: &str| {
+                let mut all = subject.index.decls.iter();
+                all.any(|o| o.path.len() == 1 && o.name() == name && !d.span.contains(&o.at))
+            };
+            let found = match callee(node, text) {
+                Some((from, name)) => {
+                    let list = if from.is_empty() { BUILT_IN } else { COMMON };
+                    (name.len() > 2 && !list.contains(&name.as_str())).then_some((from, name))
+                }
+                None if leaf && of_file(&text[node.byte_range()]) => {
+                    Some((String::new(), text[node.byte_range()].to_owned()))
+                }
+                None => None,
+            };
+            if let Some((from, name)) = found
+                && name != d.name()
+                && !wanted.iter().any(|(_, n)| *n == name)
+            {
+                wanted.push((from, name));
+            }
         }
-        let mut children: Vec<_> = node.named_children(&mut node.walk()).collect();
-        children.reverse();
-        stack.extend(children);
+        // Imports can stand anywhere, but most of the file is of no interest.
+        if inside || node.parent().is_none() || node.kind().contains("import") {
+            let mut children: Vec<_> = node.named_children(&mut node.walk()).collect();
+            children.reverse();
+            stack.extend(children);
+        }
     }
-    type Found = (String, usize, String, Vec<String>);
-    let mut found: HashMap<String, Vec<Found>> = HashMap::new();
-    let add = |found: &mut HashMap<String, Vec<Found>>, path: &str, text: &str, d: &Decl| {
-        let row = (
-            path.to_owned(),
-            d.lines.0,
-            signature(text, d),
-            d.path.clone(),
-        );
-        found.entry(d.name().to_owned()).or_default().push(row);
+    (wanted, imported)
+}
+
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// The name a file is known by: its own, or its folder's.
+fn stem(path: &str) -> &str {
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let stem = file.split('.').next().unwrap_or_default();
+    if matches!(stem, "__init__" | "mod" | "index" | "lib" | "main") {
+        folder(path).rsplit('/').next().unwrap_or_default()
+    } else {
+        stem
+    }
+}
+
+/// What the declarations call, and the constants and types of their own files
+/// that they mention, when the name leaves little doubt about which is meant.
+fn parts(base: &Base, subjects: &[Subject]) -> Vec<Part> {
+    let Some(first) = subjects.first() else {
+        return vec![];
     };
-    for o in subject.index.decls.iter().filter(|o| !o.detail) {
-        if !d.span.contains(&o.at) && wanted.iter().any(|(_, n)| n == o.name()) {
-            add(&mut found, &subject.path, &subject.text, o);
-        }
-    }
-    let lang = Lang::of(file);
+    let lang = Lang::of(Path::new(&first.path));
+    let needs: Vec<_> = subjects.iter().map(wanted).collect();
     // A plain call to a function in the same file needs no search.
-    let near = |(from, name): &&(String, String)| from != "." && found.contains_key(name);
-    let rest = wanted.iter().filter(|w| !near(w));
-    let rest: HashSet<&str> = rest.map(|(_, n)| n.as_str()).collect();
-    let look = |hits: &mut Vec<Found>, rel: &str, text: &str| {
-        let declares = |name: &&str| text.contains(*name) && may_declare(text, name, name);
-        if !rest.iter().any(declares) {
-            return;
+    let mut rest: Vec<&str> = vec![];
+    for (subject, (wanted, _)) in subjects.iter().zip(&needs) {
+        for (from, name) in wanted {
+            let mut all = subject.index.decls.iter();
+            let near = !from.starts_with('.') && all.any(|o| o.name() == name);
+            if !near && !rest.contains(&name.as_str()) {
+                rest.push(name);
+            }
         }
-        let Some(index) = Index::new(Path::new(rel), text, |_| false) else {
-            return;
+    }
+    let mut found: HashMap<String, Vec<Part>> = HashMap::new();
+    if let Ok(any) = aho_corasick::AhoCorasick::new(&rest)
+        && !rest.is_empty()
+    {
+        let look = |hits: &mut Vec<Part>, rel: &str, text: &str| {
+            let near: HashSet<usize> = any
+                .find_overlapping_iter(text)
+                .map(|m| m.pattern().as_usize())
+                .collect();
+            if !near.iter().any(|&i| may_declare(text, rest[i], rest[i])) {
+                return;
+            }
+            if let Some(index) = Index::new(Path::new(rel), text, |_| false) {
+                let named = index.decls.iter().filter(|d| rest.contains(&d.name()));
+                hits.extend(named.map(|d| Part::new(rel, text, d)));
+            }
         };
-        for d in index.decls.iter().filter(|d| rest.contains(d.name())) {
-            let row = (
-                rel.to_owned(),
-                d.lines.0,
-                signature(text, d),
-                d.path.clone(),
-            );
-            hits.push(row);
+        let accepts = |rel: &str| Lang::of(Path::new(rel)) == lang && !is_test(rel);
+        for part in search(&base.root, "", accepts, look)
+            .0
+            .into_iter()
+            .flatten()
+        {
+            found.entry(part.name.clone()).or_default().push(part);
         }
-    };
-    let accepts =
-        |rel: &str| rel != subject.path && Lang::of(Path::new(rel)) == lang && !is_test(rel);
-    let mut parts = vec![];
-    if !rest.is_empty() {
-        parts = search(&base.root, "", accepts, look).0;
     }
-    for row in parts.into_iter().flatten() {
-        let name = row.3.last().cloned().unwrap_or_default();
-        found.entry(name).or_default().push(row);
+    let mut out = vec![];
+    for (subject, (wanted, imported)) in subjects.iter().zip(&needs) {
+        for (from, name) in wanted {
+            let d = subject.decl();
+            // A local variable of another function is no candidate.
+            let near = subject.index.decls.iter().filter(|o| {
+                (!o.detail || o.path.len() == 1) && !d.span.contains(&o.at) && o.name() == name
+            });
+            let mut rows: Vec<Part> = near
+                .map(|o| Part::new(&subject.path, &subject.text, o))
+                .collect();
+            let far = found.get(name).into_iter().flatten();
+            rows.extend(far.filter(|p| p.path != subject.path).cloned());
+            rows = choose(subject, from, imported, name, rows);
+            if rows.len() == 1 {
+                out.extend(rows);
+            }
+        }
     }
+    out
+}
+
+fn choose(
+    subject: &Subject,
+    from: &str,
+    imported: &HashSet<String>,
+    name: &str,
+    mut rows: Vec<Part>,
+) -> Vec<Part> {
+    let lang = Lang::of(Path::new(&subject.path));
     let package = |path: &str| {
         path.split('/')
             .take(2)
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    let mut out = vec![];
-    for (from, name) in &wanted {
-        let Some(rows) = found.get(name) else {
-            continue;
-        };
-        let kind = from.rsplit("::").next().unwrap_or_default();
-        let owner = d.path.iter().rev().nth(1);
-        let tries: [&dyn Fn(&Found) -> bool; 4] = [
-            &|f| kind == "Self" && f.3.iter().rev().nth(1) == owner,
-            &|f| kind.len() > 1 && f.3.iter().rev().nth(1).is_some_and(|o| o == kind),
-            &|f| from != "." && f.0 == subject.path,
-            &|f| from != "." && package(&f.0) == package(&subject.path),
-        ];
-        let some = |test: &dyn Fn(&Found) -> bool| {
-            let hits: Vec<_> = rows.iter().filter(|f| test(f)).collect();
-            (hits.len() == 1).then(|| hits[0])
-        };
-        let one = tries
-            .iter()
-            .find_map(|t| some(t))
-            .or_else(|| some(&|_| true));
-        if let Some((path, line, text, _)) = one {
-            out.push((path.clone(), *line, text.clone()));
+    let near = |f: &Part| package(&f.path) == package(&subject.path);
+    let here = |f: &Part| f.path == subject.path;
+    let own = subject.decl().path.iter().rev().nth(1);
+    let holder = |f: &Part| f.owner.last().cloned().unwrap_or_default();
+    let module = |f: &Part, name: &str| stem(&f.path) == name;
+    if let Some(on) = from.strip_prefix('.') {
+        let mine = |f: &Part| here(f) && f.owner.last() == own;
+        if matches!(on, "self" | "this" | "cls") && rows.iter().any(mine) {
+            rows.retain(mine);
+        } else {
+            let evidence = |f: &Part| match lang {
+                Some(Lang::Go | Lang::Rust) => {
+                    here(f) || near(f) || subject.text.contains(&holder(f))
+                }
+                Some(Lang::Python) => here(f) || subject.text.contains(&holder(f)),
+                _ => alike(on, &holder(f)) || alike(on, stem(&f.path)),
+            };
+            rows.retain(|f| module(f, on) || !f.owner.is_empty() && evidence(f));
         }
+    } else if from.is_empty() {
+        let globs = lang == Some(Lang::Rust) && subject.text.contains("::*");
+        let known = imported.contains(name) || globs;
+        if rows.iter().any(here) {
+            rows.retain(here);
+        } else if lang == Some(Lang::Go) {
+            rows.retain(|f| folder(&f.path) == folder(&subject.path));
+        } else {
+            rows.retain(|f| known && f.owner.is_empty());
+        }
+    } else {
+        let kind = from.rsplit("::").next().unwrap_or_default();
+        rows.retain(|f| match kind {
+            "Self" => f.owner.last() == own,
+            _ => holder(f) == kind || module(f, kind),
+        });
     }
-    out
+    if rows.len() > 1 && rows.iter().any(near) {
+        rows.retain(near);
+    }
+    rows
 }
 
-fn context(out: &mut impl Write, base: &Base, subjects: &[Subject], scope: &Scope) -> Result<bool> {
+fn context(
+    out: &mut impl Write,
+    base: &Base,
+    subjects: &[Subject],
+    scope: &Scope,
+    names: usize,
+) -> Result<bool> {
+    let share = |limit: usize| limit.div_ceil(names.clamp(1, 4));
+    let mut list: Vec<Part> = parts(base, subjects);
+    let mut seen = HashSet::new();
+    list.retain(|p| seen.insert((p.path.clone(), p.lines)));
+    let shown = |p: &Part| {
+        subjects
+            .iter()
+            .any(|s| s.path == p.path && s.decl().lines == p.lines)
+    };
+    list.retain(|p| !shown(p));
+    if !list.is_empty() {
+        emit(out, "it uses:")?;
+        let (mut left, limit) = (share(SOURCE), share(PARTS));
+        for p in list.iter().take(limit) {
+            let place = format!("{}:{}", base.show(&p.path), p.lines.0);
+            let count = p.lines.1 + 1 - p.lines.0;
+            match p.source.as_ref().filter(|_| count <= left && count > 1) {
+                Some(source) => {
+                    left -= count;
+                    emit(out, &format!("  {place}"))?;
+                    for (i, line) in source.lines().enumerate() {
+                        if !emit(out, &format!("{}\t{line}", p.lines.0 + i))? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                None if count == 1 => {
+                    let line = p.source.as_ref().map_or(p.sign.as_str(), |s| s.trim());
+                    emit(out, &format!("  {place} {}", short(line, 170)))?;
+                }
+                None => {
+                    emit(out, &format!("  {place}-{} {}", p.lines.1, p.sign))?;
+                }
+            }
+        }
+        if list.len() > limit {
+            emit(out, &format!("  {} more", list.len() - limit))?;
+        }
+    }
     let (rows, left) = uses(base, subjects, scope);
     let (tests, code): (Vec<_>, Vec<_>) = rows.iter().partition(|u| u.test);
-    for (list, what, limit) in [(code, "used", USES), (tests, "tests", TESTS)] {
+    for (list, what, limit) in [(code, "used", share(USES)), (tests, "tests", share(TESTS))] {
         if list.is_empty() {
             continue;
         }
@@ -609,18 +879,6 @@ fn context(out: &mut impl Write, base: &Base, subjects: &[Subject], scope: &Scop
                     return Ok(false);
                 }
             }
-        }
-    }
-    let mut list: Vec<_> = subjects.iter().flat_map(|s| calls(base, s)).collect();
-    let mut seen = HashSet::new();
-    list.retain(|(path, line, _)| seen.insert((path.clone(), *line)));
-    if !list.is_empty() {
-        emit(out, "calls:")?;
-        for (path, line, text) in list.iter().take(CALLS) {
-            emit(out, &format!("  {}:{line} {text}", base.show(path)))?;
-        }
-        if list.len() > CALLS {
-            emit(out, &format!("  {} more", list.len() - CALLS))?;
         }
     }
     Ok(true)
@@ -653,7 +911,7 @@ pub fn cli(args: &[String]) -> Result<()> {
                 hits.retain(|h| within.as_ref().is_none_or(|f| *f == h.path));
                 ensure!(
                     !hits.is_empty(),
-                    "no declaration of {word}. Try st def '*{}*'",
+                    "no declaration of {word}. Try st find {}",
                     word.rsplit(['.', ':']).next().unwrap_or(word)
                 );
                 // Bodies before signatures, code before tests and stubs.
@@ -705,7 +963,9 @@ pub fn cli(args: &[String]) -> Result<()> {
                         emit(&mut out, &format!("  {row}"))?;
                     }
                 }
-                if !options.source && !context(&mut out, &base, &subjects, &scope)? {
+                if !options.source
+                    && !context(&mut out, &base, &subjects, &scope, options.words.len())?
+                {
                     return Ok(());
                 }
             }
