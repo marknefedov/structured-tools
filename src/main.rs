@@ -27,9 +27,10 @@ const HELP: &str = "st: find, read, trace and rename code by symbol instead of b
 For Go, Rust, TypeScript, JavaScript, Python and any language whose server is installed.
 
   st refs Heap.Delete        every use, as the language server resolves it
-      --calls  --no-tests  --within DIR  --scope (add the enclosing function)
-  st rename Heap.Delete=Remove Queue.pop=take --write        across all files
-      --no-comments (leave comments alone), without --write it only previews
+      -l (path:line only)  --calls  --no-tests  --within DIR
+      --scope (add the enclosing function)
+  st rename Heap.Delete=Remove Queue.pop=take        edits all files, or none
+      --no-comments (leave comments alone)  --dry-run
   st callers Heap.Delete     functions that use it, --depth 3 for their callers
   st def 'Heap.*'            where names are declared
   st read Heap.Delete        whole declarations, without knowing line numbers
@@ -83,7 +84,8 @@ pub struct Options {
     pub no_tests: bool,
     pub calls: bool,
     pub scope: bool,
-    pub write: bool,
+    pub dry_run: bool,
+    pub lines: bool,
     pub no_comments: bool,
     pub warnings: bool,
     pub depth: usize,
@@ -121,9 +123,14 @@ impl Options {
                 Some((flag, value)) => (flag, Some(value.to_owned())),
                 None => (arg.as_str(), None),
             };
+            // Renames always write. Other tools need a flag for that.
+            if matches!(flag, "--write" | "-w" | "--apply") && allowed.contains(&"--dry-run") {
+                continue;
+            }
             // Accept the names other tools use for the same thing.
             let flag = match flag {
-                "-w" | "--apply" => "--write",
+                "-n" | "--preview" => "--dry-run",
+                "-l" => "--lines",
                 "-d" => "--depth",
                 "--exclude-tests" => "--no-tests",
                 "--in" => "--within",
@@ -146,7 +153,8 @@ impl Options {
                 "--no-tests" => out.no_tests = true,
                 "--calls" => out.calls = true,
                 "--scope" => out.scope = true,
-                "--write" => out.write = true,
+                "--dry-run" => out.dry_run = true,
+                "--lines" => out.lines = true,
                 "--no-comments" => out.no_comments = true,
                 _ => out.warnings = true,
             }

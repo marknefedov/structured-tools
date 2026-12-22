@@ -381,9 +381,9 @@ pub fn read(args: &[String]) -> Result<()> {
 pub const REFS: &str = "st refs TARGET... [--calls] [--scope] [--within DIR] [--no-tests]";
 pub fn refs(args: &[String]) -> Result<()> {
     let text = format!(
-        "Print every use of a symbol as path:line:col:text. The project's language server resolves them, so other symbols with the same name are left out.\n{HELP}\n--calls   only direct calls\n--scope   print path:line:col, the enclosing function and the text, separated by tabs\n--within  only uses in this directory\n--no-tests  skip test files\nStandard error reports the totals and accounts for every other match of the word, listing any the server could not see with the reason (build tags, cfg, macros, untyped receivers). When it says nothing is left to check, a text search would add nothing.\nSeveral targets prefix each line with the name and a tab."
+        "Print every use of a symbol as path:line:col:text. The project's language server resolves them, so other symbols with the same name are left out.\n{HELP}\n--calls   only direct calls\n--scope   print path:line:col, the enclosing function and the text, separated by tabs\n--within  only uses in this directory\n--no-tests  skip test files\n-l        print each path:line once, without columns or text\nStandard error reports the totals and accounts for every other match of the word, listing any the server could not see with the reason (build tags, cfg, macros, untyped receivers). When it says nothing is left to check, a text search would add nothing.\nSeveral targets prefix each line with the name and a tab."
     );
-    let flags = ["--calls", "--scope", "--within", "--no-tests"];
+    let flags = ["--calls", "--scope", "--within", "--no-tests", "--lines"];
     let Some(options) = Options::parse(args, REFS, &text, &flags)? else {
         return Ok(());
     };
@@ -405,13 +405,19 @@ pub fn refs(args: &[String]) -> Result<()> {
             }
         };
         let (mut shown, mut files) = (0, HashSet::new());
+        let mut last = None;
         for row in found.rows.iter().filter(|r| r.call || !options.calls) {
             shown += 1;
             files.insert(&row.path);
             let at = format!("{}:{}:{}", s.base.show(&row.path), row.line, row.column + 1);
+            if options.lines && last.replace((&row.path, row.line)) == Some((&row.path, row.line)) {
+                continue;
+            }
             // Generated code can put a whole program on one line.
             let text: String = row.text.chars().take(400).collect();
-            let mut line = if options.scope {
+            let mut line = if options.lines {
+                format!("{}:{}", s.base.show(&row.path), row.line)
+            } else if options.scope {
                 let scope = row.scope.as_ref().map_or("-", |t| &t.label);
                 format!("{at}\t{scope}\t{}", text.trim())
             } else {

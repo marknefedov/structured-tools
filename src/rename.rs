@@ -7,10 +7,10 @@ use crate::target::{Target, find, targets};
 use crate::{Options, Result};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "st rename OLD=NEW... [FILE OLD=NEW...] [--write] [--no-comments]";
+pub const USAGE: &str = "st rename OLD=NEW... [FILE OLD=NEW...] [--dry-run] [--no-comments]";
 
 struct Edit {
     start: usize,
@@ -245,7 +245,7 @@ fn job(
     let audit = s.audit(&target, &known(&plan), |_| true)?;
     let edits: usize = plan.changes.iter().map(|c| c.edits.len()).sum();
     let mut out = io::stdout().lock();
-    if options.write {
+    if !options.dry_run {
         write(&s.base.root, &plan)?;
     } else {
         for change in &plan.changes {
@@ -265,10 +265,10 @@ fn job(
         target.label,
         s1(edits),
         s1(files),
-        if options.write {
-            ""
+        if options.dry_run {
+            ". Nothing written"
         } else {
-            ". Nothing written, add --write"
+            ""
         }
     )];
     for (from, to) in &plan.moves {
@@ -285,10 +285,11 @@ fn job(
         lines.extend(audit.report(target.name(), |p| s.base.show(p)));
     }
     for line in lines {
-        if options.write {
-            writeln!(out, "{line}")?;
-        } else {
+        if options.dry_run {
             eprintln!("{line}");
+        } else {
+            // The files are written, so a closed pipe must not stop the next pair.
+            crate::query::emit(&mut out, &line)?;
         }
     }
     Ok(())
@@ -296,10 +297,10 @@ fn job(
 
 pub fn cli(args: &[String]) -> Result<()> {
     let text = format!(
-        "Rename declarations and every reference across files with the project's language server. OLD is a name such as Heap.Delete, looked up in the whole repository, or path:line:col. A FILE applies to the pairs after it.\n  st rename Heap.Delete=Remove Queue.pop=take src/base.ts _add=_track --write\nWithout --write it prints the lines it would edit. In a Git checkout go straight to --write and read git diff.\nIt also accounts for every other match of the old name and lists any the server could not see, with the reason. --no-comments leaves comments alone.\n{}",
+        "Rename declarations and every reference across files with the project's language server. OLD is a name such as Heap.Delete, looked up in the whole repository, or path:line:col. A FILE applies to the pairs after it.\n  st rename Heap.Delete=Remove Queue.pop=take src/base.ts _add=_track\nAll files are written, or none. --dry-run only prints the lines it would edit.\nIt also accounts for every other match of the old name and lists any the server could not see, with the reason. --no-comments leaves comments alone.\n{}",
         "OLD NEW works for a single rename."
     );
-    let Some(options) = Options::parse(args, USAGE, &text, &["--write", "--no-comments"])? else {
+    let Some(options) = Options::parse(args, USAGE, &text, &["--dry-run", "--no-comments"])? else {
         return Ok(());
     };
     let list = jobs(&options.words)?;
@@ -314,7 +315,7 @@ pub fn cli(args: &[String]) -> Result<()> {
     }
     for (i, one) in list.iter().enumerate() {
         job(&mut session, *one, &options).map_err(|e| {
-            let done = if options.write && i > 0 {
+            let done = if !options.dry_run && i > 0 {
                 format!(" ({i} already written)")
             } else {
                 String::new()

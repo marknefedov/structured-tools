@@ -1,6 +1,6 @@
 //! Type-check an edit without building the project: the changed files, plus
 //! the files that use a declaration whose signature changed.
-use crate::index::{Index, Lang, place};
+use crate::index::{Decl, Index, Lang, place};
 use crate::lsp::{Encoding, items, position};
 use crate::query::Session;
 use crate::scan;
@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 pub const USAGE: &str = "st check [FILE...] [--warnings]";
 // One wrong signature repeats the same message at every caller.
 const ROWS: usize = 100;
-const DEPENDENTS: usize = 100;
+const DEPENDENTS: usize = 400;
 const NAMES: usize = 24;
 
 fn git(root: &Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -42,12 +42,41 @@ struct Altered {
     at: Option<(usize, usize)>,
 }
 
+fn holds_members(keyword: &str) -> bool {
+    [
+        "class",
+        "struct",
+        "enum",
+        "union",
+        "trait",
+        "impl",
+        "interface",
+        "type",
+        "mod",
+        "module",
+        "namespace",
+    ]
+    .contains(&keyword.split('<').next().unwrap_or_default())
+}
+
 fn altered(path: &str, before: &str, after: &str) -> Vec<Altered> {
     type Headers = BTreeMap<String, (Vec<String>, (usize, usize))>;
     let headers = |text: &str| {
         let mut out = Headers::new();
         let index = Index::new(Path::new(path), text, |_| true);
-        for d in index.iter().flat_map(|i| &i.decls) {
+        let decls = || index.iter().flat_map(|i| &i.decls);
+        let functions: BTreeSet<_> = decls()
+            .filter(|d| {
+                !d.detail
+                    && !text[d.span.start..d.at]
+                        .split_whitespace()
+                        .any(holds_members)
+            })
+            .map(|d| &d.path[..])
+            .collect();
+        // Nothing outside a function can use what it declares inside.
+        let local = |d: &Decl| (1..d.path.len()).any(|n| functions.contains(&d.path[..n]));
+        for d in decls().filter(|d| !local(d)) {
             let head = text[d.span.start..d.head.max(d.span.start)].split_whitespace();
             let (line, _, column) = place(text, d.at);
             out.entry(d.label())
@@ -77,24 +106,26 @@ fn mentions(
     lang: Lang,
     names: &BTreeSet<&str>,
     changed: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
     for name in names.iter().take(NAMES) {
         let word = |c: char| lang.word(c);
         let (parts, _) = scan::search(
             root,
             name,
             |rel| Lang::of(Path::new(rel)) == Some(lang) && !changed.contains(rel),
-            |hits: &mut Vec<String>, rel, text| {
-                let whole = text.match_indices(name).any(|(i, _)| {
-                    !text[..i].ends_with(word) && !text[i + name.len()..].starts_with(word)
+            |hits: &mut Vec<(String, bool)>, rel, text| {
+                let places = text.match_indices(name).filter(|(i, _)| {
+                    !text[..*i].ends_with(word) && !text[i + name.len()..].starts_with(word)
                 });
-                if whole {
-                    hits.push(rel.to_owned());
-                }
+                // Comments and other declarations rarely follow a dot.
+                let used = places.map(|(i, _)| text[..i].ends_with(['.', ':'])).max();
+                hits.extend(used.map(|used| (rel.to_owned(), used)));
             },
         );
-        out.extend(parts.into_iter().flatten());
+        for (path, used) in parts.into_iter().flatten() {
+            *out.entry(path).or_default() |= used;
+        }
     }
     out
 }
@@ -151,14 +182,22 @@ pub fn cli(args: &[String]) -> Result<()> {
             extra.extend(found.rows.into_iter().map(|r| r.path));
         }
     }
+    let mut mentioned = BTreeMap::new();
     for lang in Lang::ALL {
         let names: BTreeSet<_> = gone
             .iter()
             .filter(|(l, _)| *l == lang)
             .filter_map(|(_, label)| label.rsplit('.').next())
             .collect();
-        extra.extend(mentions(&root, lang, &names, &changed));
+        mentioned.extend(mentions(&root, lang, &names, &changed));
     }
+    // Known users first, then likely ones, then any other mention.
+    let doubt = |path: &String| match mentioned.get(path) {
+        None => 0,
+        Some(true) => 1,
+        Some(false) => 2,
+    };
+    let extra: BTreeSet<_> = extra.into_iter().chain(mentioned.keys().cloned()).collect();
     let mut extra: Vec<_> = extra.into_iter().filter(|p| !changed.contains(p)).collect();
     // Files next to an edit are the most likely to be affected.
     let near = |path: &str| {
@@ -168,7 +207,7 @@ pub fn cli(args: &[String]) -> Result<()> {
         };
         std::cmp::Reverse(changed.iter().map(shared).max().unwrap_or(0))
     };
-    extra.sort_by_cached_key(|p| near(p));
+    extra.sort_by_cached_key(|p| (doubt(p), near(p)));
     let left = extra.len().saturating_sub(DEPENDENTS);
     extra.truncate(DEPENDENTS);
     let list: Vec<_> = changed
@@ -178,14 +217,23 @@ pub fn cli(args: &[String]) -> Result<()> {
         .cloned()
         .collect();
     let files: Vec<_> = list.iter().map(|p| root.join(p)).collect();
-    let data = s.client.diagnostics(&files)?;
-    let (mut errors, mut failed, mut printed) = (0, 0, 0);
+    let own = files.len() - extra.len();
+    let data = s.client.diagnostics(&files, own)?;
+    let (mut errors, mut failed, mut printed, mut late, mut apart) = (0, 0, 0, 0, 0);
     let mut out = std::io::stdout().lock();
     for (path, file) in list.iter().zip(&files) {
         let report = &data[file.to_string_lossy().as_ref()];
         if let Some(why) = report["error"].as_str() {
             eprintln!("{}: not checked: {why}", s.base.show(path));
             failed += 1;
+            continue;
+        }
+        if report["late"] == true {
+            late += 1;
+            continue;
+        }
+        if report["rows"].is_null() {
+            apart += 1;
             continue;
         }
         let encoding = Encoding::parse(report["encoding"].as_str().unwrap_or_default());
@@ -213,15 +261,14 @@ pub fn cli(args: &[String]) -> Result<()> {
         }
     }
     let s1 = |n: usize| if n == 1 { "" } else { "s" };
-    let own = list.len() - extra.len();
     let mut note = format!("checked {own} changed file{}", s1(own));
     if !shown.is_empty() {
         let few: Vec<_> = shown.iter().take(8).map(String::as_str).collect();
         let more = if shown.len() > 8 { ", ..." } else { "" };
         note += &format!(
             " and {} other file{} using {}{more}",
-            extra.len(),
-            s1(extra.len()),
+            extra.len() - apart,
+            s1(extra.len() - apart),
             few.join(", ")
         );
     }
@@ -232,7 +279,16 @@ pub fn cli(args: &[String]) -> Result<()> {
     if left > 0 {
         note += &format!(". {left} more files use them, run the project's build");
     }
+    if late > 0 {
+        note += &format!(
+            ". {late} of these not reached in time. Run st check again or the project's build"
+        );
+    }
     eprintln!("{note}");
+    ensure!(
+        failed + late == 0 || errors > 0,
+        "some files were not checked"
+    );
     ensure!(failed == 0, "{failed} file{} not checked", s1(failed));
     if errors > 0 {
         std::process::exit(1);
@@ -256,6 +312,20 @@ fn signatures_that_callers_notice() {
         ]
     );
     assert!(altered("a.go", before, &before.replace("func B()", "func  B()")).is_empty());
+    let nested =
+        "class A { m() { const f = () => 1; } g = () => 1; }\nnamespace N { export const h = 1; }";
+    let rows = altered("a.ts", nested, &nested.replace('1', "2"));
+    let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
+    assert!(!labels.contains(&"A.m.f"), "{labels:?}");
+    assert!(labels.contains(&"N.h"), "{labels:?}");
+    let old = "impl<T> S<T> { fn go(&self) { fn inner() {} } }";
+    let rows = altered(
+        "a.rs",
+        old,
+        "impl<T> S<T> { fn go(&mut self) { fn inner(x: u8) {} } }",
+    );
+    let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["S.go"]);
     let grown = altered(
         "a.rs",
         "struct S { a: u8 }\nfn f() { 1 }",

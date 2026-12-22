@@ -255,8 +255,8 @@ impl Client {
         Ok(places(&reply))
     }
 
-    pub fn diagnostics(&mut self, files: &[PathBuf]) -> Result<Value> {
-        self.call(json!({"op":"diagnostics","files":files}))
+    pub fn diagnostics(&mut self, files: &[PathBuf], own: usize) -> Result<Value> {
+        self.call(json!({"op":"diagnostics","files":files,"own":own}))
     }
 
     pub fn control(&mut self, op: &str) -> Result<Option<Value>> {
@@ -369,18 +369,37 @@ impl Daemon {
                         return Err(Failure::Busy(what));
                     }
                 }
-                for file in crate::lsp::items(&call["files"]) {
-                    let name = file.as_str().unwrap_or_default();
+                let mut groups = vec![];
+                let own = call["own"].as_u64().unwrap_or(0) as usize;
+                for (i, name) in crate::lsp::items(&call["files"]).iter().enumerate() {
+                    let name = name.as_str().unwrap_or_default();
                     let path = Path::new(name);
-                    let rows = self
-                        .server(path)
-                        .map_err(Failure::from)
-                        .and_then(|s| Ok((s.diagnostics(path, deadline)?, s.encoding())));
-                    out[name] = match rows {
-                        Ok((rows, encoding)) => json!({"rows":rows,"encoding":encoding.name()}),
-                        Err(Failure::Busy(what)) => return Err(Failure::Busy(what)),
-                        Err(Failure::Failed(why)) => json!({"error":why}),
-                    };
+                    match self.server(path) {
+                        Err(why) => out[name] = json!({"error":why.to_string()}),
+                        Ok(server) => {
+                            let same = |g: &&mut (Arc<Server>, Vec<&Path>, usize)| {
+                                Arc::ptr_eq(&g.0, &server)
+                            };
+                            match groups.iter_mut().find(same) {
+                                Some(group) => {
+                                    group.1.push(path);
+                                    group.2 += usize::from(i < own);
+                                }
+                                None => groups.push((server, vec![path], usize::from(i < own))),
+                            }
+                        }
+                    }
+                }
+                for (server, paths, own) in groups {
+                    let encoding = server.encoding().name();
+                    let reports = server.diagnostics(&paths, own, deadline);
+                    for (path, report) in paths.iter().zip(reports) {
+                        out[path.to_string_lossy().as_ref()] = match report {
+                            Ok(rows) => json!({"rows":rows,"encoding":encoding}),
+                            Err(Failure::Busy(_)) => json!({"late":true}),
+                            Err(Failure::Failed(why)) => json!({"error":why}),
+                        };
+                    }
                 }
                 Ok(out)
             }

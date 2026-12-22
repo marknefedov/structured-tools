@@ -399,6 +399,8 @@ fn refs_and_pipes() {
     has(&refs.out, &format!("app.py:6:{column}:"));
     has(&refs.err, "3 uses in 3 files");
     has(&refs.err, "Nothing left to check by hand");
+    let short = r.ok(&["refs", "Heap.push", "-l"]).out;
+    assert_eq!(short, "app.py:6\nlib/heap.py:6\ntest_app.py:5\n");
     lines(&r.ok(&["refs", "Heap.push", "--no-tests"]).out, 2);
     lines(&r.ok(&["refs", "Heap.push", "--within", "lib"]).out, 1);
     let found = r.ok(&["def", "Heap.push"]).out;
@@ -454,16 +456,10 @@ fn callers() {
 fn rename_many() {
     let r = Repo::new(FILES);
     let before = r.text("app.py");
-    let dry = r.ok(&["rename", "Heap.push=add", "make=build"]);
+    let dry = r.ok(&["rename", "Heap.push=add", "make=build", "--dry-run"]);
     assert_eq!(r.text("app.py"), before);
     has(&dry.out, "app.py");
-    let done = r.ok(&[
-        "rename",
-        "Heap.push=add",
-        "make=build",
-        "--write",
-        "--no-comments",
-    ]);
+    let done = r.ok(&["rename", "Heap.push=add", "make=build", "--no-comments"]);
     has(&(done.out + &done.err), "Nothing left to check by hand");
     let app = r.text("app.py");
     has(&app, "import build");
@@ -482,10 +478,10 @@ fn rename_is_all_or_nothing() {
     let r = Repo::new(FILES);
     let texts = || FILES.iter().map(|(p, _)| r.text(p)).collect::<Vec<_>>();
     let before = texts();
-    let one = r.st(&["rename", "Heap.push=add", "absent=x", "--write"]);
+    let one = r.st(&["rename", "Heap.push=add", "absent=x"]);
     assert_ne!(one.code, 0);
     has(&one.err, "absent");
-    let odd = r.st(&["rename", "Heap.push=not valid", "--write"]);
+    let odd = r.st(&["rename", "Heap.push=not valid"]);
     assert_ne!(odd.code, 0);
     assert_eq!(texts(), before);
 }
@@ -500,7 +496,7 @@ fn ambiguous_names() {
     assert_ne!(refs.code, 0);
     has(&refs.err, "a.py:2:9");
     has(&refs.err, "b.py:2:9");
-    assert_ne!(r.st(&["rename", "go=run", "--write"]).code, 0);
+    assert_ne!(r.st(&["rename", "go=run"]).code, 0);
     assert_eq!(r.text("a.py"), twice[0].1);
     r.ok(&["refs", "A.go"]);
 }

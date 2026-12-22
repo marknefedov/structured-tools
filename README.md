@@ -8,7 +8,7 @@
 
 ```
 st refs Heap.Delete        every use, as the language server resolves it
-st rename Heap.Delete=Remove Queue.pop=take --write        across all files
+st rename Heap.Delete=Remove Queue.pop=take        edits all files, or none
 st callers Heap.Delete     functions that use it, --depth 3 for their callers
 st def 'Heap.*'            where names are declared
 st read Heap.Delete        whole declarations, without knowing line numbers
@@ -25,10 +25,10 @@ rg --vimgrep 'func New' | st refs - --calls --no-tests | cut -d: -f1 | sort | un
 
 ## Tell your agent
 
-One line in `AGENTS.md` or `CLAUDE.md`, or wherever you list installed programs, is enough:
+Put this in `AGENTS.md` or `CLAUDE.md`, or wherever you list installed programs. It has the syntax, so the model does not need to look up the help first:
 
 ```
-st finds every use of a symbol, renames it, reads it and type-checks edits: st refs Type.method, st rename Type.method=new --write. See st --help.
+st: finds and renames code by symbol, using the language server. `st refs Type.method` prints every use as path:line:col:text, or path:line with -l. `st rename Type.method=new` edits every file. Both list whatever they could not resolve after a `?`, so no text search is needed to confirm. A symbol can also be path:line.
 ```
 
 ## What `refs` and `rename` tell you
@@ -73,7 +73,7 @@ Set `ST_TIMEOUT` (seconds, default 100) if a first query needs longer, and `ST_I
 ## Limits
 
 - Uses inside `macro_rules!` bodies, inactive `cfg` or build tags, and untyped values are reported, not resolved.
-- `st check` covers at most 100 dependent files and prints at most 100 lines, and rust-analyzer reports fewer errors than `cargo check`. Run the project's own build and tests before you finish.
+- `st check` covers at most 400 dependent files and prints at most 100 lines, and rust-analyzer reports fewer errors than `cargo check`. Run the project's own build and tests before you finish.
 
 ## License
 

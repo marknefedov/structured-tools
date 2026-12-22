@@ -227,6 +227,13 @@ fn outside(mut node: Node<'_>) -> bool {
             {
                 return true;
             }
+            "statement_block"
+                if parent
+                    .parent()
+                    .is_some_and(|m| matches!(m.kind(), "internal_module" | "module")) =>
+            {
+                return true;
+            }
             "block" | "statement_block" => return false,
             _ => node = parent,
         }

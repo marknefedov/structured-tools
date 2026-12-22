@@ -1,5 +1,5 @@
 //! One language server process and what it knows about the files on disk.
-use crate::lsp::{Encoding, frame, message, path, read_frame, uri};
+use crate::lsp::{Encoding, frame, items, message, path, read_frame, uri};
 use crate::registry::Resolved;
 use crate::{Error, Result};
 use process_wrap::std::{ChildWrapper, CommandWrap};
@@ -15,8 +15,21 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const OPEN: usize = 48;
+const BATCH: usize = 40;
+const TSSERVER: &str = "typescript.tsserverRequest";
+const QUIET: Duration = Duration::from_millis(1200);
+
+/// How a server reports errors.
+enum Way {
+    /// It answers a request for one file.
+    Pull,
+    /// It sends them by itself after a file is opened.
+    Push,
+    TypeScript,
+}
 
 /// Why a query has no answer yet.
+#[derive(Clone)]
 pub enum Failure {
     /// Still loading or indexing. Asking again later can succeed.
     Busy(String),
@@ -75,7 +88,7 @@ fn initialize(place: &Resolved, folder: &Value) -> Value {
             "window":{"workDoneProgress":true},
             "experimental":{"serverStatusNotification":true},
             "workspace":{"configuration":true,"workspaceFolders":true,
-                "didChangeWatchedFiles":{"dynamicRegistration":true},
+                "didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true},
                 "workspaceEdit":{"documentChanges":true,"resourceOperations":["rename"]}},
             "textDocument":{"synchronization":{},"references":{},"rename":{},
                 "definition":{"linkSupport":true},"implementation":{"linkSupport":true},
@@ -394,60 +407,127 @@ impl Server {
         }
     }
 
-    /// Diagnostics for one file, pulled when possible.
-    pub fn diagnostics(&self, file: &Path, deadline: Instant) -> Answer<Value> {
-        self.ready(deadline)?;
-        let pull = {
+    /// The errors and warnings of each file, or why there are none. The first
+    /// `own` files decide which projects are loaded. The answer is null for a
+    /// later file outside them.
+    pub fn diagnostics(
+        &self,
+        files: &[&Path],
+        own: usize,
+        deadline: Instant,
+    ) -> Vec<Answer<Value>> {
+        let way = self.ready(deadline).map(|()| {
             let state = self.shared.lock();
-            let provider = state
-                .capabilities
-                .as_ref()
-                .map(|c| &c["diagnosticProvider"]);
-            provider.is_some_and(|p| p.is_object() || *p == true)
-        };
-        if pull {
-            if self.place.spec.opens {
-                self.open(file)?;
+            let abilities = state.capabilities.as_ref();
+            let provider = abilities.map(|c| &c["diagnosticProvider"]);
+            let commands = abilities.map(|c| items(&c["executeCommandProvider"]["commands"]));
+            if commands.is_some_and(|c| c.iter().any(|c| c == TSSERVER)) {
+                Way::TypeScript
+            } else if provider.is_some_and(|p| p.is_object() || *p == true) {
+                Way::Pull
+            } else {
+                Way::Push
             }
-            let params = json!({"textDocument":{"uri":uri(file)}});
-            let report = self.request("textDocument/diagnostic", &params, deadline)?;
-            return Ok(report.get("items").cloned().unwrap_or(json!([])));
+        });
+        match way {
+            Err(why) => files.iter().map(|_| Err(why.clone())).collect(),
+            Ok(Way::Pull) => files.iter().map(|file| self.pull(file, deadline)).collect(),
+            Ok(Way::Push) => files
+                .chunks(BATCH)
+                .flat_map(|batch| self.pushed(batch, deadline))
+                .collect(),
+            Ok(Way::TypeScript) => {
+                let (own, rest) = files.split_at(own.min(files.len()));
+                let mut out = vec![];
+                for file in own {
+                    let opened = self.open(file).map_err(Failure::from);
+                    out.push(opened.and_then(|()| self.typescript(file, deadline)));
+                }
+                for file in rest {
+                    out.push(match self.typescript(file, deadline) {
+                        Err(Failure::Failed(why)) if why.contains("No Project") => Ok(Value::Null),
+                        answer => answer,
+                    });
+                }
+                out
+            }
         }
+    }
+
+    // Reports from typescript-language-server arrive in parts with nothing to
+    // mark the last one, so ask the compiler behind it.
+    fn typescript(&self, file: &Path, deadline: Instant) -> Answer<Value> {
+        let mut out = vec![];
+        for request in ["syntacticDiagnosticsSync", "semanticDiagnosticsSync"] {
+            let params = json!({"command":TSSERVER,"arguments":[request,
+                {"file":file,"includeLinePosition":true}]});
+            let reply = self.request("workspace/executeCommand", &params, deadline)?;
+            for row in items(&reply["body"]) {
+                let place = |at: &Value| {
+                    let zero = |n: &Value| n.as_u64().unwrap_or(1).saturating_sub(1);
+                    json!({"line":zero(&at["line"]),"character":zero(&at["offset"])})
+                };
+                let severity = match row["category"].as_str() {
+                    Some("error") => 1,
+                    Some("warning") => 2,
+                    _ => 4,
+                };
+                out.push(
+                    json!({"severity":severity,"message":row["message"],"range":{
+                    "start":place(&row["startLocation"]),"end":place(&row["endLocation"])}}),
+                );
+            }
+        }
+        Ok(json!(out))
+    }
+
+    fn pull(&self, file: &Path, deadline: Instant) -> Answer<Value> {
+        if self.place.spec.opens {
+            self.open(file)?;
+        }
+        let params = json!({"textDocument":{"uri":uri(file)}});
+        let report = self.request("textDocument/diagnostic", &params, deadline)?;
+        Ok(report.get("items").cloned().unwrap_or(json!([])))
+    }
+
+    // Some servers only send reports by themselves after a file is opened, and
+    // never say which is the last. Syntax errors often come first and types
+    // later, so open several files and wait until nothing more arrives.
+    fn pushed(&self, files: &[&Path], deadline: Instant) -> Vec<Answer<Value>> {
         let since = Instant::now();
-        let open = |d: &Document| d.path == file;
-        let known = self.documents.lock().unwrap().iter().any(open);
-        self.open(file)?;
-        // Syntax errors often arrive first and types later. Take the last
-        // report once the server has been quiet about this file for a while.
+        let opened: Vec<_> = files.iter().map(|file| self.open(file)).collect();
         let mut state = self.shared.lock();
-        loop {
+        let late = loop {
             if let Some(why) = &state.dead {
-                return Err(Failure::Failed(why.clone()));
+                let why = Failure::Failed(why.clone());
+                return files.iter().map(|_| Err(why.clone())).collect();
             }
             let now = Instant::now();
-            let report = state.diagnostics.get(file).cloned();
-            let settled = report.as_ref().map(|(at, rows)| {
-                let empty = rows.as_array().is_some_and(Vec::is_empty);
-                *at.max(&since) + Duration::from_millis(if empty { 1200 } else { 400 })
-            });
-            if let (Some((_, rows)), Some(settled)) = (report, settled)
-                && now >= settled
-            {
-                return Ok(rows);
+            let reports = || files.iter().map(|file| state.diagnostics.get(*file));
+            let last = reports().flatten().map(|(at, _)| *at).max();
+            let quiet = last.unwrap_or(since).max(since) + QUIET;
+            let all = reports()
+                .zip(&opened)
+                .all(|(r, open)| r.is_some() || open.is_err());
+            if all && now >= quiet {
+                break false;
             }
             if now >= deadline {
-                return if known {
-                    Ok(json!([]))
-                } else {
-                    Err(Failure::Busy("type checking".into()))
-                };
+                break true;
             }
-            let until = settled.unwrap_or(deadline).min(deadline);
-            let wait = until
-                .saturating_duration_since(now)
-                .max(Duration::from_millis(5));
+            let until = if all { quiet } else { deadline };
+            let wait = until.min(deadline).saturating_duration_since(now);
+            let wait = wait.max(Duration::from_millis(5));
             state = self.shared.changed.wait_timeout(state, wait).unwrap().0;
-        }
+        };
+        let rows = files.iter().zip(opened).map(|(file, open)| {
+            open?;
+            match state.diagnostics.get(*file) {
+                Some((_, rows)) if !late => Ok(rows.clone()),
+                _ => Err(Failure::Busy("type checking".into())),
+            }
+        });
+        rows.collect()
     }
 
     pub fn stop(&self) {
