@@ -9,7 +9,7 @@ would happen if the model actually used the program.
 [All attempts](runs.csv) · [Command audit](commands.csv) ·
 [Baseline published before the optional arm](baseline.csv) ·
 [Design and grading](../README.md) · [Call patterns](actions.md) ·
-[Python checks](review.md) · [TypeScript checks](typescript.md)
+[Python checks](review.md) · [TypeScript checks](typescript.md) · [Show review](show.md)
 
 ## Comparison
 
