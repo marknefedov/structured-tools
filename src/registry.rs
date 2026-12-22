@@ -1,6 +1,6 @@
 //! Which language server handles a file, and where to find it.
 use crate::Result;
-use crate::lsp::{plain, relative};
+use crate::lsp::{plain, real, relative};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -283,11 +283,14 @@ impl Registry {
         let found = if raw.is_absolute() {
             raw.is_file().then(|| raw.to_owned())
         } else {
-            // A repository must not choose the program that inspects it.
-            let outside = |p: &PathBuf| !p.starts_with(root);
-            self.dirs
-                .iter()
-                .find_map(|dir| executable(dir, &spec.command[0]).filter(outside))
+            // A repository must not choose the program that inspects it, also
+            // when PATH reaches it through a link, such as /tmp on macOS.
+            let outside = |dir: &Path| {
+                !dir.starts_with(root) && !real(dir).is_ok_and(|d| d.starts_with(root))
+            };
+            self.dirs.iter().find_map(|dir| {
+                executable(dir, &spec.command[0]).filter(|p| p.parent().is_some_and(outside))
+            })
         }?;
         let native = spec.command.get(1).is_some_and(|a| a == "--lsp");
         (spec.name != "tsc" || !native || native_typescript(&found)).then_some(found)
@@ -357,7 +360,7 @@ mod tests {
         let dir = env::temp_dir().join(format!("st-registry-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        crate::lsp::real(&dir).unwrap()
+        real(&dir).unwrap()
     }
     fn put(path: PathBuf, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();

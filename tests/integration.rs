@@ -622,7 +622,14 @@ fn servers_inside_the_repository() {
         let mode = fs::Permissions::from_mode(0o755);
         fs::set_permissions(r.root.join(path), mode).unwrap();
     }
-    let path = format!("{}:/usr/bin:/bin", r.root.join("bin").display());
+    // A link to the repository must not help either.
+    let link = r.dir.join("link");
+    std::os::unix::fs::symlink(&r.root, &link).unwrap();
+    let path = format!(
+        "{0}/bin:{1}/bin:/usr/bin:/bin",
+        r.root.display(),
+        link.display()
+    );
     let extra = [
         ("PATH", path.as_str()),
         ("ST_CONFIG", "/nonexistent"),
