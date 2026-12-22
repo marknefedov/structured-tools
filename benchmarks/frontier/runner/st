@@ -1,0 +1,11 @@
+#!/usr/bin/python3 -IS
+"""Record real process invocations independently from model output."""
+import json
+import os
+import sys
+import time
+
+entry = json.dumps({"time_ns": time.time_ns(), "argv": sys.argv[1:]})
+with open("/calls.jsonl", "a") as log:
+    log.write(entry + "\n")
+os.execv("/libexec/st", ["st", *sys.argv[1:]])
