@@ -2,7 +2,7 @@
 
 `st` finds, reads, traces and renames code by symbol instead of by text. It is a command-line tool for coding agents and works from bash or any language that can run a program.
 
-> **Work in progress.** This branch is a rewrite of version 0.3.0 with no compatibility. `docs/benchmarks.md` and `benchmarks/` still describe the old tool. It has not been shown to improve a model's results yet. See [issue #32](https://github.com/marknefedov/structured-tools/issues/32).
+> **Work in progress.** This branch is a rewrite of version 0.3.0 with no compatibility. `benchmarks/` still holds the material for the old tool. In [24 trials](docs/benchmarks.md) Claude Opus 5.6 used `st` without being told to, but did not do measurably better with it. See [issue #32](https://github.com/marknefedov/structured-tools/issues/32).
 
 ## Commands
 
