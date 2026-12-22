@@ -124,6 +124,12 @@ impl Audit {
         self.other += before - self.sites.len();
     }
 
+    /// How many places are left to check by hand, counting an unfinished
+    /// search as one.
+    pub fn open(&self) -> usize {
+        self.sites.len() + self.unverified + usize::from(self.partial)
+    }
+
     /// Say what was found and whether anything is left to check by hand.
     pub fn report(&self, name: &str, show: impl Fn(&str) -> String) -> Vec<String> {
         let mut parts = vec![];

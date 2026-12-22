@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const NODES: usize = 400;
@@ -297,9 +298,16 @@ pub fn def(args: &[String]) -> Result<()> {
 pub const REFS: &str = "st refs TARGET... [--calls] [--scope] [--within DIR] [--no-tests]";
 pub fn refs(args: &[String]) -> Result<()> {
     let text = format!(
-        "Print every use of a symbol as path:line:col:text. The project's language server resolves them, so other symbols with the same name are left out.\n{HELP}\n--calls   only direct calls\n--scope   print path:line:col, the enclosing function and the text, separated by tabs\n--within  only uses in this directory\n--no-tests  skip test files\n-l        print each path:line once, without columns or text\nStandard error reports the totals and accounts for every other match of the word, listing any the server could not see with the reason (build tags, cfg, macros, untyped receivers). When it says nothing is left to check, a text search would add nothing.\nSeveral targets prefix each line with the name and a tab."
+        "Print every use of a symbol as path:line:col:text. The project's language server resolves them, so other symbols with the same name are left out.\n{HELP}\n--calls   only direct calls\n--scope   print path:line:col, the enclosing function and the text, separated by tabs\n--within  only uses in this directory\n--no-tests  skip test files\n-l        print each path:line once, without columns or text\n--strict  exit with status 3 if places are left to check by hand\nStandard error reports the totals and accounts for every other match of the word, listing any the server could not see with the reason (build tags, cfg, macros, untyped receivers). When it says nothing is left to check, a text search would add nothing.\nSeveral targets prefix each line with the name and a tab."
     );
-    let flags = ["--calls", "--scope", "--within", "--no-tests", "--lines"];
+    let flags = [
+        "--calls",
+        "--scope",
+        "--within",
+        "--no-tests",
+        "--lines",
+        "--strict",
+    ];
     let Some(options) = Options::parse(args, REFS, &text, &flags)? else {
         return Ok(());
     };
@@ -366,6 +374,9 @@ pub fn refs(args: &[String]) -> Result<()> {
         }
         eprintln!("{head}");
         if let Some(audit) = found.audit {
+            if options.strict {
+                crate::LEFT.fetch_add(audit.open(), Ordering::Relaxed);
+            }
             for line in audit.report(target.name(), |p| s.base.show(p)) {
                 eprintln!("{line}");
             }

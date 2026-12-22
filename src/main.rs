@@ -22,6 +22,7 @@ mod show;
 mod target;
 
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use target::{Base, Scope};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -52,8 +53,15 @@ find, show and def read the files and answer in seconds. The others ask the lang
 which can take a minute or more to load in a large repository the first time.
 refs and rename also explain every other match of the same word. Either nothing
 is left to check, so a text search would add nothing, or each open line is
-listed after a ? with the reason.
+listed after a ? with the reason. With --strict they exit with status 3 if
+any line is open.
 Other commands: st status, st stop.";
+
+/// Exit status of --strict when places are left to check by hand.
+const OPEN: u8 = 3;
+
+/// Places that a command left to check by hand.
+pub static LEFT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug)]
 pub struct Error(String);
@@ -98,6 +106,7 @@ pub struct Options {
     pub numbers: bool,
     pub no_comments: bool,
     pub warnings: bool,
+    pub strict: bool,
     pub depth: usize,
 }
 
@@ -169,6 +178,7 @@ impl Options {
                 "--lines" => out.lines = true,
                 "--source" => out.source = true,
                 "--numbers" => out.numbers = true,
+                "--strict" => out.strict = true,
                 "--no-comments" => out.no_comments = true,
                 _ => out.warnings = true,
             }
@@ -244,6 +254,7 @@ fn main() -> ExitCode {
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     match run(&args) {
+        Ok(()) if LEFT.load(Ordering::Relaxed) > 0 => ExitCode::from(OPEN),
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("st: {e}");

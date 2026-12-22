@@ -480,6 +480,13 @@ fn names_in_strings() {
     has(&err, "2 to check by hand");
     has(&err, "test_more.py:2 [named in a string]");
     has(&err, "test_more.py:3 [named in a string]");
+    // Scripts can tell a finished job from one with places left.
+    assert_eq!(r.st(&["refs", "--strict", "Heap.push"]).code, 3);
+    let done = r.st(&["rename", "--strict", "Heap.push=add"]);
+    assert_eq!(done.code, 3, "{}{}", done.out, done.err);
+    has(&r.text("lib/heap.py"), "def add(self, x)");
+    r.write("test_more.py", "");
+    r.ok(&["refs", "--strict", "Heap.add"]);
 }
 
 fn outside_edits() {

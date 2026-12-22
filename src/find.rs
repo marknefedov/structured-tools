@@ -521,11 +521,13 @@ pub fn ranked(
         }
     });
     let mut out = out.into_inner().unwrap();
+    let place = |f: &Found| {
+        let exact = words.iter().any(|w| w == f.decl.name());
+        (!exact, f.path.clone(), f.decl.at)
+    };
     out.sort_by(|a, b| {
-        let place = |f: &Found| (f.path.clone(), f.decl.at);
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| place(a).cmp(&place(b)))
+        let better = b.score.total_cmp(&a.score);
+        better.then_with(|| place(a).cmp(&place(b)))
     });
     Ok((out, weights, partial))
 }

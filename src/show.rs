@@ -20,13 +20,15 @@ const PART: usize = 300;
 const USES: usize = 12;
 const TESTS: usize = 6;
 const GUESSES: usize = 3;
+/// Further uses given as line numbers only.
+const BRIEF: usize = 90;
 const PARTS: usize = 16;
 /// Lines of other declarations printed with it, and the most for one.
 const SOURCE: usize = 60;
 const SMALL: usize = 14;
 /// Declarations printed in full for one name.
 const SHOWN: usize = 3;
-const TIME: Duration = Duration::from_millis(1500);
+const TIME: Duration = Duration::from_millis(2500);
 
 pub fn short(text: &str, limit: usize) -> String {
     let text = text.trim();
@@ -202,17 +204,32 @@ fn imports(mut node: Node<'_>) -> bool {
     }
 }
 
-/// A line that ends in an open bracket goes on until it is closed.
-fn statement(row: &str, rest: &str) -> String {
-    let mut out = row.trim().to_owned();
-    for next in rest.lines().skip(1).take(6) {
-        if !out.ends_with(['(', '[', ',']) || out.len() > 150 {
+/// The line of a use, and the rest of its call when that goes on below.
+fn statement(text: &str, leaf: Node<'_>, start: usize) -> String {
+    let mut end = leaf.end_byte();
+    let mut node = leaf;
+    while let Some(up) = node.parent() {
+        let called = up.child_by_field_name("function");
+        if matches!(up.kind(), "call" | "call_expression") && called.is_some_and(|f| f == node) {
+            end = up.end_byte();
             break;
         }
-        if !out.ends_with(['(', '[']) {
+        // Past the arguments of another call the name is no longer the callee.
+        if up.start_byte() < start || up.kind().contains("argument") {
+            break;
+        }
+        node = up;
+    }
+    let stop = text[end..].find('\n').map_or(text.len(), |i| end + i);
+    let mut out = String::new();
+    for line in text[start..stop].lines().map(str::trim) {
+        if !out.is_empty()
+            && !out.ends_with(['(', '[', '{'])
+            && !line.starts_with([')', ']', '}', '.'])
+        {
             out.push(' ');
         }
-        out += next.trim();
+        out += line;
     }
     out
 }
@@ -256,10 +273,15 @@ fn uses(base: &Base, subjects: &[Subject], scope: &Scope) -> (Vec<Use>, usize) {
             && (!local || homes.contains(rel))
             && (!private || folder(rel) == own)
     };
+    // A field is also named where a value is built, as in Point { x: 1 }.
+    let set = |text: &str, i: usize| {
+        let after = text[i + name.len()..].trim_start();
+        after.starts_with(':') && !after.starts_with("::")
+    };
     let whole = |text: &str, i: usize| {
         !text[..i].ends_with(word)
             && !text[i + name.len()..].starts_with(word)
-            && (!member || text[..i].ends_with(['.', ':']))
+            && (!member || text[..i].ends_with(['.', ':']) || d.detail && set(text, i))
     };
     let (parts, _) = search(
         &base.root,
@@ -289,7 +311,9 @@ fn uses(base: &Base, subjects: &[Subject], scope: &Scope) -> (Vec<Use>, usize) {
     let mut left = 0;
     for (n, (path, _)) in files.iter().enumerate() {
         let tests = out.iter().filter(|u| u.test).count();
-        if tests >= 4 * TESTS && out.len() - tests >= 4 * USES || n > 0 && began.elapsed() > TIME {
+        if tests >= 4 * TESTS && out.len() - tests >= USES + BRIEF
+            || n > 0 && began.elapsed() > TIME
+        {
             left = files.len() - n;
             break;
         }
@@ -313,8 +337,12 @@ fn uses(base: &Base, subjects: &[Subject], scope: &Scope) -> (Vec<Use>, usize) {
             if quoted(leaf) || imports(leaf) {
                 continue;
             }
-            let (line, row, column) = place(&text, i);
-            let row = statement(row, &text[i - column..]);
+            // A parameter or variable with a type looks like a field.
+            if member && !text[..i].ends_with(['.', ':']) && leaf.kind() == "identifier" {
+                continue;
+            }
+            let (line, _, column) = place(&text, i);
+            let row = statement(&text, leaf, i - column);
             if out
                 .last()
                 .is_some_and(|u| u.path == *path && u.line == line)
@@ -897,8 +925,47 @@ fn context(
                 }
             }
         }
+        if what == "used" && names == 1 {
+            let rest = list.iter().skip(limit).take(BRIEF).copied();
+            let (likely, others): (Vec<&Use>, Vec<&Use>) = rest.partition(|u| u.likely);
+            let mut rows = brief(base, &likely);
+            if !others.is_empty() {
+                rows.push("  same name, maybe another symbol:".into());
+                rows.extend(brief(base, &others));
+            }
+            for row in rows {
+                if !emit(out, &row)? {
+                    return Ok(false);
+                }
+            }
+        }
     }
     Ok(true)
+}
+
+/// One line for each file: the functions and in them the line numbers.
+fn brief(base: &Base, rest: &[&Use]) -> Vec<String> {
+    let mut files: Vec<(&str, Vec<(&str, String)>)> = vec![];
+    for u in rest {
+        if files.last().is_none_or(|(path, _)| *path != u.path) {
+            files.push((&u.path, vec![]));
+        }
+        let Some((_, list)) = files.last_mut() else {
+            continue;
+        };
+        match list.last_mut() {
+            Some((label, lines)) if *label == u.label => *lines += &format!(" {}", u.line),
+            _ => list.push((&u.label, u.line.to_string())),
+        }
+    }
+    let one = |(label, lines): &(&str, String)| format!("{label} {lines}").trim().to_owned();
+    files
+        .iter()
+        .map(|(path, list)| {
+            let list: Vec<_> = list.iter().map(one).collect();
+            format!("  {}: {}", base.show(path), list.join(", "))
+        })
+        .collect()
 }
 
 pub fn cli(args: &[String]) -> Result<()> {

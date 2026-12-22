@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 pub const USAGE: &str = "st rename OLD=NEW... [FILE OLD=NEW...] [--dry-run] [--no-comments]";
 
@@ -282,6 +283,9 @@ fn job(
         ));
     }
     if let Some(audit) = audit {
+        if options.strict {
+            crate::LEFT.fetch_add(audit.open(), Ordering::Relaxed);
+        }
         lines.extend(audit.report(target.name(), |p| s.base.show(p)));
     }
     for line in lines {
@@ -297,10 +301,16 @@ fn job(
 
 pub fn cli(args: &[String]) -> Result<()> {
     let text = format!(
-        "Rename declarations and every reference across files with the project's language server. OLD is a name such as Heap.Delete, looked up in the whole repository, or path:line:col. A FILE applies to the pairs after it.\n  st rename Heap.Delete=Remove Queue.pop=take src/base.ts _add=_track\nAll files are written, or none. --dry-run only prints the lines it would edit.\nIt also accounts for every other match of the old name and lists any the server could not see, with the reason. --no-comments leaves comments alone.\n{}",
+        "Rename declarations and every reference across files with the project's language server. OLD is a name such as Heap.Delete, looked up in the whole repository, or path:line:col. A FILE applies to the pairs after it.\n  st rename Heap.Delete=Remove Queue.pop=take src/base.ts _add=_track\nAll files are written, or none. --dry-run only prints the lines it would edit.\nIt also accounts for every other match of the old name and lists any the server could not see, with the reason. --no-comments leaves comments alone. --strict exits with status 3 when such lines remain, after writing the files.\n{}",
         "OLD NEW works for a single rename."
     );
-    let Some(options) = Options::parse(args, USAGE, &text, &["--dry-run", "--no-comments"])? else {
+    let Some(options) = Options::parse(
+        args,
+        USAGE,
+        &text,
+        &["--dry-run", "--no-comments", "--strict"],
+    )?
+    else {
         return Ok(());
     };
     let list = jobs(&options.words)?;
