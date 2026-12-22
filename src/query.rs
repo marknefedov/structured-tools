@@ -250,7 +250,7 @@ pub fn def(args: &[String]) -> Result<()> {
     let base = Base::find()?;
     let scope = options.scope(&base)?;
     let mut out = BufWriter::new(io::stdout().lock());
-    let (mut missing, mut first) = (vec![], None);
+    let mut missing = vec![];
     for name in &options.words {
         let (hits, partial) = declarations(&base, name, &scope)?;
         if partial {
