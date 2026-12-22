@@ -15,16 +15,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const USAGE: &str = "st find WORDS... [-l] [--within DIR] [--no-tests]";
-const TEXT: &str = "Rank declarations by how well their names, comments and code match a description, such as: st find retry upload after timeout. Lists the best ones, then prints the first in full, up to 180 lines, and the matching lines of the next.\n-l  only path:line of each";
+const TEXT: &str = "Rank declarations by how well their names, comments and code match a description, such as: st find retry upload after timeout. Lists the 40 best names by file, then prints the first in full, up to 180 lines, and the matching lines of the next.\n-l  one line for each instead: path:first-last and signature";
 /// Files worth parsing.
 const PARSED: usize = 60;
 /// Lines in one block when judging a file before parsing it.
 const BLOCK: usize = 40;
 /// Declarations listed, with -l and without, and those printed with code.
 const LIST: usize = 30;
-const ROWS: usize = 14;
+const ROWS: usize = 40;
 const CODE: usize = 5;
-const TESTS: usize = 4;
+const TESTS: usize = 5;
 /// Lines of whole declarations to print, the most for one that is not the
 /// best, and how close to the best it must score.
 const TOTAL: usize = 180;
@@ -570,23 +570,45 @@ pub fn cli(args: &[String]) -> Result<()> {
             short(&sign, 130)
         )
     };
-    let rows = if options.lines { LIST } else { ROWS };
-    for (title, list, limit) in [("", &code[..], rows), ("tests:", &tests[..], TESTS)] {
-        if !list.is_empty() && !title.is_empty() {
-            emit(&mut out, title)?;
-        }
-        for f in list.iter().take(limit) {
+    if options.lines {
+        for f in code.iter().take(LIST).chain(tests.iter().take(TESTS)) {
             if !emit(&mut out, &row(f))? {
                 return Ok(());
             }
         }
+        finish(&mut out)?;
+        return Ok(());
     }
-    let shown = if options.lines { 0 } else { CODE };
-    if shown > 0 {
-        emit(&mut out, "(st show -s NAME... prints any of these)")?;
+    // Names alone, so that many fit. Far down the list there is often still
+    // the right one.
+    for (title, list, limit) in [("", &code[..], ROWS), ("tests:", &tests[..], TESTS)] {
+        if !list.is_empty() && !title.is_empty() {
+            emit(&mut out, title)?;
+        }
+        let mut files: Vec<(&str, Vec<String>)> = vec![];
+        for f in list.iter().take(limit) {
+            let (first, last) = f.decl.lines;
+            let mut name = format!("{} {first}", short(&f.decl.label(), 60));
+            if last > first {
+                name += &format!("-{last}");
+            }
+            match files.iter_mut().find(|(path, _)| *path == f.path) {
+                Some((_, names)) => names.push(name),
+                None => files.push((&f.path, vec![name])),
+            }
+        }
+        for (path, names) in files {
+            if !emit(
+                &mut out,
+                &format!("{}: {}", base.show(path), names.join(", ")),
+            )? {
+                return Ok(());
+            }
+        }
     }
+    emit(&mut out, "(st show -s NAME... prints any of these)")?;
     let mut left = TOTAL;
-    for (i, f) in code.iter().take(shown).enumerate() {
+    for (i, f) in code.iter().take(CODE).enumerate() {
         let (first, last) = f.decl.lines;
         let count = last + 1 - first;
         // A part of the right function only makes the reader ask for the rest.

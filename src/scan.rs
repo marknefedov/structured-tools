@@ -195,7 +195,9 @@ pub fn files(root: &Path, patterns: &[String]) -> (Vec<String>, bool) {
         )
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    if let Ok(out) = cmd.output()
+    // A directory inside another repository may be ignored there.
+    if root.join(".git").exists()
+        && let Ok(out) = cmd.output()
         && out.status.success()
     {
         let mut list: Vec<String> = out

@@ -2,14 +2,16 @@
 
 `st` finds, reads, traces and renames code by symbol instead of by text. It is a command-line tool for coding agents and works from bash or any language that can run a program.
 
-> **Work in progress.** This branch is a rewrite of version 0.3.0 with no compatibility. `benchmarks/` still holds the material for the old tool. In [24 trials](docs/benchmarks.md) Claude Opus 5.6 used `st` without being told to, but did not do measurably better with it. See [issue #32](https://github.com/marknefedov/structured-tools/issues/32).
+**On six real changes in two large codebases, Claude Opus 5.6 needed 15.7% fewer tokens with `st` listed than without** (p = 0.015). It used `st` without being told to. The gain is in tasks where it has to explore. It was correct either way. `st` had been improved on these same tasks, so a test on new ones is still needed. [Results and limits](docs/benchmarks.md).
+
+> **Work in progress.** This branch is a rewrite of version 0.3.0 with no compatibility. `benchmarks/` still holds the material for the old tool. See [issue #32](https://github.com/marknefedov/structured-tools/issues/32).
 
 ## Commands
 
 ```
 st find retry upload after timeout
                            the functions and types that match these keywords best,
-                           the first one in full
+                           by file, then the first one in full
 st show Heap.Delete        its source, what it uses, who uses it, and its tests
                            (-s: only the source, -n: with line numbers)
 st refs Heap.Delete        every use, as the language server resolves it
@@ -21,7 +23,7 @@ st check                   type errors in your edit and in the code that uses it
 
 `find` is a keyword search with fixed rules. It uses no AI model, no network and no stored index. It splits identifiers into words, so `clone_cold_cmp_constants` matches "cold", "constant" and "compare", and it ranks each function by where the words appear: a match in the name or file path counts more than one in the body, and rare words count more than common ones.
 
-`show` answers in one step what usually takes a search, a read and another search. It goes by name and needs no language server, so it can be wrong about which of several functions with the same name is meant. `refs` is exact.
+`show` answers in one step what usually takes a search, a read and another search. It goes by name and needs no language server, so it can be wrong about which of several functions with the same name is meant. `refs` asks the compiler's language server.
 
 Results go to standard output as `path:line:col:text`, the format of `rg --vimgrep`. Everything else goes to standard error. `-` reads targets from standard input, so commands combine:
 
@@ -29,7 +31,7 @@ Results go to standard output as `path:line:col:text`, the format of `rg --vimgr
 rg --vimgrep 'func New' | st refs - --calls --no-tests | cut -d: -f1 | sort | uniq -c
 ```
 
-`st --help` has the options.
+`refs --strict` and `rename --strict` exit with status 3 when places are left to check by hand. `st --help` has the other options.
 
 ## Tell your agent
 

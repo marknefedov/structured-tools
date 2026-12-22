@@ -418,7 +418,8 @@ fn find_by_keywords() {
         .out;
     let best =
         "net/upload.py:3-4 def send_with_retries(self, part):\nnet/upload.py:7-9 def noise():\n";
-    assert!(found.starts_with(best), "{found}");
+    let names = "net/upload.py: Client.send_with_retries 3-4, noise 7-9\n";
+    assert!(found.starts_with(names), "{found}");
     has(
         &found,
         "net/upload.py:3-4 Client.send_with_retries\n    def send",
@@ -437,6 +438,10 @@ fn find_by_keywords() {
     assert!(long.starts_with("names.py:5-6 "), "{long}");
     assert_eq!(r.st(&["find", "zebra"]).code, 1);
     assert_eq!(r.st(&["find", "retry", "--within", "lib"]).code, 1);
+    // --root searches a directory on its own, whatever Git makes of it.
+    let inner = r.ok(&["--root", "net", "find", "-l", "push", "retry"]).out;
+    lines(&inner, 2);
+    assert!(!inner.contains("heap"), "{inner}");
     // A file name in front of a function works like a module name.
     has(
         &r.ok(&["show", "upload.noise"]).out,

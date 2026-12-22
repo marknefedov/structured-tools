@@ -31,10 +31,9 @@ For Go, Rust, TypeScript, JavaScript, Python and any language whose server is in
 
   st find retry upload after timeout
                              the functions and types that match these keywords best,
-                             with the lines that matter, from names, comments and code
+                             by file, then the first one in full
       -l (path:line only)  --within DIR
-  st show Heap.Delete        its source, what it uses, who uses it,
-                             and its tests
+  st show Heap.Delete        its source, what it uses, who uses it, and its tests
       several names at once, a file for its outline, path:line for what is there
       -s (source only)  -n (line numbers)  --within DIR
   st refs Heap.Delete        every use, as the language server resolves it
@@ -49,13 +48,14 @@ For Go, Rust, TypeScript, JavaScript, Python and any language whose server is in
 A target is a name, Type.member, path:line[:col], or - for a list on standard
 input, such as the output of st def or rg --vimgrep. Results are path:line:col:text.
 
-find, show and def read the files and answer in seconds. The others ask the language server,
-which can take a minute or more to load in a large repository the first time.
+find, show and def read the files and answer in seconds. The others ask the
+language server, which can take a minute or more to load in a large repository
+the first time.
 refs and rename also explain every other match of the same word. Either nothing
 is left to check, so a text search would add nothing, or each open line is
 listed after a ? with the reason. With --strict they exit with status 3 if
 any line is open.
-Other commands: st status, st stop.";
+Other commands: st status, st stop. Put --root DIR before a command to use\nthat directory instead of the enclosing Git repository.";
 
 /// Exit status of --strict when places are left to check by hand.
 const OPEN: u8 = 3;
@@ -222,6 +222,13 @@ fn control(op: &str) -> Result<()> {
 }
 
 fn run(args: &[String]) -> Result<()> {
+    if let [flag, dir, rest @ ..] = args
+        && flag == "--root"
+    {
+        // The first one counts.
+        let _ = target::ROOT.set(dir.clone());
+        return run(rest);
+    }
     let (command, rest) = match args {
         [] => ("--help", args),
         [command, rest @ ..] => (command.as_str(), rest),

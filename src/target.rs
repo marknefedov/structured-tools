@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::{self, BufRead};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 const LISTED: usize = 20;
 
@@ -39,6 +40,9 @@ pub struct Hit {
     pub decl: Decl,
 }
 
+/// The directory given with --root, in place of the enclosing repository.
+pub static ROOT: OnceLock<String> = OnceLock::new();
+
 /// The repository and how its paths look from the current directory.
 pub struct Base {
     pub root: PathBuf,
@@ -50,9 +54,15 @@ pub struct Base {
 impl Base {
     pub fn find() -> Result<Self> {
         let cwd = real(&std::env::current_dir()?)?;
-        let root = cwd.ancestors().find(|d| d.join(".git").exists());
+        let root = match ROOT.get() {
+            Some(dir) => real(Path::new(dir)).map_err(|e| format!("{dir}: {e}"))?,
+            None => {
+                let root = cwd.ancestors().find(|d| d.join(".git").exists());
+                root.unwrap_or(&cwd).to_owned()
+            }
+        };
         Ok(Self {
-            root: root.unwrap_or(&cwd).to_owned(),
+            root,
             cwd,
             told: RefCell::default(),
         })
