@@ -2,7 +2,7 @@
 
 `st` finds, reads, traces and renames code by symbol instead of by text. It is a command-line tool for coding agents and works from bash or any language that can run a program.
 
-> **Work in progress.** This branch is a rewrite of version 0.3.0 with no compatibility. The files in `docs/`, `benchmarks/` and `.github/` still describe the old tool. It has not been shown to improve a model's results yet. See [issue #32](https://github.com/marknefedov/structured-tools/issues/32).
+> **Work in progress.** This branch is a rewrite of version 0.3.0 with no compatibility. `docs/benchmarks.md` and `benchmarks/` still describe the old tool. It has not been shown to improve a model's results yet. See [issue #32](https://github.com/marknefedov/structured-tools/issues/32).
 
 ## Commands
 
@@ -42,7 +42,19 @@ cargo install --git https://github.com/marknefedov/structured-tools --branch fro
 | TypeScript, JavaScript | `typescript-language-server`, or `tsc` from TypeScript 7 |
 | Python | `pyright-langserver` |
 
-`st` never starts a server from inside the repository. `typescript-language-server` does load the project's own TypeScript if it is installed. Other servers can be set in `~/.config/structured-tools/config.json`.
+`st` never starts a server from inside the repository. `typescript-language-server` does load the project's own TypeScript if it is installed. About 20 more servers are found the same way, such as `clangd` and `jdtls`, but only the ones above have been tested.
+
+To use another server or change its settings, create `~/.config/structured-tools/config.json`:
+
+```json
+{"servers": {
+  "ty": {"command": ["ty", "server"], "languages": {"py": "python"}, "roots": ["pyproject.toml"]},
+  "gopls": {"options": {"buildFlags": ["-tags=integration"]}},
+  "jdtls": {"enabled": false}
+}}
+```
+
+A new server is preferred over the built-in ones for its file types. `ST_CONFIG` names another file, and `ST_GOPLS=/path/to/gopls` replaces one program.
 
 ## How it runs
 
@@ -53,7 +65,7 @@ Set `ST_TIMEOUT` (seconds, default 100) if a first query needs longer, and `ST_I
 ## Limits
 
 - Uses inside `macro_rules!` bodies, inactive `cfg` or build tags, and untyped values are reported, not resolved.
-- `st check` covers at most 100 dependent files, and rust-analyzer reports fewer errors than `cargo check`. Run the project's own build and tests before you finish.
+- `st check` covers at most 100 dependent files and prints at most 100 lines, and rust-analyzer reports fewer errors than `cargo check`. Run the project's own build and tests before you finish.
 
 ## License
 

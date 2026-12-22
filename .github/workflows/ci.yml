@@ -124,31 +124,31 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
         shell: bash
         run: |
-          bin="$PWD/target/release/structured-tools"
+          bin="$PWD/target/release/st"
           if [[ "$RUNNER_OS" == Windows ]]; then bin="$(cygpath -m "$bin.exe")"; fi
-          test "$("$bin" --version)" = "structured-tools ${TAG#v}"
-          STRUCTURED_TOOLS_TEST_BINARY="$bin" mbx test --locked --test integration
+          test "$("$bin" --version)" = "st ${TAG#v}"
+          ST_TEST_BINARY="$bin" mbx test --locked --test integration
       - name: Package and verify Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist
           $archive = "dist/structured-tools-${{ matrix.platform }}.zip"
-          Compress-Archive -LiteralPath target/release/structured-tools.exe -DestinationPath $archive
+          Compress-Archive -LiteralPath target/release/st.exe -DestinationPath $archive
           Expand-Archive -LiteralPath $archive -DestinationPath verify
-          if ((Get-FileHash target/release/structured-tools.exe).Hash -ne (Get-FileHash verify/structured-tools.exe).Hash) {
+          if ((Get-FileHash target/release/st.exe).Hash -ne (Get-FileHash verify/st.exe).Hash) {
             throw 'Packaged executable differs from the tested build'
           }
-          ./verify/structured-tools.exe --help
+          ./verify/st.exe --help
       - name: Package and verify Unix
         if: runner.os != 'Windows'
         run: |
           mkdir dist verify
           archive="dist/structured-tools-${{ matrix.platform }}.tar.gz"
-          tar -czf "$archive" -C target/release structured-tools
+          tar -czf "$archive" -C target/release st
           tar -xzf "$archive" -C verify
-          cmp target/release/structured-tools verify/structured-tools
-          ./verify/structured-tools --help
+          cmp target/release/st verify/st
+          ./verify/st --help
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.platform }}
@@ -177,7 +177,7 @@ jobs:
         with:
           tag: ${{ needs.version.outputs.tag }}
           artifacts: dist/*.tar.gz dist/*.zip
-          bin: structured-tools
+          bin: st
           attest: true
           out: dist
           upload: false

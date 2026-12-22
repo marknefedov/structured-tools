@@ -11,6 +11,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const USAGE: &str = "st check [FILE...] [--warnings]";
+// One wrong signature repeats the same message at every caller.
+const ROWS: usize = 100;
 const DEPENDENTS: usize = 100;
 const NAMES: usize = 24;
 
@@ -177,7 +179,8 @@ pub fn cli(args: &[String]) -> Result<()> {
         .collect();
     let files: Vec<_> = list.iter().map(|p| root.join(p)).collect();
     let data = s.client.diagnostics(&files)?;
-    let (mut errors, mut failed) = (0, 0);
+    let (mut errors, mut failed, mut printed) = (0, 0, 0);
+    let mut out = std::io::stdout().lock();
     for (path, file) in list.iter().zip(&files) {
         let report = &data[file.to_string_lossy().as_ref()];
         if let Some(why) = report["error"].as_str() {
@@ -202,11 +205,11 @@ pub fn cli(args: &[String]) -> Result<()> {
             let message = row["message"].as_str().unwrap_or_default();
             let message: String = message.split_whitespace().collect::<Vec<_>>().join(" ");
             let message: String = message.chars().take(300).collect();
-            println!(
-                "{}:{}:{column}: {level}: {message}",
-                s.base.show(path),
-                line + 1
-            );
+            printed += 1;
+            if printed <= ROWS {
+                let place = format!("{}:{}:{column}", s.base.show(path), line + 1);
+                crate::query::emit(&mut out, &format!("{place}: {level}: {message}"))?;
+            }
         }
     }
     let s1 = |n: usize| if n == 1 { "" } else { "s" };
@@ -223,6 +226,9 @@ pub fn cli(args: &[String]) -> Result<()> {
         );
     }
     note += &format!(": {errors} error{}", s1(errors));
+    if printed > ROWS {
+        note += &format!(", showing the first {ROWS} lines");
+    }
     if left > 0 {
         note += &format!(". {left} more files use them, run the project's build");
     }

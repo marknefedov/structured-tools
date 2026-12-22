@@ -312,7 +312,9 @@ impl Repo {
     }
 
     fn run(&self, cwd: &str, args: &[&str], input: &str, extra: &[(&str, &str)]) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_st"))
+        let binary = env::var_os("ST_TEST_BINARY");
+        let binary = binary.unwrap_or_else(|| env!("CARGO_BIN_EXE_st").into());
+        let mut child = Command::new(binary)
             .args(args)
             .current_dir(self.root.join(cwd))
             .env("ST_CONFIG", self.dir.join("config.json"))

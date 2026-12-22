@@ -11,19 +11,14 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 ```
 
-Run just the parallel [integration suite](tests/integration.rs) with
-`cargo test --locked --test integration`. The test driver doubles as a
-scripted language server, so no external server installation is required.
-Set `STRUCTURED_TOOLS_TEST_BINARY` to an absolute executable path to test
-a specific build with the same driver.
+Run only the [integration tests](tests/integration.rs) with
+`cargo test --locked --test integration`. The test program is also the
+scripted language server, so nothing else needs installing. Add part of a
+test's name to run just that one, and set `ST_TEST_BINARY` to an absolute
+path to test another build.
 
-| Suite | Coverage |
-| --- | --- |
-| [Unit tests](src/) | LSP framing, URIs, position encodings, buffer replay, symbol resolution, edit validation and shim classification |
-| [Integration tests](tests/integration.rs) | Editor and MCP sharing, tools, guarded edits, project isolation, broker recovery, shim ownership and passthrough |
-
-For optional tests with installed language servers and pinned repositories,
-see [language server checks](docs/benchmarks.md#language-server-checks).
+Before changing how references are resolved or explained, also try `refs`
+and `rename` on a large repository and compare with a list from its compiler.
 
 [CI](.github/workflows/ci.yml) tests pull requests, pushes to `master` and
 manual runs on Windows x64, Linux x64, Linux ARM64 and macOS ARM64 with
@@ -36,7 +31,7 @@ Increase `package.version` in [Cargo.toml](Cargo.toml) to the next stable
 [Cargo.lock](Cargo.lock) and merge both files into `master`. Pushes that
 leave the version unchanged run CI without publishing.
 
-GitHub Actions checks `structured-tools --version`, runs the integration suite
+GitHub Actions checks `st --version`, runs the integration suite
 against each release executable and verifies the extracted archives on all four platforms.
 Once all checks pass, it tags the tested commit as `vMAJOR.MINOR.PATCH`
 and publishes the attested archives, signed Packslip manifest and
