@@ -1,4 +1,6 @@
-#![forbid(unsafe_code)]
+// Windows needs one call that the standard library does not offer, in daemon.rs.
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 //! Exact code references, renames and checks for coding agents and shells.
 macro_rules! ensure {
     ($cond:expr, $($arg:tt)+) => {

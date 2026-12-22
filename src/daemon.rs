@@ -77,6 +77,28 @@ fn lock(endpoint: &Path) -> Result<fs::File> {
     Ok(options.open(endpoint.with_extension("lock"))?)
 }
 
+/// Windows gives a new process every handle that may be inherited. The daemon
+/// would hold the pipes of the program that called us, which then waits for the
+/// daemon to end.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn keep_own_pipes() {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    unsafe extern "system" {
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    const INHERIT: u32 = 1;
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: the standard handles stay open for the life of the process,
+        // and a missing or invalid one only makes the call fail.
+        unsafe { SetHandleInformation(handle, INHERIT, 0) };
+    }
+}
+
 /// Files with zero-based lines.
 pub type Places = Vec<(PathBuf, usize)>;
 
@@ -107,6 +129,8 @@ impl Client {
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0208);
+        #[cfg(windows)]
+        keep_own_pipes();
         command.spawn()?;
         Ok(())
     }
