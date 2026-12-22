@@ -199,11 +199,6 @@ impl Client {
         self.call(json!({"op":"diagnostics","files":files}))
     }
 
-    /// Begin loading in the background. Never waits and never fails loudly.
-    pub fn warm(&mut self, file: &Path) {
-        let _ = self.exchange(&json!({"op":"warm","file":file}), true);
-    }
-
     pub fn control(&mut self, op: &str) -> Result<Option<Value>> {
         Ok(self
             .exchange(&json!({"op":op}), false)?
@@ -328,13 +323,6 @@ impl Daemon {
                     };
                 }
                 Ok(out)
-            }
-            "warm" => {
-                // Reply first. Starting a server scans the repository.
-                let file = file().map_err(fail)?;
-                let daemon = self.clone();
-                thread::spawn(move || _ = daemon.server(&file));
-                Ok(Value::Null)
             }
             "status" => {
                 let servers = self.servers.lock().unwrap();

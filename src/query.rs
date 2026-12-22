@@ -264,14 +264,8 @@ pub fn def(args: &[String]) -> Result<()> {
                 return Ok(());
             }
         }
-        first = first.or(hits.into_iter().next().map(|h| h.path));
     }
     finish(&mut out)?;
-    // Looking up a declaration usually comes before asking who uses it. Load
-    // the language server meanwhile.
-    if let Some(path) = first {
-        Client::new(&base.root).warm(&base.root.join(path));
-    }
     ensure!(
         missing.is_empty(),
         "no declaration of {}",
