@@ -360,7 +360,9 @@ fn inspect(
         Lang::Go => false,
         Lang::Rust => text.contains("macro_rules!") || text.contains("cfg("),
         Lang::Python => true,
-        Lang::Script => text.contains(" any)"),
+        Lang::Script => [" any)", "} as any", "} as unknown", "<any>{"]
+            .iter()
+            .any(|cast| text.contains(cast)),
     };
     if gap == Gap::None && !blind {
         out.other += rest.len();
@@ -484,8 +486,38 @@ fn classify(lang: Lang, tree: &Tree, text: &str, start: usize, end: usize) -> Sy
         {
             Syntax::Gap("receiver cast to any".into(), false)
         }
+        (Lang::Script, _) if stand_in(leaf, text) => {
+            Syntax::Gap("member of an object cast to any".into(), false)
+        }
         _ => Syntax::Other,
     }
+}
+
+// Tests replace an object with `{ name: () => {} } as any`. The type checker
+// does not connect its members to the real type, but the program does.
+fn stand_in(leaf: Node<'_>, text: &str) -> bool {
+    let key = leaf.parent().filter(|p| {
+        ["key", "name"].iter().any(|field| {
+            p.child_by_field_name(field)
+                .is_some_and(|k| k.id() == leaf.id())
+        }) && matches!(p.kind(), "pair" | "method_definition")
+    });
+    let shorthand = leaf.kind() == "shorthand_property_identifier";
+    let mut node = key.or_else(|| shorthand.then_some(leaf));
+    while let Some(n) = node.and_then(|n| n.parent()) {
+        match n.kind() {
+            "object" | "pair" | "array" | "parenthesized_expression" => {}
+            "as_expression" | "type_assertion" => {
+                let part = &text[n.byte_range()];
+                return part.ends_with(" any")
+                    || part.ends_with(" unknown")
+                    || part.starts_with("<any>");
+            }
+            _ => return false,
+        }
+        node = Some(n);
+    }
+    false
 }
 
 // getattr(obj, "name") and mock.patch("module.name") use the name at run time.
@@ -1281,6 +1313,10 @@ mod tests {
                 ("app/other/b.ts", "$go; b.go();\n"),
                 ("web/tsconfig.json", "{}"),
                 ("web/c.ts", "c.go();\n"),
+                (
+                    "app/src/fake.ts",
+                    "x = { a: { go: () => 1 } } as any;\ny = { go() {} } as unknown as A;\nz = { go: 1 } as B;\n",
+                ),
             ],
         );
         let refs = [("app/src/a.ts", 0, 19), ("app/src/a.ts", 1, 16)];
@@ -1298,9 +1334,19 @@ mod tests {
                     1,
                     true
                 ),
+                (
+                    "app/src/fake.ts member of an object cast to any".into(),
+                    1,
+                    false
+                ),
+                (
+                    "app/src/fake.ts member of an object cast to any".into(),
+                    2,
+                    false
+                ),
             ]
         );
-        assert_eq!((audit.references, audit.other), (2, 2));
+        assert_eq!((audit.references, audit.other), (2, 3));
         assert_eq!(audit.other_projects, 1);
         fs::remove_dir_all(root).unwrap();
     }

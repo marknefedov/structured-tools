@@ -6,7 +6,6 @@ use crate::{Result, VERSION};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,26 +57,86 @@ fn endpoint(root: &Path) -> Result<PathBuf> {
     Ok(private_dir()?.join(format!("{:016x}", hash.finish())))
 }
 
-fn connect(path: &Path) -> Option<BufReader<TcpStream>> {
-    let text = fs::read_to_string(path).ok()?;
-    let (port, token) = text.split_once(' ')?;
-    let address = (Ipv4Addr::LOCALHOST, port.parse().ok()?).into();
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
-    stream.set_nodelay(true).ok()?;
-    writeln!(stream, "{token}").ok()?;
-    let mut stream = BufReader::new(stream);
-    let mut hello = String::new();
-    stream.read_line(&mut hello).ok()?;
-    (hello.trim() == "ok").then_some(stream)
+// A socket file in the private directory. Sandboxes that cut the network off
+// usually leave these alone.
+#[cfg(unix)]
+mod link {
+    use crate::Result;
+    use std::io::{self, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::path::Path;
+
+    pub type Stream = std::os::unix::net::UnixStream;
+
+    pub fn connect(path: &Path) -> Option<BufReader<Stream>> {
+        Some(BufReader::new(Stream::connect(path).ok()?))
+    }
+
+    /// Only the holder of the lock may call this.
+    pub fn listen(
+        path: &Path,
+    ) -> Result<impl FnMut() -> io::Result<BufReader<Stream>> + Send + use<>> {
+        let _ = std::fs::remove_file(path);
+        let listener = UnixListener::bind(path)?;
+        Ok(move || Ok(BufReader::new(listener.accept()?.0)))
+    }
 }
 
-/// A connection to the repository's daemon, started on first use.
-/// Files with byte offsets.
+// Elsewhere, a local port and a file with a secret only the user can read.
+#[cfg(not(unix))]
+mod link {
+    use crate::Result;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::path::Path;
+    use std::time::Duration;
+
+    pub type Stream = std::net::TcpStream;
+
+    pub fn connect(path: &Path) -> Option<BufReader<Stream>> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let (port, token) = text.split_once(' ')?;
+        let address = (Ipv4Addr::LOCALHOST, port.parse().ok()?).into();
+        let mut stream = Stream::connect_timeout(&address, Duration::from_secs(2)).ok()?;
+        stream.set_nodelay(true).ok()?;
+        writeln!(stream, "{token}").ok()?;
+        Some(BufReader::new(stream))
+    }
+
+    pub fn listen(
+        path: &Path,
+    ) -> Result<impl FnMut() -> io::Result<BufReader<Stream>> + Send + use<>> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut secret = [0; 16];
+        getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
+        let token: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        let temp = path.with_extension("tmp");
+        std::fs::write(&temp, format!("{} {token}", listener.local_addr()?.port()))?;
+        std::fs::rename(&temp, path)?;
+        Ok(move || {
+            let (stream, _) = listener.accept()?;
+            stream.set_nodelay(true)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line)?;
+            if line.trim() != token {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            stream.get_mut().set_read_timeout(None)?;
+            Ok(stream)
+        })
+    }
+}
+use link::{Stream, connect};
+
+/// Files with zero-based lines.
 pub type Places = Vec<(PathBuf, usize)>;
 
+/// A connection to the repository's daemon, started on first use.
 pub struct Client {
     root: PathBuf,
-    stream: Option<BufReader<TcpStream>>,
+    stream: Option<BufReader<Stream>>,
     deadline: Instant,
 }
 
@@ -90,7 +149,7 @@ impl Client {
         }
     }
 
-    fn stream(&mut self, start: bool) -> Result<Option<&mut BufReader<TcpStream>>> {
+    fn stream(&mut self, start: bool) -> Result<Option<&mut BufReader<Stream>>> {
         if self.stream.is_none() {
             let path = endpoint(&self.root)?;
             self.stream = connect(&path);
@@ -352,15 +411,8 @@ impl Daemon {
             .collect()
     }
 
-    fn session(self: &Arc<Self>, stream: TcpStream, token: &str) -> Result<()> {
-        stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let mut stream = BufReader::new(stream);
+    fn session(self: &Arc<Self>, mut stream: BufReader<Stream>) -> Result<()> {
         let mut line = String::new();
-        stream.read_line(&mut line)?;
-        ensure!(line.trim() == token, "wrong token");
-        stream.get_mut().set_read_timeout(None)?;
-        writeln!(stream.get_mut(), "ok")?;
         loop {
             line.clear();
             if stream.read_line(&mut line)? == 0 {
@@ -397,13 +449,6 @@ pub fn serve(root: &Path) -> Result<()> {
     if lock.try_lock().is_err() {
         return Ok(());
     }
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let mut secret = [0; 16];
-    getrandom::fill(&mut secret).map_err(|e| e.to_string())?;
-    let token: String = secret.iter().map(|b| format!("{b:02x}")).collect();
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, format!("{} {token}", listener.local_addr()?.port()))?;
-    fs::rename(&temp, &path)?;
     let daemon = Arc::new(Daemon {
         root: root.to_owned(),
         registry: Registry::load()?,
@@ -411,11 +456,17 @@ pub fn serve(root: &Path) -> Result<()> {
         active: AtomicUsize::new(0),
         used: Mutex::new(Instant::now()),
     });
+    let mut accept = link::listen(&path)?;
     let shared = daemon.clone();
     thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let (daemon, token) = (shared.clone(), token.clone());
-            thread::spawn(move || _ = daemon.session(stream, &token));
+        loop {
+            match accept() {
+                Ok(stream) => {
+                    let daemon = shared.clone();
+                    thread::spawn(move || _ = daemon.session(stream));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
         }
     });
     let idle = seconds("ST_IDLE", IDLE);

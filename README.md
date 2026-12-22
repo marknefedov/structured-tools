@@ -42,7 +42,7 @@ cargo install --git https://github.com/marknefedov/structured-tools --branch fro
 | TypeScript, JavaScript | `typescript-language-server`, or `tsc` from TypeScript 7 |
 | Python | `pyright-langserver` |
 
-Programs inside the repository being read are never used as servers. Other servers can be set in `~/.config/structured-tools/config.json`.
+`st` never starts a server from inside the repository. `typescript-language-server` does load the project's own TypeScript if it is installed. Other servers can be set in `~/.config/structured-tools/config.json`.
 
 ## How it runs
 
