@@ -15,7 +15,9 @@ would happen if the model actually used the program.
 [Search comparison on 1d14d2f](retrieval-1d14d2f.md) ·
 [Symptom-only search on 52d5cdb](symptoms.md) ·
 [Independent Forge and T3 Code recomputation](dec22-recheck.md) ·
-[Grouped search results on bc7428f](retrieval-bc7428f.md)
+[Grouped search results on bc7428f](retrieval-bc7428f.md) ·
+[Display review on aeedfee](retrieval-aeedfee.md) ·
+[Independent new trial analysis plan](heldout-plan.md)
 
 ## Comparison
 
