@@ -8,4 +8,6 @@ import time
 entry = json.dumps({"time_ns": time.time_ns(), "argv": sys.argv[1:]})
 with open("/calls.jsonl", "a") as log:
     log.write(entry + "\n")
+# Only st gets the configuration notification for the pinned Pyright version.
+os.environ["PATH"] = "/libexec/lsp:" + os.environ["PATH"]
 os.execv("/libexec/st", ["st", *sys.argv[1:]])

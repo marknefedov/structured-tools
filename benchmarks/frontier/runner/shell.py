@@ -66,6 +66,9 @@ def start(args):
     if args.optional:
         mounts["/bin-tools/st"] = Path(__file__).resolve().with_name("st")
         mounts["/libexec/st"] = args.optional.resolve()
+        mounts["/libexec/lsp/pyright-langserver"] = (
+            Path(__file__).resolve().parents[1] / "transport/pyright-langserver"
+        )
     env = dict(HOME="/tmp/home", PATH=f"/bin-tools:{sdk}/bin:/node_modules/.bin:/python/bin:/usr/bin",
                LANG="C.UTF-8", TZ="UTC", PYTHONDONTWRITEBYTECODE="1",
                GOPROXY="off", GOROOT=sdk, GOTOOLCHAIN="local", GOWORK="off",

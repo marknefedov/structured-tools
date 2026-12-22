@@ -1,0 +1,23 @@
+#!/usr/bin/python3 -IS
+import json
+import subprocess as sp
+import sys
+server = sp.Popen(["/node_modules/.bin/pyright-langserver", "--stdio"], stdin=sp.PIPE)
+try:
+    stream = sys.stdin.buffer
+    while header := stream.readline():
+        data = bytearray(header)
+        size = int(header.partition(b":")[2])
+        while (line := stream.readline()):
+            data.extend(line)
+            if not line.strip():
+                break
+        body = stream.read(size)
+        server.stdin.write(data + body)
+        if json.loads(body).get("method") == "initialized":
+            notice = b'{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{}}}'
+            server.stdin.write(b"Content-Length: %d\r\n\r\n" % len(notice) + notice)
+        server.stdin.flush()
+finally:
+    server.stdin.close()
+    server.wait()

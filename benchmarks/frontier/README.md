@@ -6,6 +6,10 @@ to use a symbol CLI? This directory defines B's half of the experiment in
 Only `session.py` and `batch.py` send model tasks. Planning, preflight,
 grading and reporting run locally without inference.
 
+The optional arm requires the [benchmark transport](transport/README.md).
+The original build could not start on this host. The report distinguishes
+stock preflight results from model measurements with the adapted build.
+
 ## Frozen design
 
 The source of truth is [tasks.json](tasks.json). It pins full Git commit IDs.
@@ -148,8 +152,8 @@ as a separate developer instruction. The measured model ID is the one
 reported by the server at thread startup. Provider fallback is disabled.
 
 Use `python3 -B batch.py "$FIXTURES" "$RUNS" 1 12` for the first arm.
-Check the issue again before advancing. Build the pinned source with
-`cargo build --release --locked` and `CARGO_TARGET_DIR="$FIXTURES/build"`.
+Check the issue again before advancing. Follow the pinned build instructions in
+[transport](transport/README.md).
 Record the executable's SHA-256 alone in `$FIXTURES/binary.sha256`. Run
 `python3 -B preflight.py "$FIXTURES" --binary "$FIXTURES/build/release/st"`
 to check a real reference query per repository, including the wrapper.
