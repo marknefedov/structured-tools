@@ -7,12 +7,12 @@
 ## Commands
 
 ```
-st def Heap.Delete            where a name is declared, * works as a wildcard
-st read Heap.Delete parseUrl  whole declarations by name, without line ranges
-st refs Heap.Delete           every real use, plus proof that none are missing
-st callers Heap.Delete        who calls it, --depth 3 for their callers too
-st rename Heap.Delete=Remove Queue.pop=take --write    across all files
-st check                      type errors in your edit and in its callers
+st refs Heap.Delete        every use, as the language server resolves it
+st rename Heap.Delete=Remove Queue.pop=take --write        across all files
+st callers Heap.Delete     functions that use it, --depth 3 for their callers
+st def 'Heap.*'            where names are declared
+st read Heap.Delete        whole declarations, without knowing line numbers
+st check                   type errors in your edit and in the code that uses it
 ```
 
 Results go to standard output as `path:line:col:text`, the format of `rg --vimgrep`. Everything else goes to standard error. `-` reads targets from standard input, so commands combine:
@@ -21,7 +21,15 @@ Results go to standard output as `path:line:col:text`, the format of `rg --vimgr
 rg --vimgrep 'func New' | st refs - --calls --no-tests | cut -d: -f1 | sort | uniq -c
 ```
 
-`st COMMAND --help` has the details.
+`st --help` has the options.
+
+## Tell your agent
+
+One line in `AGENTS.md` or `CLAUDE.md`, or wherever you list installed programs, is enough:
+
+```
+st finds every use of a symbol, renames it, reads it and type-checks edits: st refs Type.method, st rename Type.method=new --write. See st --help.
+```
 
 ## What `refs` and `rename` tell you
 

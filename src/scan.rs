@@ -209,6 +209,7 @@ pub fn audit(
     root: &Path,
     path: &str,
     label: &str,
+    line: Option<usize>,
     known: &Known,
     accepts: impl Fn(&str) -> bool + Sync,
 ) -> Option<Audit> {
@@ -223,14 +224,31 @@ pub fn audit(
     if name.is_empty() || !name.chars().all(|c| lang.word(c)) {
         return None;
     }
+    // Rust cannot name a method without calling it, or call a field directly.
+    let called = line.filter(|_| lang == Lang::Rust && member).map(|line| {
+        let text = fs::read_to_string(root.join(path)).unwrap_or_default();
+        let text = text.lines().nth(line).unwrap_or_default();
+        text.contains(&format!("fn {name}"))
+    });
+    let name = Name {
+        text: name,
+        member,
+        called,
+    };
     let patterns: Vec<_> = lang.patterns().collect();
     let (list, partial) = files(root, &patterns);
     let build = Build::new(root, path, lang, known);
     let empty = HashSet::new();
-    let (parts, late) = each(root, &list, name, accepts, |part: &mut Audit, rel, text| {
-        let refs = known.get(rel).unwrap_or(&empty);
-        inspect(part, &build, rel, text, (name, member), refs);
-    });
+    let (parts, late) = each(
+        root,
+        &list,
+        name.text,
+        accepts,
+        |part: &mut Audit, rel, text| {
+            let refs = known.get(rel).unwrap_or(&empty);
+            inspect(part, &build, rel, text, &name, refs);
+        },
+    );
     let mut audit = Audit {
         partial: partial || late,
         ..Audit::default()
@@ -304,14 +322,27 @@ pub fn search<T: Default + Send>(
     (parts, partial || late)
 }
 
+struct Name<'a> {
+    text: &'a str,
+    /// Always used through a value or a path.
+    member: bool,
+    /// For Rust members, whether it is a method.
+    called: Option<bool>,
+}
+
 fn inspect(
     out: &mut Audit,
     build: &Build,
     rel: &str,
     text: &str,
-    (name, member): (&str, bool),
+    name: &Name<'_>,
     refs: &HashSet<(usize, usize)>,
 ) {
+    let Name {
+        text: name,
+        member,
+        called,
+    } = *name;
     let word = |c: char| build.lang.word(c);
     let mut starts = BTreeMap::<usize, Vec<usize>>::new();
     for &(line, col) in refs {
@@ -385,7 +416,12 @@ fn inspect(
             let before = line[..*i].trim_end();
             let declares = ["fn", "func", "let", "struct", "enum", "type", "mod", "$"];
             let open = if member {
-                before.ends_with('.') || before.ends_with("::")
+                let after = line[*i + name.len()..].trim_start();
+                let call = after.starts_with('(') || after.starts_with("::<");
+                // The rest of the path names something inside a module or type.
+                let module = after.starts_with("::") && !call;
+                before.ends_with("::") && !module
+                    || before.ends_with('.') && called.is_none_or(|called| called == call)
             } else {
                 !declares.iter().any(|k| before.ends_with(k))
             };
@@ -1140,13 +1176,14 @@ mod tests {
     }
     fn run(root: &Path, path: &str, name: &str, refs: &[(&str, usize, usize)]) -> Audit {
         let mut known = Known::new();
+        let line = refs.first().map(|r| r.1);
         for (file, line, col) in refs {
             known
                 .entry((*file).into())
                 .or_default()
                 .insert((*line, *col));
         }
-        audit(root, path, name, &known, |_| true).unwrap()
+        audit(root, path, name, line, &known, |_| true).unwrap()
     }
     fn why(audit: &Audit) -> Vec<(String, usize, bool)> {
         let row = |s: &Site| (format!("{} {}", s.path, s.why), s.line, s.probe);
@@ -1252,6 +1289,19 @@ mod tests {
             done,
             ["no other matches of \"run\". Nothing left to check by hand"]
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rust_methods_and_fields() {
+        let root = dir("fields");
+        let text = "struct A { size: u8 }\nimpl A { fn size(&self) -> u8 { self.size } }\n#[cfg(windows)]\nfn w(a: A) { a.size(); a.size; A::size; a.size::<u8>(); size::X }\n";
+        put(&root, &[("Cargo.toml", ""), ("src/lib.rs", text)]);
+        let method = run(&root, "src/lib.rs", "A.size", &[("src/lib.rs", 1, 12)]);
+        assert_eq!(method.sites.len(), 3, "{:?}", method.sites);
+        let field = [("src/lib.rs", 0, 11), ("src/lib.rs", 1, 36)];
+        let field = run(&root, "src/lib.rs", "A.size", &field);
+        assert_eq!(field.sites.len(), 2, "{:?}", field.sites);
         fs::remove_dir_all(root).unwrap();
     }
 

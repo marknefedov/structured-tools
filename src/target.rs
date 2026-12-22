@@ -3,6 +3,7 @@ use crate::daemon::Client;
 use crate::index::{Decl, Index, Lang, glob, matches, place, segments};
 use crate::lsp::{items, normalize, position as coordinates, real, relative};
 use crate::{Result, scan};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::io::{self, BufRead};
 use std::path::{Component, Path, PathBuf};
@@ -42,6 +43,8 @@ pub struct Hit {
 pub struct Base {
     pub root: PathBuf,
     cwd: PathBuf,
+    /// Names whose choice between declarations was already explained.
+    told: RefCell<HashSet<String>>,
 }
 
 impl Base {
@@ -51,6 +54,7 @@ impl Base {
         Ok(Self {
             root: root.unwrap_or(&cwd).to_owned(),
             cwd,
+            told: RefCell::default(),
         })
     }
 
@@ -377,12 +381,14 @@ fn named(base: &Base, name: &str) -> Result<Target> {
     match choose(hits) {
         Ok((hit, 0)) => Ok(declared(&hit)),
         Ok((hit, others)) => {
-            let s = if others == 1 { "" } else { "s" };
-            eprintln!(
-                "{name}: using {}:{} ({others} other declaration{s}, see st def {name})",
-                base.show(&hit.path),
-                hit.line
-            );
+            if base.told.borrow_mut().insert(name.to_owned()) {
+                let s = if others == 1 { "" } else { "s" };
+                eprintln!(
+                    "{name}: using {}:{} ({others} other declaration{s}, see st def {name})",
+                    base.show(&hit.path),
+                    hit.line
+                );
+            }
             Ok(declared(&hit))
         }
         Err(hits) => Err(ambiguous(base, name, &hits).into()),
@@ -490,6 +496,7 @@ mod tests {
         Base {
             cwd: root.join(cwd),
             root,
+            told: RefCell::default(),
         }
     }
 

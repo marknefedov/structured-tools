@@ -24,21 +24,27 @@ use target::{Base, Scope};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const HELP: &str = "st: find, read, trace and rename code by symbol instead of by text.
-Works on Go, Rust, TypeScript, JavaScript and Python, and on other languages
-with an installed language server. Output is path:line:col:text, made for pipes.
+For Go, Rust, TypeScript, JavaScript, Python and any language whose server is installed.
 
-  st def Heap.Delete            where a name is declared, * works as a wildcard
-  st read Heap.Delete parseUrl  whole declarations by name, without line ranges
-  st refs Heap.Delete           every real use, plus proof that none are missing
-  st callers Heap.Delete        who calls it, --depth 3 for their callers too
-  st rename Heap.Delete=Remove Queue.pop=take --write    across all files
-  st check                      type errors in your edit and in its callers
+  st refs Heap.Delete        every use, as the language server resolves it
+      --calls  --no-tests  --within DIR  --scope (add the enclosing function)
+  st rename Heap.Delete=Remove Queue.pop=take --write        across all files
+      --no-comments (leave comments alone), without --write it only previews
+  st callers Heap.Delete     functions that use it, --depth 3 for their callers
+  st def 'Heap.*'            where names are declared
+  st read Heap.Delete        whole declarations, without knowing line numbers
+  st check                   type errors in your edit and in the code that uses it
 
-  rg --vimgrep 'func New' | st refs - --calls --no-tests | cut -d: -f1 | sort | uniq -c
+A target is a name, Type.member, path:line[:col], or - for a list on standard
+input, such as the output of st def or rg --vimgrep. Results are path:line:col:text.
 
-The first refs, callers, rename or check in a repository loads its language
-server, which can take a minute on a large one. Later ones are fast.
-st COMMAND --help has the details. st status and st stop manage the background process.";
+refs and rename also explain every other match of the same word. Either nothing
+is left to check, so a text search would add nothing, or each open line is
+listed after a ? with the reason.
+
+The first refs, callers, rename or check loads the language server, which can
+take a minute or more in a large repository. Later ones take a second or two.
+Other commands: st status, st stop.";
 
 #[derive(Debug)]
 pub struct Error(String);

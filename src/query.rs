@@ -184,8 +184,14 @@ impl Session {
         known: &Known,
         accepts: impl Fn(&str) -> bool + Sync,
     ) -> Result<Option<Audit>> {
-        let Some(mut found) = audit(&self.base.root, &target.path, &target.label, known, accepts)
-        else {
+        let Some(mut found) = audit(
+            &self.base.root,
+            &target.path,
+            &target.label,
+            target.declared.then_some(target.line),
+            known,
+            accepts,
+        ) else {
             return Ok(None);
         };
         let sites: Vec<_> = found
