@@ -1,0 +1,25 @@
+run,task,commit,arm,phase,build,pass,tokens,calls,seconds,st_calls,note
+n01,f3,forge 12200843,without,baseline 1,,1,70418,6,109,0,
+n02,f2,forge b5d8a960,without,baseline 1,,1,108906,7,139,0,
+n03,t1,t3code 2c8322303d,without,baseline 1,,1,128596,15,1041,0,10 min lost to a command waiting on stdin
+n04,t2,t3code 54086c62a5,without,baseline 1,,1,134223,12,661,0,one tsc killed for memory
+n05,f1,forge a5799649,without,baseline 1,,1,243204,23,1049,0,
+n06,t3,t3code 1213b520a0,without,baseline 1,,1,202294,25,1083,0,
+n07,f3,forge 12200843,with,development,989cf7a,1,71571,5,124,2,
+n08,t1,t3code 2c8322303d,with,development,989cf7a,1,97291,9,489,1,
+n10,f2,forge b5d8a960,with,development,1d14d2f minus the ranking list,1,110656,7,381,2,
+n09,t2,t3code 54086c62a5,with,development,1d14d2f minus the ranking list,1,124575,9,624,1,
+n11,t3,t3code 1213b520a0,with,development,1d14d2f,1,150294,14,580,4,interrupted by a session restart and resumed
+n12,f1,forge a5799649,with,development,1d14d2f,1,220875,27,1290,1,interrupted by a session restart and resumed
+n13,f3,forge 12200843,with,test,52d5cdb,1,71864,5,142,4,
+n14,t1,t3code 2c8322303d,without,test,,1,112318,11,425,0,
+n15,f3,forge 12200843,without,test,,1,76969,7,203,0,
+n16,f2,forge b5d8a960,without,test,,1,117223,8,383,0,
+n17,t1,t3code 2c8322303d,with,test,52d5cdb,1,97528,9,784,1,
+n18,f2,forge b5d8a960,with,test,52d5cdb,1,120318,8,341,3,
+n19,t2,t3code 54086c62a5,with,test,52d5cdb,1,114935,12,1021,0,
+n20,f1,forge a5799649,with,test,52d5cdb,1,189836,22,914,4,
+n21,t2,t3code 54086c62a5,without,test,,1,118168,11,633,0,
+n22,t3,t3code 1213b520a0,without,test,,1,177659,21,908,0,
+n23,f1,forge a5799649,without,test,,1,251258,24,1215,0,
+n24,t3,t3code 1213b520a0,with,test,52d5cdb,1,139812,12,407,3,
