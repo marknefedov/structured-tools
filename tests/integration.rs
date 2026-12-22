@@ -385,7 +385,7 @@ fn def_and_show() {
     let show = r.ok(&["show", "Heap.push", "make"]).out;
     has(
         &show,
-        "lib/heap.py:2-3 Heap.push\n2\t    def push(self, x):\n3\t        return x\n",
+        "lib/heap.py:2-3 Heap.push\n    def push(self, x):\n        return x\n",
     );
     has(&show, "used 3:\n");
     has(&show, "    6 in Heap.drop: self.push(1)");
@@ -399,8 +399,9 @@ fn def_and_show() {
         "{show}"
     );
     let calls = r.ok(&["show", "app.py:4"]).out;
-    has(&calls, "it uses:\n  lib/heap.py:9\n9\tdef make(a, b):");
+    has(&calls, "it uses:\n  lib/heap.py:9-10\ndef make(a, b):");
     lines(&r.ok(&["show", "Heap.drop", "-s"]).out, 3);
+    has(&r.ok(&["show", "-n", "Heap.push"]).out, "\n2\t    def push");
     let outline = r.ok(&["show", "lib/heap.py"]).out;
     has(&outline, "1-6\tclass Heap:\n2-3\t  def push(self, x):");
     assert_ne!(r.st(&["show", "absent"]).code, 0);
@@ -420,14 +421,20 @@ fn find_by_keywords() {
     assert!(found.starts_with(best), "{found}");
     has(
         &found,
-        "net/upload.py:3-4 Client.send_with_retries\n3\t    def send",
+        "net/upload.py:3-4 Client.send_with_retries\n    def send",
     );
-    has(&found, "net/upload.py:7-9 noise\n7\t");
+    has(&found, "net/upload.py:7-9 noise\ndef noise():\n");
     let short = r.ok(&["find", "-l", "retry", "send"]).out;
     assert_eq!(short, best);
     // A whole identifier outweighs its words.
     let exact = r.ok(&["find", "-l", "send_with_retries", "retry"]).out;
     assert!(exact.starts_with(best), "{exact}");
+    r.write(
+        "names.py",
+        "def makeBigList():\n    pass\n\n\ndef make_big_list():\n    pass\n",
+    );
+    let long = r.ok(&["find", "-l", "make_big_list", "make_big"]).out;
+    assert!(long.starts_with("names.py:5-6 "), "{long}");
     assert_eq!(r.st(&["find", "zebra"]).code, 1);
     assert_eq!(r.st(&["find", "retry", "--within", "lib"]).code, 1);
     // A file name in front of a function works like a module name.

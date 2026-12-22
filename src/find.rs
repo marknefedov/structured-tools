@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const USAGE: &str = "st find WORDS... [-l] [--within DIR] [--no-tests]";
-const TEXT: &str = "Rank declarations by how well their names, comments and code match a description, such as: st find retry upload after timeout. Lists the best ones, then prints the first in full with line numbers and the matching lines of the next.\n-l  only path:line of each";
+const TEXT: &str = "Rank declarations by how well their names, comments and code match a description, such as: st find retry upload after timeout. Lists the best ones, then prints the first in full, up to 180 lines, and the matching lines of the next.\n-l  only path:line of each";
 /// Files worth parsing.
 const PARSED: usize = 60;
 /// Lines in one block when judging a file before parsing it.
@@ -200,7 +200,11 @@ impl Query {
         names.truncate(32 - terms.len());
         Self {
             terms,
-            whole: AhoCorasick::new(&names).expect("a few short names"),
+            // Of names that start alike only the longest can match as a whole.
+            whole: AhoCorasick::builder()
+                .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+                .build(&names)
+                .expect("a few short names"),
             names,
             starts,
         }
@@ -527,13 +531,17 @@ pub fn ranked(
 }
 
 /// The lines of a long declaration where most words meet, rare words first.
-fn lines(f: &Found, weights: &[f64]) -> Vec<usize> {
+fn lines(f: &Found, weights: &[f64], limit: usize) -> Vec<usize> {
     let first = f.decl.lines.0;
     let mut spots: Vec<(usize, u32)> = f.marks.clone();
     spots.retain(|(line, _)| *line >= first);
     let value = |mask: u32| (weigh(mask, weights) * 1000.0) as i64;
     spots.sort_by_key(|(line, mask)| (std::cmp::Reverse(value(*mask)), *line));
-    let mut keep: Vec<usize> = spots.into_iter().map(|(line, _)| line).take(PART).collect();
+    let mut keep: Vec<usize> = spots
+        .into_iter()
+        .map(|(line, _)| line)
+        .take(limit)
+        .collect();
     keep.push(first);
     keep.sort_unstable();
     keep.dedup();
@@ -572,6 +580,9 @@ pub fn cli(args: &[String]) -> Result<()> {
         }
     }
     let shown = if options.lines { 0 } else { CODE };
+    if shown > 0 {
+        emit(&mut out, "(st show -s NAME... prints any of these)")?;
+    }
     let mut left = TOTAL;
     for (i, f) in code.iter().take(shown).enumerate() {
         let (first, last) = f.decl.lines;
@@ -588,7 +599,7 @@ pub fn cli(args: &[String]) -> Result<()> {
             (first..=last).collect()
         } else {
             emit(&mut out, &format!("{title}, matching lines:"))?;
-            lines(f, &weights)
+            lines(f, &weights, if i == 0 { 3 * PART } else { PART })
         };
         let all: Vec<&str> = f.text.lines().collect();
         for line in keep {
@@ -598,7 +609,12 @@ pub fn cli(args: &[String]) -> Result<()> {
             } else {
                 short(text, 140)
             };
-            if !emit(&mut out, &format!("{line}\t{text}"))? {
+            let row = if whole {
+                text
+            } else {
+                format!("{line}\t{text}")
+            };
+            if !emit(&mut out, &row)? {
                 return Ok(());
             }
         }

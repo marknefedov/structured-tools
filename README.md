@@ -7,8 +7,11 @@
 ## Commands
 
 ```
-st show Heap.Delete        its source with line numbers, who uses it, its tests,
-                           and the signatures of what it calls
+st find retry upload after timeout
+                           the functions and types that match these keywords best,
+                           the first one in full
+st show Heap.Delete        its source, what it uses, who uses it, and its tests
+                           (-s: only the source, -n: with line numbers)
 st refs Heap.Delete        every use, as the language server resolves it
 st rename Heap.Delete=Remove Queue.pop=take        edits all files, or none
 st callers Heap.Delete     functions that use it, --depth 3 for their callers
@@ -16,7 +19,9 @@ st def 'Heap.*'            where names are declared
 st check                   type errors in your edit and in the code that uses it
 ```
 
-`show` answers in one step what usually takes a search, a read and another search. It goes by name, so it needs no language server.
+`find` is a keyword search with fixed rules. It uses no AI model, no network and no stored index. It splits identifiers into words, so `clone_cold_cmp_constants` matches "cold", "constant" and "compare", and it ranks each function by where the words appear: a match in the name or file path counts more than one in the body, and rare words count more than common ones.
+
+`show` answers in one step what usually takes a search, a read and another search. It goes by name and needs no language server, so it can be wrong about which of several functions with the same name is meant. `refs` is exact.
 
 Results go to standard output as `path:line:col:text`, the format of `rg --vimgrep`. Everything else goes to standard error. `-` reads targets from standard input, so commands combine:
 
@@ -31,7 +36,7 @@ rg --vimgrep 'func New' | st refs - --calls --no-tests | cut -d: -f1 | sort | un
 Put this in `AGENTS.md` or `CLAUDE.md`, or wherever you list installed programs. It has the syntax, so the model does not need to look up the help first:
 
 ```
-st (st show NAME prints a function with line numbers, its callers, its tests and the signatures of what it calls; st refs NAME lists every use; st rename Type.old=new edits every file. NAME can be Type.method or path:line)
+st (code search and reading by name: st find WORDS ranks the functions and types that match keywords and prints the best one; st show -s NAME... prints whole functions or types, and without -s also what they use, their callers and tests; st refs NAME lists every use; st rename Type.old=new edits every file)
 ```
 
 ## What `refs` and `rename` tell you
@@ -44,7 +49,7 @@ A language server finds the uses. `st` then searches for every other place the s
 cargo install --git https://github.com/marknefedov/structured-tools --branch frontier-tools
 ```
 
-`show` and `def` need nothing else. The other commands need the language server for the project on your `PATH`:
+`find`, `show` and `def` need nothing else. The other commands need the language server for the project on your `PATH`:
 
 | Language | Server |
 |---|---|

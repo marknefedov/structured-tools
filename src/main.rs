@@ -32,10 +32,10 @@ For Go, Rust, TypeScript, JavaScript, Python and any language whose server is in
                              the functions and types that match these keywords best,
                              with the lines that matter, from names, comments and code
       -l (path:line only)  --within DIR
-  st show Heap.Delete        its source with line numbers, what it uses, who uses it,
+  st show Heap.Delete        its source, what it uses, who uses it,
                              and its tests
       several names at once, a file for its outline, path:line for what is there
-      -s (source only)  --within DIR
+      -s (source only)  -n (line numbers)  --within DIR
   st refs Heap.Delete        every use, as the language server resolves it
       -l (path:line only)  --calls  --no-tests  --within DIR
       --scope (add the enclosing function)
@@ -95,6 +95,7 @@ pub struct Options {
     pub dry_run: bool,
     pub lines: bool,
     pub source: bool,
+    pub numbers: bool,
     pub no_comments: bool,
     pub warnings: bool,
     pub depth: usize,
@@ -138,6 +139,7 @@ impl Options {
             }
             // Accept the names other tools use for the same thing.
             let flag = match flag {
+                "-n" if allowed.contains(&"--numbers") => "--numbers",
                 "-n" | "--preview" => "--dry-run",
                 "-l" => "--lines",
                 "-s" => "--source",
@@ -166,6 +168,7 @@ impl Options {
                 "--dry-run" => out.dry_run = true,
                 "--lines" => out.lines = true,
                 "--source" => out.source = true,
+                "--numbers" => out.numbers = true,
                 "--no-comments" => out.no_comments = true,
                 _ => out.warnings = true,
             }

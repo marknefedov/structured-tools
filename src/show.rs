@@ -12,13 +12,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tree_sitter::Node;
 
-const USAGE: &str = "st show NAME|FILE|path:line... [-s] [--within DIR]";
-const TEXT: &str = "Print whole declarations with line numbers, then by name where each is used, the tests that mention it, and what it uses: short declarations in full, others as signatures. NAME can be qualified (Heap.Delete) or use * (Heap.*). With a FILE, list what it declares.\n-s  only the source";
+const USAGE: &str = "st show NAME|FILE|path:line... [-s] [-n] [--within DIR]";
+const TEXT: &str = "Print whole declarations, then by name where each is used, the tests that mention it, and what it uses: short declarations in full, others as signatures. NAME can be qualified (Heap.Delete) or use * (Heap.*). With a FILE, list what it declares.\n-s  only the source\n-n  with line numbers";
 /// Longer functions are shown in part.
 const BODY: usize = 420;
 const PART: usize = 300;
 const USES: usize = 12;
 const TESTS: usize = 6;
+const GUESSES: usize = 3;
 const PARTS: usize = 16;
 /// Lines of other declarations printed with it, and the most for one.
 const SOURCE: usize = 60;
@@ -91,7 +92,7 @@ impl Subject {
         &self.index.decls[self.own]
     }
 
-    fn source(&self, out: &mut impl Write, base: &Base) -> Result<bool> {
+    fn source(&self, out: &mut impl Write, base: &Base, numbers: bool) -> Result<bool> {
         let d = self.decl();
         let path = base.show(&self.path);
         let (first, last) = d.lines;
@@ -114,15 +115,17 @@ impl Subject {
         emit(out, &format!("{path}:{first}-{last} {}", d.label()))?;
         let lines = self.text.lines().enumerate().skip(first - 1);
         for (i, line) in lines.take(stop + 1 - first) {
-            if !emit(out, &format!("{}\t{line}", i + 1))? {
+            let row = if numbers {
+                &format!("{}\t{line}", i + 1)
+            } else {
+                line
+            };
+            if !emit(out, row)? {
                 return Ok(false);
             }
         }
         if long {
-            emit(
-                out,
-                &format!("… {} more lines, to {path}:{last}", last - stop),
-            )?;
+            emit(out, &format!("… {path}:{}-{last} left out", stop + 1))?;
             if inside.len() > 5 {
                 emit(out, "it declares:")?;
                 for o in inside.iter().take(80) {
@@ -203,7 +206,7 @@ fn imports(mut node: Node<'_>) -> bool {
 fn statement(row: &str, rest: &str) -> String {
     let mut out = row.trim().to_owned();
     for next in rest.lines().skip(1).take(6) {
-        if !out.ends_with(['(', '[', ',']) || out.len() > 110 {
+        if !out.ends_with(['(', '[', ',']) || out.len() > 150 {
             break;
         }
         if !out.ends_with(['(', '[']) {
@@ -336,7 +339,7 @@ fn uses(base: &Base, subjects: &[Subject], scope: &Scope) -> (Vec<Use>, usize) {
                 line,
                 test: is_test(path) || label.split('.').any(inside),
                 label,
-                text: short(&row, 110),
+                text: short(&row, 150),
             });
         }
     }
@@ -367,7 +370,7 @@ fn module_name(text: &str, name: &str) -> bool {
     })
 }
 
-/// Whether a variable name says which type it holds, as in zip_file.mkdir()
+/// Whether a variable name says which type it holds, as zip_file and zf do
 /// for ZipFile.
 fn alike(name: &str, owner: &str) -> bool {
     let list = |text: &str| {
@@ -378,9 +381,16 @@ fn alike(name: &str, owner: &str) -> bool {
         out
     };
     let owner = list(owner);
+    let initials: String = owner
+        .iter()
+        .filter_map(|part| part.chars().next())
+        .collect();
     list(name).iter().any(|a| {
         let mut own = owner.iter();
-        own.any(|b| a == b || a.len() > 2 && b.starts_with(a) || b.len() > 2 && a.starts_with(b))
+        initials.starts_with(a.as_str()) && (a.len() == 1 || *a == initials)
+            || own.any(|b| {
+                a == b || a.len() > 2 && b.starts_with(a) || b.len() > 2 && a.starts_with(b)
+            })
     })
 }
 
@@ -829,11 +839,9 @@ fn context(
             match p.source.as_ref().filter(|_| count <= left && count > 1) {
                 Some(source) => {
                     left -= count;
-                    emit(out, &format!("  {place}"))?;
-                    for (i, line) in source.lines().enumerate() {
-                        if !emit(out, &format!("{}\t{line}", p.lines.0 + i))? {
-                            return Ok(false);
-                        }
+                    let block = format!("  {place}-{}\n{source}", p.lines.1);
+                    if !emit(out, &block)? {
+                        return Ok(false);
                     }
                 }
                 None if count == 1 => {
@@ -855,12 +863,21 @@ fn context(
         if list.is_empty() {
             continue;
         }
-        let more = match (list.len() > limit, left) {
-            (false, 0) => String::new(),
-            (true, 0) => format!(", first {limit}"),
-            (_, n) => format!(", and {n} more files not searched"),
+        // Next to likely uses, a few that share only the name are enough.
+        let sure = list.iter().filter(|u| u.likely).count();
+        let limit = if sure == 0 {
+            limit
+        } else {
+            limit.min(sure + GUESSES)
         };
-        emit(out, &format!("{what} {}{more}:", list.len()))?;
+        let mut title = format!("{what} {}", list.len());
+        if list.len() > limit {
+            title += &format!(", first {limit}");
+        }
+        if left > 0 {
+            title += &format!(", {left} files not searched");
+        }
+        emit(out, &format!("{title}:"))?;
         // A file is named once.
         let mut groups = BTreeMap::<usize, Vec<&&Use>>::new();
         let mut order: Vec<&str> = vec![];
@@ -885,7 +902,7 @@ fn context(
 }
 
 pub fn cli(args: &[String]) -> Result<()> {
-    let flags = ["--source", "--within", "--no-tests"];
+    let flags = ["--source", "--within", "--no-tests", "--numbers"];
     let Some(options) = Options::parse(args, USAGE, TEXT, &flags)? else {
         return Ok(());
     };
@@ -952,7 +969,7 @@ pub fn cli(args: &[String]) -> Result<()> {
                 let mut subjects = vec![];
                 for (path, line, column) in hits {
                     let subject = Subject::new(&base, &path, line, column)?;
-                    if !subject.source(&mut out, &base)? {
+                    if !subject.source(&mut out, &base, options.numbers)? {
                         return Ok(());
                     }
                     subjects.push(subject);
