@@ -12,7 +12,8 @@ would happen if the model actually used the program.
 [How the shell baseline worked](shell-audit.md) ·
 [Python checks](review.md) · [TypeScript checks](typescript.md) · [Show review](show.md) ·
 [Search evaluation and show recheck](retrieval.md) ·
-[Search comparison on 1d14d2f](retrieval-1d14d2f.md)
+[Search comparison on 1d14d2f](retrieval-1d14d2f.md) ·
+[Symptom-only search on 52d5cdb](symptoms.md)
 
 ## Comparison
 
