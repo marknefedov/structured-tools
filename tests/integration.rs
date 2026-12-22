@@ -18,6 +18,7 @@ fn main() {
     let tests: &[(&str, fn())] = &[
         ("def_and_read", def_and_read),
         ("refs_and_pipes", refs_and_pipes),
+        ("names_in_strings", names_in_strings),
         ("outside_edits", outside_edits),
         ("callers", callers),
         ("rename_many", rename_many),
@@ -406,6 +407,20 @@ fn refs_and_pipes() {
     has(&r.ok(&["refs", "Heap.push", "make"]).out, "make\t");
     let bad = r.st(&["refs", "absent"]);
     assert!(bad.code != 0 && bad.out.is_empty());
+}
+
+fn names_in_strings() {
+    let r = Repo::new(FILES);
+    r.write(
+        "lib/other.py",
+        "class Stack:\n    def push(self, x):  # other\n        pass\n",
+    );
+    let text = "patch('lib.other.Stack.push')  # other\npatch('lib.heap.Heap.push')  # other\npatch('lib.heap.Sub.push')  # other\n";
+    r.write("test_more.py", text);
+    let err = r.ok(&["refs", "Heap.push"]).err;
+    has(&err, "2 to check by hand");
+    has(&err, "test_more.py:2 [named in a string]");
+    has(&err, "test_more.py:3 [named in a string]");
 }
 
 fn outside_edits() {

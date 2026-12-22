@@ -19,7 +19,8 @@ use tree_sitter::{Node, Tree};
 
 const BUDGET: Duration = Duration::from_secs(12);
 const MAX_FILE: u64 = 32 << 20;
-const LISTED: usize = 12;
+const LISTED: usize = 40;
+const IN_STRING: &str = "named in a string";
 
 /// Zero-based line and byte column of each reference, by path from the root.
 pub type Known = HashMap<String, HashSet<(usize, usize)>>;
@@ -43,6 +44,8 @@ pub struct Site {
     pub why: String,
     /// Ask the server for a definition before reporting this as a gap.
     pub probe: bool,
+    /// The class that a string such as "module.Class.name" puts before the name.
+    pub owner: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -96,6 +99,19 @@ impl Audit {
             }
         });
         self.sites = sites;
+    }
+
+    /// Drop strings that name another class with a member of its own.
+    pub fn discard(&mut self, separate: impl Fn(&str) -> bool) {
+        let mut seen = HashMap::<String, bool>::new();
+        let before = self.sites.len();
+        self.sites.retain(|site| {
+            let Some(owner) = &site.owner else {
+                return true;
+            };
+            !*seen.entry(owner.clone()).or_insert_with(|| separate(owner))
+        });
+        self.other += before - self.sites.len();
     }
 
     /// Say what was found and whether anything is left to check by hand.
@@ -449,7 +465,14 @@ fn inspect(
             }
             (Syntax::Other, Gap::Hidden(why, probe)) => (why.clone(), *probe),
         };
+        let owner = (why == IN_STRING)
+            .then(|| content[..column].strip_suffix('.'))
+            .flatten()
+            .and_then(|before| before.rsplit(|c| !word(c)).next())
+            .filter(|owner| owner.starts_with(char::is_uppercase))
+            .map(str::to_owned);
         out.sites.push(Site {
+            owner,
             path: rel.to_owned(),
             line,
             column,
@@ -483,7 +506,7 @@ fn classify(lang: Lang, tree: &Tree, text: &str, start: usize, end: usize) -> Sy
         quoted &= !matches!(kind, "template_substitution" | "interpolation");
         if quoted && (kind.contains("string") || kind == "char_literal" || kind == "regex") {
             return if lang == Lang::Python && dynamic(n, text) {
-                Syntax::Gap("dynamic attribute name".into(), false)
+                Syntax::Gap(IN_STRING.into(), false)
             } else {
                 Syntax::Text
             };
@@ -1337,7 +1360,7 @@ mod tests {
             why(&audit),
             [
                 ("a.py receiver type unknown".into(), 3, true),
-                ("a.py dynamic attribute name".into(), 4, false),
+                ("a.py named in a string".into(), 4, false),
             ]
         );
         assert_eq!(audit.other, 4, "{audit:?}");

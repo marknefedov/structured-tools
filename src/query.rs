@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const NODES: usize = 400;
-const PROBES: usize = 160;
-const PROBE_TIME: Duration = Duration::from_secs(4);
+const PROBES: usize = 20_000;
+const PROBE_TIME: Duration = Duration::from_secs(30);
 
 pub struct Use {
     pub path: String,
@@ -194,6 +194,15 @@ impl Session {
         ) else {
             return Ok(None);
         };
+        let mut parts = target.label.rsplit('.');
+        if let (Some(name), Some(class)) = (parts.next(), parts.next()) {
+            found.discard(|owner| {
+                let label = format!("{owner}.{name}");
+                owner != class
+                    && declarations(&self.base, &label, &Scope::default())
+                        .is_ok_and(|(hits, _)| !hits.is_empty())
+            });
+        }
         let sites: Vec<_> = found
             .sites
             .iter()

@@ -34,7 +34,7 @@ type Reply = SyncSender<std::result::Result<Value, (i64, String)>>;
 struct State {
     dead: Option<String>,
     capabilities: Option<Value>,
-    /// rust-analyzer says when every background task has finished.
+    /// Whether a server that reports it has finished loading.
     quiet: Option<bool>,
     progress: BTreeMap<String, (String, String)>,
     diagnostics: HashMap<PathBuf, (Instant, Value)>,
@@ -121,7 +121,11 @@ impl Server {
             name: place.spec.name.clone(),
             settings: place.spec.options.clone(),
             folder,
-            state: Mutex::default(),
+            state: Mutex::new(State {
+                // pyright answers from open files alone until it has listed the rest.
+                quiet: place.spec.name.contains("pyright").then_some(false),
+                ..State::default()
+            }),
             changed: Condvar::new(),
             out,
         });
@@ -599,6 +603,13 @@ impl Shared {
     fn note(&self, method: &str, params: &Value) {
         let mut state = self.lock();
         match method {
+            "window/logMessage" => {
+                let text = params["message"].as_str().unwrap_or_default();
+                if !text.contains("source file") || text.starts_with("Searching") {
+                    return;
+                }
+                state.quiet = state.quiet.map(|_| true);
+            }
             "experimental/serverStatus" => state.quiet = params["quiescent"].as_bool(),
             "$/progress" => {
                 let token = params["token"].to_string();
