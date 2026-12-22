@@ -10,6 +10,9 @@ The optional arm requires the [benchmark transport](transport/README.md).
 The original build could not start on this host. The report distinguishes
 stock preflight results from model measurements with the adapted build.
 
+[Read the results](results/README.md) or inspect [all 24 attempts](results/runs.csv).
+The approved pilot is complete.
+
 ## Frozen design
 
 The source of truth is [tasks.json](tasks.json). It pins full Git commit IDs.
