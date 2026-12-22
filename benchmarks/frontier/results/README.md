@@ -14,7 +14,8 @@ would happen if the model actually used the program.
 [Search evaluation and show recheck](retrieval.md) ·
 [Search comparison on 1d14d2f](retrieval-1d14d2f.md) ·
 [Symptom-only search on 52d5cdb](symptoms.md) ·
-[Independent Forge and T3 Code recomputation](dec22-recheck.md)
+[Independent Forge and T3 Code recomputation](dec22-recheck.md) ·
+[Grouped search results on bc7428f](retrieval-bc7428f.md)
 
 ## Comparison
 
